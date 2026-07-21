@@ -226,11 +226,6 @@ def tokenize_multipart_input(
             attention_mask = attention_mask[1:]
             token_type_ids = token_type_ids[1:]
 
-    # Padding
-    if first_sent_limit is not None and len(input_ids) > max_length:
-        # If using sentence limit, the total length still exceeds the maximum limit, report a warning
-        logger.warn("Input exceeds max_length limit: {}".format(tokenizer.decode(input_ids)))
-
     ### Code below is commented out, because we use dynamic padding rather than static padding to max_length
     # while len(input_ids) < max_length:
     #     input_ids.append(tokenizer.pad_token_id)
@@ -252,8 +247,13 @@ def tokenize_multipart_input(
     # Find mask token
     if prompt and tokenizer.mask_token_id is not None:
         # Make sure that the masked position is inside the max_length
-        assert tokenizer.mask_token_id in input_ids, \
-            "Mask token not found for input: {} {}".format(input_text_list, input_ids)
+        if tokenizer.mask_token_id not in input_ids:
+            # Never embed raw text or token IDs in an exception: private runs
+            # may surface the message through an external job logger.
+            raise ValueError(
+                "Mask token not found after tokenization and truncation; "
+                "check the public template and max_length settings"
+            )
         mask_pos = [input_ids.index(tokenizer.mask_token_id)]
         assert mask_pos[0] < max_length
     elif prompt and tokenizer.mask_token_id is None:
@@ -684,12 +684,11 @@ class FewShotDataset(torch.utils.data.Dataset):
                 features = OurInputFeatures(**inputs, label=example_label)
 
         if verbose:
-            logger.info("*** Example ***")
-            logger.info("guid: %s" % (example.guid))
-            logger.info("features: %s" % features)
-            logger.info("text: %s" % self.tokenizer.decode(features.input_ids))
+            # Evaluation data is expected to be public, but prompt-style
+            # features can also contain demonstrations from the training set.
+            # Keep routine logs content-free in every mode.
+            logger.info("*** Example tokenized successfully ***")
 
         return features
-
 
 

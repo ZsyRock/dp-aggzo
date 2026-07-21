@@ -1,4 +1,10 @@
 import logging
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -104,9 +110,10 @@ class OurArguments(TrainingArguments):
     # Auto saving when interrupted
     save_on_interrupt: bool = False # save model when interrupted (useful for long training)
     
-    # DPZero args
+    # DPZero / DP-AggZO privacy arguments
     dpzero: bool = False # 'whether to use DPZero in training'}
-    dpzero_clip_threshold: float = 1.0 # "DPZero clip threshold"
+    # Fixed baseline threshold C and SlaClip initial threshold C_0.
+    dpzero_clip_threshold: float = 1.0
     dp_epsilon: float = 6.0
     dp_delta: float = 1e-5
     
@@ -115,11 +122,113 @@ class OurArguments(TrainingArguments):
     # number of directions
     n: int = 64
 
+    expected_batch_size: Optional[float] = None
+    accountant: str = "rdp"
+    adjacency: str = "add_remove"
+    random_direction_seed: int = -1
+    sampler_seed: Optional[int] = None
+    dp_noise_seed: Optional[int] = None
+    privacy_rng_mode: str = "system"
+
+    # The only comparison switch. DPZero/DP-AggZO is selected by n.
+    method: str = "baseline"
+    num_slack_bins: Optional[int] = None
+    slaclip_eta: float = 0.2
+    slaclip_beta: float = 0.5
+    slaclip_c_min: float = 1e-6
+    slaclip_c_max: float = 1e12
+    logging_mode: str = "dp_safe"
+    diagnostic_hist_bins: int = 32
+
+
+def validate_dp_aggzo_args(args: OurArguments) -> None:
+    """Fail fast on configurations that invalidate a paired DP experiment."""
+
+    if args.method not in {"baseline", "slaclip"}:
+        raise ValueError("--method must be exactly one of: baseline, slaclip")
+    if args.n <= 0:
+        raise ValueError("--n/num_directions must be a positive integer")
+    if not 0 < args.dp_sample_rate <= 1:
+        raise ValueError("--dp_sample_rate must be in (0, 1]")
+    if not 0 < args.dp_delta < 1:
+        raise ValueError("--dp_delta must be in (0, 1)")
+    if args.dpzero_clip_threshold <= 0:
+        raise ValueError("--dpzero_clip_threshold must be > 0")
+    if args.expected_batch_size is not None and args.expected_batch_size <= 0:
+        raise ValueError("--expected_batch_size must be > 0")
+    if args.accountant != "rdp":
+        raise ValueError("Only --accountant rdp is currently supported")
+    if args.adjacency != "add_remove":
+        raise ValueError("Only --adjacency add_remove is currently supported")
+
+    if args.sampler_seed == -1:
+        args.sampler_seed = None
+    if args.sampler_seed is not None and args.sampler_seed < 0:
+        raise ValueError("--sampler_seed must be -1 or a non-negative integer")
+    if args.random_direction_seed < -1:
+        raise ValueError("--random_direction_seed must be -1 or a non-negative integer")
+    if args.dp_noise_seed == -1:
+        args.dp_noise_seed = None
+    if args.dp_noise_seed is not None and args.dp_noise_seed < 0:
+        raise ValueError("--dp_noise_seed must be -1 or a non-negative integer")
+    if args.privacy_rng_mode not in {"system", "reproducible_non_private"}:
+        raise ValueError("--privacy_rng_mode must be system or reproducible_non_private")
+    if args.privacy_rng_mode == "system" and args.dp_noise_seed is not None:
+        raise ValueError("--dp_noise_seed is forbidden with --privacy_rng_mode system")
+    if args.privacy_rng_mode == "system" and args.sampler_seed is not None:
+        raise ValueError("--sampler_seed is forbidden with --privacy_rng_mode system")
+    if args.privacy_rng_mode == "reproducible_non_private" and (
+        args.dp_noise_seed is None or args.sampler_seed is None
+    ):
+        raise ValueError(
+            "reproducible_non_private mode requires --dp_noise_seed and --sampler_seed"
+        )
+
+    if args.logging_mode not in {"dp_safe", "diagnostic_non_private"}:
+        raise ValueError("--logging_mode must be dp_safe or diagnostic_non_private")
+    if args.diagnostic_hist_bins <= 0:
+        raise ValueError("--diagnostic_hist_bins must be positive")
+    if args.num_slack_bins is not None and args.num_slack_bins <= 0:
+        raise ValueError("--num_slack_bins must be positive")
+    if args.method == "slaclip":
+        if not args.dpzero or args.dp_epsilon <= 0:
+            raise ValueError("SlaClip requires a private DPZero/DP-AggZO run")
+        if args.slaclip_eta <= 0:
+            raise ValueError("--slaclip_eta must be > 0")
+        if args.slaclip_beta != 0.5:
+            raise ValueError("--slaclip_beta must be exactly 0.5")
+        if not 0 < args.slaclip_c_min <= args.dpzero_clip_threshold <= args.slaclip_c_max:
+            raise ValueError(
+                "SlaClip bounds must satisfy 0 < c_min <= initial threshold <= c_max"
+            )
+
+    if args.dpzero and args.dp_epsilon <= 0 and args.method != "baseline":
+        raise ValueError("Non-private runs only support --method baseline")
+    if args.trainer == "zo" and args.dp_epsilon > 0 and not args.dpzero:
+        raise ValueError("Private zero-order training requires --dpzero")
+    if args.dpzero and args.trainer != "zo":
+        raise ValueError("--dpzero requires --trainer zo")
+    if args.dpzero and args.gradient_accumulation_steps != 1:
+        raise ValueError("The custom DP-AggZO loop requires gradient_accumulation_steps=1")
+    if args.dpzero and args.world_size != 1:
+        raise ValueError("The audited DP-AggZO path currently supports one process only")
+    if args.dpzero and args.n_gpu > 1:
+        raise ValueError("The audited DP-AggZO path currently supports at most one GPU")
+    if args.dpzero and args.dp_epsilon > 0 and args.linear_probing:
+        raise ValueError(
+            "Private DP-AggZO runs forbid --linear_probing because it fits on "
+            "private training data before the DP runtime is initialized"
+        )
+    scheduler_name = getattr(args.lr_scheduler_type, "value", str(args.lr_scheduler_type))
+    if args.trainer == "zo" and scheduler_name != "constant":
+        raise ValueError("The custom DP-AggZO loop currently requires a constant LR schedule")
+
 
 def parse_args():
     parser = argparse.ArgumentParser()
     parser = HfArgumentParser(OurArguments)
     args = parser.parse_args_into_dataclasses()[0]
+    validate_dp_aggzo_args(args)
     print(args)
     return args
 
@@ -441,8 +550,7 @@ class Framework:
             )
         if self.args.resume_from_checkpoint is not None:
             last_checkpoint = self.args.resume_from_checkpoint
-        # don't reuse checkpoint
-        trainer.train(resume_from_checkpoint=None) 
+        trainer.train(resume_from_checkpoint=last_checkpoint)
 
         # Explicitly save the model
         if self.args.save_model:

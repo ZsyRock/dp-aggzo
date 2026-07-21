@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dp-aggzo-slaclip"
+version = "0.1.0"
+description = "Matched baseline and SlaClip experiments for DPZero and DP-AggZO"
+requires-python = ">=3.9"
+
+[tool.setuptools.packages.find]
+include = ["dp_aggzo*"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]
+markers = [
+  "slow: requires model or dataset downloads",
+  "gpu: requires a CUDA-capable GPU",
+]
