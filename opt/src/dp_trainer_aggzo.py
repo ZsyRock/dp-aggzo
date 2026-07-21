@@ -24,6 +24,7 @@ import math
 import os
 import random
 import re
+import secrets
 import shutil
 import sys
 import time
@@ -153,6 +154,15 @@ from transformers.utils import (
 )
 from transformers.utils.generic import ContextManagers
 from opacus.accountants.utils import get_noise_multiplier
+from dp_aggzo.mechanism import DPAggZOMechanism
+from dp_aggzo.runtime import (
+    PrivacyTracker,
+    RunArtifacts,
+    direction_seeds,
+    make_noise_generators,
+    non_private_diagnostics,
+    replay_batch_sampler,
+)
 
 # for poison sampling
 from opacus.utils.uniform_sampler import (
@@ -218,9 +228,319 @@ SCHEDULER_NAME = "scheduler.pt"
 SCALER_NAME = "scaler.pt"
 
 
+class _EmptyBatchCollator:
+    """Allow every OPT training collator to accept an empty Poisson sample."""
+
+    def __init__(self, collator):
+        self.collator = collator
+
+    def __call__(self, features):
+        if not features:
+            return {}
+        return self.collator(features)
+
+
+class _DistributedPoissonSamplerWithEmptyBatches(
+    DistributedUniformWithReplacementSampler
+):
+    """Keep empty distributed Poisson draws as real mechanism steps."""
+
+    def __iter__(self):
+        if self.shuffle:
+            generator = torch.Generator()
+            generator.manual_seed(self.shuffle_seed + self.epoch)
+            indices = torch.randperm(self.total_size, generator=generator)
+        else:
+            indices = torch.arange(self.total_size)
+        indices = indices[self.rank : self.total_size : self.num_replicas]
+
+        for _ in range(self.num_batches):
+            mask = (
+                torch.rand(self.num_samples, generator=self.generator)
+                < self.sample_rate
+            )
+            selected_examples = mask.nonzero(as_tuple=False).reshape(-1)
+            yield indices[selected_examples]
+
+
 class OurTrainer(Trainer):
 
     from transformers.trainer_pt_utils import _get_learning_rate, log_metrics, metrics_format, save_metrics, save_state
+
+    _DP_GENERATOR_STATE_KEYS = (
+        "update_generator_state",
+        "slack_generator_state",
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.dp_mechanism = None
+        self.privacy_tracker = None
+        self.dp_artifacts = None
+        self.dp_privacy_contract = None
+
+    @staticmethod
+    def _assert_per_example_loss(
+        loss: torch.Tensor, batch_name: str, expected_batch_size: int
+    ) -> None:
+        if not isinstance(loss, torch.Tensor):
+            raise TypeError(f"{batch_name} loss must be a torch.Tensor")
+        if loss.ndim != 1 or loss.shape[0] != expected_batch_size:
+            raise RuntimeError(
+                f"{batch_name} loss must have shape [{expected_batch_size}] in DP mode; "
+                f"got {tuple(loss.shape)}"
+            )
+        if not bool(torch.isfinite(loss).all().item()):
+            raise RuntimeError(f"{batch_name} loss contains NaN or infinity")
+
+    @staticmethod
+    def _private_batch_size(inputs: Dict[str, Any]) -> int:
+        if "num_options" not in inputs:
+            input_ids = inputs.get("input_ids")
+            if not isinstance(input_ids, torch.Tensor) or input_ids.ndim == 0:
+                raise RuntimeError("DP batches must contain a batched input_ids tensor")
+            return int(input_ids.shape[0])
+
+        values = inputs["num_options"]
+        if isinstance(values, torch.Tensor):
+            option_counts = [int(value) for value in values.detach().cpu().view(-1)]
+        else:
+            option_counts = [int(value) for value in values]
+        cursor = 0
+        examples = 0
+        while cursor < len(option_counts):
+            count = option_counts[cursor]
+            if count <= 0 or cursor + count > len(option_counts):
+                raise RuntimeError("num_options does not describe valid example groups")
+            if any(value != count for value in option_counts[cursor : cursor + count]):
+                raise RuntimeError("num_options is inconsistent within an example group")
+            cursor += count
+            examples += 1
+        return examples
+
+    def _mechanism_state_for_artifact(self) -> Dict[str, Any]:
+        state = dict(self.dp_mechanism.state_dict())
+        if self.args.privacy_rng_mode == "system":
+            for key in self._DP_GENERATOR_STATE_KEYS:
+                state.pop(key, None)
+        return state
+
+    def _restore_mechanism_state(self, saved_state: Dict[str, Any]) -> None:
+        mechanism_state = dict(saved_state)
+        if self.args.privacy_rng_mode == "system":
+            if any(key in mechanism_state for key in self._DP_GENERATOR_STATE_KEYS):
+                raise RuntimeError(
+                    "system-mode DP state must not contain persisted noise RNG state"
+                )
+            # The freshly initialized mechanism owns two new system-entropy
+            # streams. Merge those states with the persisted public/adaptive
+            # mechanism state instead of restoring sensitive RNG material.
+            fresh_state = self.dp_mechanism.state_dict()
+            for key in self._DP_GENERATOR_STATE_KEYS:
+                mechanism_state[key] = fresh_state[key]
+        self.dp_mechanism.load_state_dict(mechanism_state)
+
+    def _setup_private_runtime(self, total_steps: int) -> None:
+        if not self.args.dpzero or self.args.dp_epsilon <= 0:
+            return
+
+        expected_batch_size = self.args.expected_batch_size
+        if expected_batch_size is None:
+            expected_batch_size = len(self.train_dataset) * self.args.dp_sample_rate
+        expected_batch_size = float(expected_batch_size)
+        if expected_batch_size <= 0:
+            raise ValueError("The public expected batch size must be positive")
+
+        noise_multiplier = get_noise_multiplier(
+            target_epsilon=self.args.dp_epsilon,
+            target_delta=self.args.dp_delta,
+            steps=total_steps,
+            sample_rate=self.args.dp_sample_rate,
+            accountant=self.args.accountant,
+        )
+        update_generator, slack_generator = make_noise_generators(
+            torch.device(self.args.device),
+            mode=self.args.privacy_rng_mode,
+            seed=self.args.dp_noise_seed,
+        )
+        self.dp_mechanism = DPAggZOMechanism(
+            method=self.args.method,
+            clip_threshold=self.args.dpzero_clip_threshold,
+            noise_multiplier=noise_multiplier,
+            expected_batch_size=expected_batch_size,
+            num_bins=self.args.num_slack_bins,
+            eta=self.args.slaclip_eta,
+            beta=self.args.slaclip_beta,
+            c_min=self.args.slaclip_c_min,
+            c_max=self.args.slaclip_c_max,
+            update_generator=update_generator,
+            slack_generator=slack_generator,
+        )
+        self.privacy_tracker = PrivacyTracker(
+            noise_multiplier=noise_multiplier,
+            sample_rate=self.args.dp_sample_rate,
+            delta=self.args.dp_delta,
+        )
+        self.dp_artifacts = RunArtifacts(self.args.output_dir)
+        self.dp_privacy_contract = {
+            "contract_version": 2,
+            "privacy_rng_mode": self.args.privacy_rng_mode,
+            "logging_mode": self.args.logging_mode,
+            "adjacency": self.args.adjacency,
+            "accountant": self.args.accountant,
+            "method": self.args.method,
+            "num_directions": int(self.args.n),
+            "initial_clip_threshold": float(self.args.dpzero_clip_threshold),
+            "num_slack_bins": self.dp_mechanism.num_bins,
+            "slaclip_eta": float(self.args.slaclip_eta),
+            "slaclip_beta": float(self.args.slaclip_beta),
+            "slaclip_c_min": float(self.args.slaclip_c_min),
+            "slaclip_c_max": float(self.args.slaclip_c_max),
+            "diagnostic_hist_bins": int(self.args.diagnostic_hist_bins),
+            "random_direction_seed": int(self.args.random_direction_seed),
+            "sampler_seed": self.args.sampler_seed,
+            "dp_noise_seed": self.args.dp_noise_seed,
+            "sample_rate": float(self.args.dp_sample_rate),
+            "delta": float(self.args.dp_delta),
+            "target_epsilon": float(self.args.dp_epsilon),
+            "expected_batch_size": expected_batch_size,
+            "noise_multiplier": float(noise_multiplier),
+            "total_steps": int(total_steps),
+            "pair_id": os.environ.get("DPAGGZO_PAIR_ID"),
+            "pair_config_hash": os.environ.get("DPAGGZO_CONFIG_HASH"),
+            "run_id": os.environ.get("DPAGGZO_RUN_ID"),
+        }
+
+        saved_state = self.dp_artifacts.load_state()
+        current_step = int(self.state.global_step)
+        event_steps = self.dp_artifacts.event_steps()
+        if current_step > 0 and saved_state is None:
+            raise RuntimeError(
+                "Cannot resume private training without dp_runtime_state.pt; "
+                "the privacy accountant would reset"
+            )
+        if current_step == 0 and (saved_state is not None or event_steps):
+            raise RuntimeError(
+                "Refusing a fresh private run in an output directory containing "
+                "DP runtime state or privacy events"
+            )
+        if saved_state is not None:
+            saved_step = int(saved_state["global_step"])
+            if saved_step != current_step:
+                raise RuntimeError(
+                    "DP runtime checkpoint step does not match TrainerState: "
+                    f"{saved_step} != {current_step}"
+                )
+            if saved_state.get("privacy_contract") != self.dp_privacy_contract:
+                raise RuntimeError(
+                    "DP runtime privacy contract does not match this invocation; "
+                    "RNG, logging, adjacency, method, seeds, and accounting settings "
+                    "are immutable across resume"
+                )
+            if event_steps and event_steps[-1] > saved_step:
+                raise RuntimeError(
+                    "privacy ledger is ahead of dp_runtime_state.pt; a prior release "
+                    "may be unaccounted, so resume is refused"
+                )
+            self._restore_mechanism_state(saved_state["mechanism"])
+            self.privacy_tracker.load_state_dict(saved_state["privacy"])
+
+            last_event_step = event_steps[-1] if event_steps else 0
+            if last_event_step < current_step:
+                logger.warning(
+                    "Privacy ledger ended at step %d while the committed DP state is %d; "
+                    "recording a conservative audit-gap marker",
+                    last_event_step,
+                    current_step,
+                )
+                self.dp_artifacts.append_event(
+                    {
+                        "step": current_step,
+                        "event_type": "audit_gap_marker",
+                        "missing_event_steps_after": int(last_event_step),
+                        "committed_accountant_steps": int(self.privacy_tracker.steps),
+                    }
+                )
+
+        metadata = {
+            "schema_version": 2,
+            "method": self.args.method,
+            "method_label": (
+                ("DPZero" if self.args.n == 1 else "DP-AggZO")
+                if self.args.method == "baseline"
+                else ("SlaClip+DPZero" if self.args.n == 1 else "SlaClip+DP-AggZO")
+            ),
+            "num_directions": int(self.args.n),
+            "num_slack_bins": (
+                None
+                if self.dp_mechanism.num_bins is None
+                else int(self.dp_mechanism.num_bins)
+            ),
+            "expected_batch_size": expected_batch_size,
+            "noise_multiplier": float(noise_multiplier),
+            "target_epsilon": float(self.args.dp_epsilon),
+            "delta": float(self.args.dp_delta),
+            "sample_rate": float(self.args.dp_sample_rate),
+            "accountant": self.args.accountant,
+            "adjacency": self.args.adjacency,
+            "privacy_rng_mode": self.args.privacy_rng_mode,
+            "dp_rng_state_persisted": self.args.privacy_rng_mode
+            == "reproducible_non_private",
+            "logging_mode": self.args.logging_mode,
+            "model_update_mechanism_accounted": True,
+            "contains_non_private_data": (
+                self.args.logging_mode == "diagnostic_non_private"
+            ),
+            "training_event_artifact_claim_eligible": (
+                self.args.privacy_rng_mode == "system"
+                and self.args.logging_mode == "dp_safe"
+            ),
+            "whole_output_artifact_dp_status": "not_established",
+            "accountant_scope": "per_arm_training_update_and_slack_releases",
+            "epsilon_semantics": "cumulative_per_arm_through_mechanism_step",
+            "evaluation_data_assumption": "public_required_not_verified",
+            "joint_pair_release_requires_composition": True,
+            "training_event_artifact_status": (
+                "eligible_under_stated_rng_and_data_assumptions"
+                if self.args.privacy_rng_mode == "system"
+                and self.args.logging_mode == "dp_safe"
+                else (
+                    "ineligible_reproducible_rng_and_exact_private_data"
+                    if self.args.privacy_rng_mode == "reproducible_non_private"
+                    and self.args.logging_mode == "diagnostic_non_private"
+                    else (
+                        "ineligible_reproducible_rng"
+                        if self.args.privacy_rng_mode == "reproducible_non_private"
+                        else "ineligible_contains_exact_private_data"
+                    )
+                )
+            ),
+            "rng_implementation": (
+                "system_entropy_seeded_torch_generator"
+                if self.args.privacy_rng_mode == "system"
+                else "explicit_seed_domain_separated_torch_generator"
+            ),
+            "cryptographically_secure_rng": False,
+            "privacy_contract": self.dp_privacy_contract,
+            "training_args": vars(self.args),
+        }
+        self.dp_artifacts.write_metadata(metadata)
+        if self.args.logging_mode == "diagnostic_non_private":
+            logger.warning(
+                "ANALYSIS-ONLY diagnostics are enabled: model-update releases "
+                "remain accounted, but this output directory contains exact "
+                "private training statistics and is not a DP release artifact."
+            )
+
+        logger.info(
+            "DP mechanism=%s, directions=%d, slack_bins=%s, expected_batch_size=%.6f, "
+            "noise_multiplier=%.6f",
+            self.args.method,
+            self.args.n,
+            str(self.dp_mechanism.num_bins),
+            expected_batch_size,
+            noise_multiplier,
+        )
 
     def get_train_dataloader(self) -> DataLoader:
         # combine poisson sampler
@@ -238,17 +558,19 @@ class OurTrainer(Trainer):
                 data_collator, description="training"
             )
 
-        generator = None
-        if self.args.world_size <= 1:
-            generator = torch.Generator()
-            # for backwards compatibility, we generate a seed here (which is sampled from a generator seeded with
-            # `args.seed`) if data_seed isn't provided.
-            # Further on in this method, we default to `args.seed` instead.
-            if self.args.data_seed is None:
-                seed = int(torch.empty((), dtype=torch.int64).random_().item())
-            else:
-                seed = self.args.data_seed
-            generator.manual_seed(seed)
+        if self.args.privacy_rng_mode == "system":
+            sampler_seed = secrets.randbits(63)
+        else:
+            if self.args.sampler_seed is None:
+                raise RuntimeError(
+                    "reproducible_non_private sampling requires an explicit seed"
+                )
+            sampler_seed = int(self.args.sampler_seed)
+            logger.info("Using explicit Poisson sampler seed %d", sampler_seed)
+
+        generator = torch.Generator()
+        rank_offset = int(getattr(self.args, "process_index", 0))
+        generator.manual_seed((sampler_seed + rank_offset) % (2**63 - 1))
 
         seed = (
             self.args.data_seed if self.args.data_seed is not None else self.args.seed
@@ -261,16 +583,17 @@ class OurTrainer(Trainer):
                 generator=generator,
             )
         else:
-            train_batch_sampler = DistributedUniformWithReplacementSampler(
+            train_batch_sampler = _DistributedPoissonSamplerWithEmptyBatches(
                 total_size=len(train_dataset),  # type: ignore[assignment, arg-type]
                 sample_rate=self.args.dp_sample_rate,
+                shuffle_seed=sampler_seed,
                 generator=generator,
             )
 
         return DataLoader(
             train_dataset,
             batch_sampler=train_batch_sampler,
-            collate_fn=data_collator,
+            collate_fn=_EmptyBatchCollator(data_collator),
             num_workers=self.args.dataloader_num_workers,
             pin_memory=self.args.dataloader_pin_memory,
             worker_init_fn=seed_worker,
@@ -284,6 +607,11 @@ class OurTrainer(Trainer):
         We overload the original training loop to add linear probing, MeZO, and DPZero.
         """
         self._train_batch_size = batch_size
+        if args.linear_probing and args.dpzero and args.dp_epsilon > 0:
+            raise RuntimeError(
+                "Private DP-AggZO runs cannot perform non-private linear probing "
+                "on the training data"
+            )
         # Data loader and number of training steps
         train_dataloader = self.get_train_dataloader()
 
@@ -450,31 +778,6 @@ class OurTrainer(Trainer):
             f"  Number of trainable parameters = {sum(p.numel() for p in model.parameters() if p.requires_grad)}"
         )
 
-        if self.args.dpzero:
-            if self.args.dp_epsilon > 0:
-                multiplier = get_noise_multiplier(target_epsilon=self.args.dp_epsilon* 0.95,
-                                                target_delta=self.args.dp_delta,
-                                                steps=max_steps,
-                                                sample_rate=self.args.dp_sample_rate,
-                                                )
-                # perturb size of dataset
-                b = 1 / (self.args.dp_epsilon * 0.05)
-                # Sample random noise from Laplace distribution
-                laplace_noise = torch.distributions.Laplace(loc=0, scale=b).sample()
-                noisy_batch_size = (
-                    len(self.train_dataset) + laplace_noise
-                ) * self.args.dp_sample_rate
-                print(f'noisy expected batch size {noisy_batch_size}')
-                
-                self.dpzero_gaussian_std = (
-                    multiplier * self.args.dpzero_clip_threshold / noisy_batch_size
-                )
-                print(f'L2-norm clipping for grads {self.args.dpzero_clip_threshold}')
-                print(f'Std of Gaussian to add to grad``mean\'\' {self.dpzero_gaussian_std}')
-            else:
-                print(f'Non-DP !')
-        
-
         self.state.epoch = 0
         start_time = time.time()
         epochs_trained = 0
@@ -527,6 +830,27 @@ class OurTrainer(Trainer):
         self.state.is_local_process_zero = self.is_local_process_zero()
         self.state.is_world_process_zero = self.is_world_process_zero()
 
+        # Dataset size or an explicitly supplied B is public. Both comparison
+        # arms use the same accountant without a separate size query.
+        self._setup_private_runtime(max_steps)
+        sampler_replayed = False
+        if (
+            self.args.privacy_rng_mode == "reproducible_non_private"
+            and self.state.global_step > 0
+        ):
+            replay_batch_sampler(
+                train_dataloader.batch_sampler, int(self.state.global_step)
+            )
+            steps_trained_in_current_epoch = 0
+            sampler_replayed = True
+            if steps_trained_progress_bar is not None:
+                steps_trained_progress_bar.close()
+                steps_trained_progress_bar = None
+            logger.info(
+                "Replayed %d deterministic Poisson sampler draws for resume",
+                self.state.global_step,
+            )
+
         # tr_loss is a tensor to avoid synchronization of TPUs through .item()
         tr_loss = torch.tensor(0.0).to(args.device)
         # _total_loss_scalar is updated everytime .item() has to be called on tr_loss and stores the sum of all losses
@@ -537,7 +861,7 @@ class OurTrainer(Trainer):
         self.control = self.callback_handler.on_train_begin(args, self.state, self.control)
 
         # Skip the first epochs_trained epochs to get the random state of the dataloader at the right point.
-        if not args.ignore_data_skip:
+        if not args.ignore_data_skip and not sampler_replayed:
             for epoch in range(epochs_trained):
                 is_random_sampler = hasattr(train_dataloader, "sampler") and isinstance(
                     train_dataloader.sampler, RandomSampler
@@ -576,10 +900,6 @@ class OurTrainer(Trainer):
 
             step = -1
             for step, inputs in enumerate(epoch_iterator):
-                if not inputs:
-                    print('empty batch, skip')
-                    continue
-                
                 # Skip past any already trained steps if resuming training
                 if steps_trained_in_current_epoch > 0:
                     steps_trained_in_current_epoch -= 1
@@ -600,99 +920,278 @@ class OurTrainer(Trainer):
                 for name, param in model.named_parameters():
                     if param.requires_grad:
                         self.named_parameters_to_optim.append((name, param))
-                
-                # set seed
+
+                all_random_seeds = direction_seeds(
+                    self.args.random_direction_seed,
+                    self.state.global_step,
+                    self.args.n,
+                )
+                empty_batch = not inputs
                 grads = []
-                all_random_seeds = np.random.randint(
-                    1000000000, size=self.args.n)
-                
-                for multi_d_idx in range(self.args.n):
-                    random_seed = all_random_seeds[multi_d_idx]
-                    torch.manual_seed(random_seed)
-                    # forward
-                    scaling_factor = 1
-                    scalar = scaling_factor * self.args.zo_eps  
-                    for name, param in self.named_parameters_to_optim:
-                        z = torch.normal(mean=0,std=1,size=param.data.size(),device=param.data.device,dtype=param.data.dtype)
-                        param.data = param.data + scalar * z 
-                        del z
-                    loss1 = self.zo_forward(model, inputs)
-                    # backward
-                    torch.manual_seed(random_seed)
-                    scaling_factor = -2
-                    scalar = scaling_factor * self.args.zo_eps
-                    for name, param in self.named_parameters_to_optim:
-                        z = torch.normal(mean=0,std=1,size=param.data.size(),device=param.data.device,dtype=param.data.dtype)
-                        param.data = param.data + scalar * z 
-                        del z
-                    loss2 = self.zo_forward(model, inputs)
-                    # set back
-                    torch.manual_seed(random_seed)
-                    scaling_factor = 1
-                    scalar = scaling_factor * self.args.zo_eps  
-                    for name, param in self.named_parameters_to_optim:
-                        z = torch.normal(mean=0,std=1,size=param.data.size(),device=param.data.device,dtype=param.data.dtype)
-                        param.data = param.data + scalar * z 
-                        del z
-                
-                    projected_grad = (loss1 - loss2) / (2 * self.args.zo_eps)
-                    grads.append(projected_grad)
-                
-                # Flatten and compute std
-                all_elemnts = torch.cat([g.view(-1) for g in grads])
-                std = torch.std(all_elemnts)
-                # Stack 
-                stacked_grads = torch.stack(grads, dim=0) / self.args.n
-                # clip
-                if self.args.dp_epsilon > 0:
-                    norms = torch.norm(stacked_grads, dim=0, keepdim=True)
-                    scaling_factors = self.args.dpzero_clip_threshold / norms
-                    scaling_factors = torch.clamp(scaling_factors, max=1.0)
+                if not empty_batch:
+                    private_batch_size = self._private_batch_size(inputs)
+                    for multi_d_idx in range(self.args.n):
+                        random_seed = int(all_random_seeds[multi_d_idx])
+                        torch.manual_seed(random_seed)
+                        scalar = self.args.zo_eps
+                        for name, param in self.named_parameters_to_optim:
+                            z = torch.normal(
+                                mean=0,
+                                std=1,
+                                size=param.data.size(),
+                                device=param.data.device,
+                                dtype=param.data.dtype,
+                            )
+                            param.data = param.data + scalar * z
+                            del z
+                        loss1 = self.zo_forward(model, inputs)
+
+                        torch.manual_seed(random_seed)
+                        scalar = -2 * self.args.zo_eps
+                        for name, param in self.named_parameters_to_optim:
+                            z = torch.normal(
+                                mean=0,
+                                std=1,
+                                size=param.data.size(),
+                                device=param.data.device,
+                                dtype=param.data.dtype,
+                            )
+                            param.data = param.data + scalar * z
+                            del z
+                        loss2 = self.zo_forward(model, inputs)
+
+                        torch.manual_seed(random_seed)
+                        scalar = self.args.zo_eps
+                        for name, param in self.named_parameters_to_optim:
+                            z = torch.normal(
+                                mean=0,
+                                std=1,
+                                size=param.data.size(),
+                                device=param.data.device,
+                                dtype=param.data.dtype,
+                            )
+                            param.data = param.data + scalar * z
+                            del z
+
+                        self._assert_per_example_loss(
+                            loss1, "positive perturbation", private_batch_size
+                        )
+                        self._assert_per_example_loss(
+                            loss2, "negative perturbation", private_batch_size
+                        )
+                        if loss1.shape != loss2.shape:
+                            raise RuntimeError("The two perturbed losses have different shapes")
+                        projected_grad = (loss1 - loss2) / (2 * self.args.zo_eps)
+                        grads.append(projected_grad)
+
+                    # Columns are per-example coefficient vectors. The division
+                    # by n is part of the DP-AggZO query definition.
+                    stacked_grads = torch.stack(grads, dim=0) / self.args.n
+                    if self.args.logging_mode == "diagnostic_non_private":
+                        self.current_flos += float(self.floating_point_ops(inputs))
                 else:
-                    scaling_factors = 1           
-                
-                clipped_grads = stacked_grads * scaling_factors
-                # avg and add noise
+                    # An empty Poisson sample is still a mechanism invocation.
+                    stacked_grads = torch.empty(
+                        (self.args.n, 0),
+                        dtype=torch.float32,
+                        device=self.args.device,
+                    )
+
+                release = None
                 if self.args.dp_epsilon > 0:
-                    mean_grad = clipped_grads.sum(dim=1) / noisy_batch_size
-                    gaussian_noise = torch.randn(torch.tensor(self.args.n), 
-                                                device=self.args.device) * (self.dpzero_gaussian_std)
-                    noisy_mean_grad = mean_grad + gaussian_noise
+                    if self.dp_mechanism is None or self.privacy_tracker is None:
+                        raise RuntimeError("Private runtime was not initialized")
+                    release = self.dp_mechanism.release(stacked_grads)
+                    noisy_mean_grad = release.update
+                    self.privacy_tracker.step()
                 else:
-                    noisy_mean_grad = clipped_grads.sum(dim=1) / stacked_grads.shape[1]
-                
-                self.current_flos += float(self.floating_point_ops(inputs))
-                del gaussian_noise
-                del stacked_grads
-                del clipped_grads
-                del grads
-                torch.cuda.empty_cache()
-                
+                    if stacked_grads.shape[1] == 0:
+                        noisy_mean_grad = torch.zeros(
+                            self.args.n, device=self.args.device
+                        )
+                    else:
+                        noisy_mean_grad = stacked_grads.mean(dim=1)
+
                 if (step + 1) % args.gradient_accumulation_steps == 0 or (
                     # last step in epoch but step is always smaller than gradient_accumulation_steps
                     steps_in_epoch <= args.gradient_accumulation_steps
                     and (step + 1) == steps_in_epoch
-                ):                    
-                    # update_start_time = time.time()
+                ):
+                    learning_rate = float(self._get_learning_rate())
                     for j in range(self.args.n):
-                        # restore random seeds
-                        random_seed = all_random_seeds[j]
+                        random_seed = int(all_random_seeds[j])
+                        scalar = learning_rate * noisy_mean_grad[j]
                         torch.manual_seed(random_seed)
-                        # update
                         for name, param in self.named_parameters_to_optim:
-                            z = torch.normal(mean=0,std=1,size=param.data.size(),device=param.data.device,dtype=param.data.dtype)                            
-                            if "bias" not in name and "layer_norm" not in name and "layernorm" not in name:
-                                param.data = param.data - self._get_learning_rate() * (noisy_mean_grad[j] * z + args.weight_decay * param.data)
-                            else:
-                                param.data = param.data - self._get_learning_rate() * (noisy_mean_grad[j] * z)
+                            z = torch.normal(
+                                mean=0,
+                                std=1,
+                                size=param.data.size(),
+                                device=param.data.device,
+                                dtype=param.data.dtype,
+                            )
+                            param.data = param.data - scalar * z
                             del z
-                            
-                    tr_loss_step = self.zo_forward(model, inputs).mean()
-                    tr_loss += tr_loss_step
-                    torch.cuda.empty_cache()
+
+                    # Decoupled weight decay is applied once per optimizer step.
+                    if self.args.weight_decay:
+                        decay = 1.0 - learning_rate * float(self.args.weight_decay)
+                        for name, param in self.named_parameters_to_optim:
+                            normalized_name = name.lower().replace("_", "")
+                            if "bias" not in normalized_name and "layernorm" not in normalized_name:
+                                param.data.mul_(decay)
 
                     self.state.global_step += 1
                     self.state.epoch = epoch + (step + 1) / steps_in_epoch
+
+                    event = {
+                        "event_type": "training_mechanism_release",
+                        "step": int(self.state.global_step),
+                        "max_steps": int(self.state.max_steps),
+                        "method": self.args.method,
+                        "num_directions": int(self.args.n),
+                        "learning_rate": learning_rate,
+                        "accountant_steps": (
+                            None
+                            if self.privacy_tracker is None
+                            else int(self.privacy_tracker.steps)
+                        ),
+                        "pair_id": os.environ.get("DPAGGZO_PAIR_ID"),
+                        "run_id": os.environ.get("DPAGGZO_RUN_ID"),
+                        "model_update_mechanism_accounted": release is not None,
+                        "contains_non_private_data": (
+                            self.args.logging_mode == "diagnostic_non_private"
+                        ),
+                        "training_event_artifact_claim_eligible": (
+                            release is not None
+                            and self.args.privacy_rng_mode == "system"
+                            and self.args.logging_mode == "dp_safe"
+                        ),
+                        "whole_output_artifact_dp_status": "not_established",
+                    }
+                    if release is not None:
+                        event.update(
+                            {
+                                "clip_threshold_used": float(release.threshold_used),
+                                "clip_threshold_next": float(release.threshold_next),
+                                "noise_std": float(release.noise_std),
+                                "noise_multiplier": float(
+                                    self.dp_mechanism.noise_multiplier
+                                ),
+                                "epsilon": float(self.privacy_tracker.epsilon()),
+                                "epsilon_semantics": (
+                                    "cumulative_per_arm_through_mechanism_step"
+                                ),
+                                "accountant_scope": (
+                                    "per_arm_training_update_and_slack_releases"
+                                ),
+                                "delta": float(self.args.dp_delta),
+                                "sample_rate": float(self.args.dp_sample_rate),
+                                "expected_batch_size": float(
+                                    self.dp_mechanism.expected_batch_size
+                                ),
+                            }
+                        )
+                        event.update(release.diagnostics)
+                        if release.slack_indicator is not None:
+                            slack_indicator = (
+                                release.slack_indicator.detach().float().cpu()
+                            )
+                            event["slack_indicator"] = slack_indicator.tolist()
+                            event["approx_unclipped_fraction"] = float(
+                                slack_indicator[0].item()
+                            )
+
+                    if self.args.logging_mode == "diagnostic_non_private":
+                        event["diagnostic_schema_version"] = 1
+                        event["elapsed_seconds"] = int(time.time() - start_time)
+                        event["realized_batch_size"] = int(stacked_grads.shape[1])
+                        event["diagnostic_value_space"] = (
+                            "per_example_zeroth_order_directional_coefficients"
+                        )
+                        event["non_private_diagnostics"] = non_private_diagnostics(
+                            stacked_grads,
+                            (
+                                float(release.threshold_used)
+                                if release is not None
+                                else float(self.args.dpzero_clip_threshold)
+                            ),
+                            hist_bins=self.args.diagnostic_hist_bins,
+                            expected_batch_size=(
+                                None
+                                if release is None
+                                else self.dp_mechanism.expected_batch_size
+                            ),
+                            released_update=(
+                                None if release is None else release.update
+                            ),
+                            slaclip_num_bins=(
+                                None
+                                if release is None
+                                else self.dp_mechanism.num_bins
+                            ),
+                            released_slack_indicator=(
+                                None
+                                if release is None
+                                else release.slack_indicator
+                            ),
+                        )
+                        event["clip_threshold_at_lower_bound"] = bool(
+                            release is not None
+                            and math.isclose(
+                                release.threshold_next,
+                                self.args.slaclip_c_min,
+                                rel_tol=0.0,
+                                abs_tol=0.0,
+                            )
+                        )
+                        event["clip_threshold_at_upper_bound"] = bool(
+                            release is not None
+                            and math.isclose(
+                                release.threshold_next,
+                                self.args.slaclip_c_max,
+                                rel_tol=0.0,
+                                abs_tol=0.0,
+                            )
+                        )
+                        if not empty_batch:
+                            with torch.no_grad():
+                                private_batch_loss = self.zo_forward(model, inputs).mean()
+                            event["post_update_private_batch_loss"] = float(
+                                private_batch_loss.item()
+                            )
+
+                    if release is not None and self.dp_artifacts is not None:
+                        self.dp_artifacts.save_state(
+                            global_step=self.state.global_step,
+                            mechanism_state=self._mechanism_state_for_artifact(),
+                            privacy_state=self.privacy_tracker.state_dict(),
+                            privacy_contract=self.dp_privacy_contract,
+                        )
+                        # Persist the non-rollbackable accountant/mechanism state
+                        # before exposing any DP-derived event or callback log.
+                        self.dp_artifacts.append_event(event)
+
+                    scalar_logs = {
+                        key: value
+                        for key, value in event.items()
+                        if key
+                        not in {
+                            "elapsed_seconds",
+                            "realized_batch_size",
+                            "post_update_private_batch_loss",
+                        }
+                        and isinstance(value, (int, float))
+                        and math.isfinite(float(value))
+                    }
+                    self.log(scalar_logs)
+                    logger.info(str(scalar_logs))
+
+                    del noisy_mean_grad
+                    del stacked_grads
+                    del grads
+                    torch.cuda.empty_cache()
+
                     self.control = self.callback_handler.on_step_end(args, self.state, self.control)
 
                     self._maybe_log_save_evaluate(tr_loss, model, trial, epoch, ignore_keys_for_eval)
@@ -740,18 +1239,14 @@ class OurTrainer(Trainer):
 
             self._load_best_model()
 
-        # add remaining tr_loss
-        self._total_loss_scalar += tr_loss.item()
-        train_loss = self._total_loss_scalar / self.state.global_step
-
-        metrics = speed_metrics("train", start_time, num_samples=num_train_samples, num_steps=self.state.max_steps)
-        self.store_flos()
-        metrics["total_flos"] = self.state.total_flos
-        metrics["train_loss"] = train_loss
+        # Exact loss/timing/batch-size values stay only in the owner-readable
+        # privacy ledger. Do not forward them to callbacks, stdout, or remote
+        # experiment trackers, even in analysis mode.
+        train_loss = 0.0
+        metrics = {"train_steps": int(self.state.global_step)}
+        self._memory_tracker.stop_and_update_metrics({})
 
         self.is_in_train = False
-
-        self._memory_tracker.stop_and_update_metrics(metrics)
 
         self.log(metrics)
 
@@ -801,7 +1296,7 @@ class OurTrainer(Trainer):
             inputs = self._prepare_inputs(inputs)
             with self.compute_loss_context_manager():
                 loss = self.compute_loss(model, inputs)
-            if self.args.n_gpu > 1:
+            if self.args.n_gpu > 1 and not self.args.dpzero:
                 # Warning: this is copied from the original Huggingface Trainer. Untested.
                 loss = loss.mean()  # mean() to average on multi-gpu parallel training
         return loss.detach()
@@ -827,7 +1322,9 @@ class OurTrainer(Trainer):
                 output_text.append(self.tokenizer.decode(outputs[i][inputs["input_ids"].size(1):], skip_special_tokens=True).strip())
             f1s = [f1(output_text[i], inputs['gold'][i]) for i in range(len(output_text))]
         
-        return -torch.tensor(np.mean(f1s), dtype=torch.float32)
+        return -torch.tensor(
+            f1s, dtype=torch.float32, device=inputs["input_ids"].device
+        )
     
 
     def compute_loss(self, model, inputs, return_outputs=False):
@@ -896,56 +1393,6 @@ class OurTrainer(Trainer):
         self.zo_perturb_parameters(scaling_factor=1)
         
         return loss1
-
-    ############## DPZero ##############
-
-    def dpzero_clip(self, loss_diff, C=1.):
-        tmp = torch.min(torch.ones_like(loss_diff), torch.div(C * torch.ones_like(loss_diff), torch.abs(loss_diff)))
-        num_less_than_one = torch.sum(tmp<1).item()
-        return torch.mul(tmp, loss_diff)
-
-
-    def dpzero_step(self, model, inputs, noisy_batch_size):
-        """
-        Estimate gradient by DPZero with clipping and noise injection. Return the loss from f(theta + z)
-        """
-        args = self.args
-
-        # What parameters to optimize
-        self.named_parameters_to_optim = []
-        for name, param in model.named_parameters():
-            if param.requires_grad:
-                self.named_parameters_to_optim.append((name, param))
-
-        # Sample the random seed for sampling z
-        self.zo_random_seed = np.random.randint(1000000000)
-
-        # First function evaluation
-        self.zo_perturb_parameters(scaling_factor=1)
-        loss1 = self.zo_forward(model, inputs)
-
-        # Second function evaluation
-        self.zo_perturb_parameters(scaling_factor=-2)
-        loss2 = self.zo_forward(model, inputs)
-
-        # Gradient clipping and adding noise
-        loss_diff = ((loss1 - loss2) / (2 * self.args.zo_eps))
-        
-        if self.args.dp_epsilon > 0:
-            # poisson divided by noisy expected batch size
-            self.projected_grad = self.dpzero_clip(loss_diff, self.args.dpzero_clip_threshold).sum() / noisy_batch_size
-            self.projected_grad += torch.randn(1).item() * self.dpzero_gaussian_std
-        else:
-            self.projected_grad = self.dpzero_clip(loss_diff, self.args.dpzero_clip_threshold).mean()
-            
-        # No gradient accumulation support
-        assert self.args.gradient_accumulation_steps == 1
-
-        # Reset model back to its parameters at start of step
-        self.zo_perturb_parameters(scaling_factor=1)
-
-        return loss1.mean()
-
 
     def zo_update(self, model):
         """

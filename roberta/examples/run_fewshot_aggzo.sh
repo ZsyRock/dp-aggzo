@@ -1,4 +1,8 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+cd "$SCRIPT_DIR/.."
 
 # Main settings with default values
 TASK=${TASK:-"SST-2"}           # see all the options in the "cases" below
@@ -11,8 +15,12 @@ TAG=${TAG:-}                    # set a tag to distinguish and aggregate runs in
 NUM_GPU=${NUM_GPU:-1}           # by default use 1 GPU, set to 0 for CPU-only training
 OPT=${OPT:-"adam"}
 STEPS=${STEPS:-1000}
+RUN_TEST=${RUN_TEST:-0}
+PYTHON_BIN=${PYTHON_BIN:-python}
+RESULT_ROOT=${RESULT_ROOT:-result}
+LOAD_KERNELS=${LOAD_KERNELS:-}
 
-TASK_EXTRA=""
+TASK_EXTRA=()
 case $TASK in
     SST-2)
         TEMPLATE=*cls**sent_0*_It_was*mask*.*sep+*
@@ -21,7 +29,7 @@ case $TASK in
     sst-5)
         TEMPLATE=*cls**sent_0*_It_was*mask*.*sep+*
         MAPPING="{0:'terrible',1:'bad',2:'okay',3:'good',4:'great'}"
-        TASK_EXTRA="--first_sent_limit 110 --other_sent_limit 20 --double_demo"
+        TASK_EXTRA=(--first_sent_limit 110 --other_sent_limit 20 --double_demo)
         ;;
     QQP)
         TEMPLATE=*cls**sent_0**mask*,*+sentl_1**sep+*
@@ -34,32 +42,32 @@ case $TASK in
     MNLI)
         TEMPLATE=*cls**sent-_0*?*mask*,*+sentl_1**sep+*
         MAPPING="{'contradiction':'No','entailment':'Yes','neutral':'Maybe'}"
-        TASK_EXTRA="--max_seq_len 256 --first_sent_limit 240"
+        TASK_EXTRA=(--max_seq_len 256 --first_sent_limit 240)
         ;;
     SNLI)
         TEMPLATE=*cls**sent-_0*?*mask*,*+sentl_1**sep+*
         MAPPING="{'contradiction':'No','entailment':'Yes','neutral':'Maybe'}"
-        TASK_EXTRA="--max_seq_len 256 --num_sample 4"
+        TASK_EXTRA=(--max_seq_len 256 --num_sample 4)
         ;;
     trec)
         TEMPLATE="*cls**mask*:*+sent_0**sep+*"
         MAPPING="{0:'Description',1:'Entity',2:'Expression',3:'Human',4:'Location',5:'Number'}"
-        TASK_EXTRA="--first_sent_limit 110"
+        TASK_EXTRA=(--first_sent_limit 110)
         ;;
     mr)
         TEMPLATE=*cls**sent_0*_It_was*mask*.*sep+*
         MAPPING="{0:'terrible',1:'great'}"
-        TASK_EXTRA="--first_sent_limit 110 --other_sent_limit 50"
+        TASK_EXTRA=(--first_sent_limit 110 --other_sent_limit 50)
         ;;
     cr)
         TEMPLATE=*cls**sent_0*_It_was*mask*.*sep+*
         MAPPING="{0:'terrible',1:'great'}"
-        TASK_EXTRA="--first_sent_limit 110 --other_sent_limit 50"
+        TASK_EXTRA=(--first_sent_limit 110 --other_sent_limit 50)
         ;;
     mpqa)
         TEMPLATE=*cls**sent_0*_It_was*mask*.*sep+*
         MAPPING="{0:'terrible',1:'great'}"
-        TASK_EXTRA="--first_sent_limit 110"
+        TASK_EXTRA=(--first_sent_limit 110)
         ;;
     CoLA)
         TEMPLATE=*cls**sent_0*_This_is*mask*.*sep+*
@@ -68,7 +76,7 @@ case $TASK in
     subj)
         TEMPLATE=*cls**sent_0*_This_is*mask*.*sep+*
         MAPPING="{0:'subjective',1:'objective'}"
-        TASK_EXTRA="--first_sent_limit 110 --other_sent_limit 50"
+        TASK_EXTRA=(--first_sent_limit 110 --other_sent_limit 50)
         ;;
     MRPC)
         TEMPLATE=*cls**sent_0**mask*,*+sentl_1**sep+*
@@ -77,28 +85,46 @@ case $TASK in
     RTE)
         TEMPLATE=*cls**sent-_0*?*mask*,*+sentl_1**sep+*
         MAPPING="{'not_entailment':'No','entailment':'Yes'}"
-        TASK_EXTRA="--max_seq_len 256 --first_sent_limit 240"
+        TASK_EXTRA=(--max_seq_len 256 --first_sent_limit 240)
         ;;
 esac
 
-ALL_ARGS_TOGETHER="
-    --model_name_or_path $MODEL --few_shot_type $TYPE
-    --task_name $TASK --template $TEMPLATE --mapping $MAPPING
-    --data_dir data/k-shot-1k-test/$TASK/$K-$SEED
-    --overwrite_output_dir --output_dir result/$TASK-$MODEL-$TYPE-$TRAINER-$TAG$GRID_TAG/$K-$SEED
-    --num_k $K
-    --tag $TAG
+PREDICT_ARGS=()
+if [[ "$RUN_TEST" == "1" ]]; then
+    PREDICT_ARGS=(--do_predict)
+fi
+OUTPUT_DIR=${OUTPUT_DIR:-$RESULT_ROOT/$TASK-$MODEL-$TYPE-$TRAINER-$TAG$GRID_TAG/$K-$SEED}
+
+LOAD_KERNELS_ARGS=()
+if [[ -n "$LOAD_KERNELS" ]]; then
+    read -r -a LOAD_KERNELS_ARGS <<< "$LOAD_KERNELS"
+fi
+
+ALL_ARGS_TOGETHER=(
+    --model_name_or_path "$MODEL"
+    --few_shot_type "$TYPE"
+    --task_name "$TASK"
+    --template "$TEMPLATE"
+    --mapping "$MAPPING"
+    --data_dir "data/k-shot-1k-test/$TASK/$K-$SEED"
+    --overwrite_output_dir
+    --output_dir "$OUTPUT_DIR"
+    --num_k "$K"
+    --tag "$TAG"
     --max_seq_length 128
-    --seed $SEED
-    --do_eval --do_predict --do_train
-    --trainer $TRAINER
-    --optimizer $OPT --max_steps $STEPS
+    --seed "$SEED"
+    --do_eval
+    --do_train
+    "${PREDICT_ARGS[@]}"
+    --trainer "$TRAINER"
+    --optimizer "$OPT"
+    --max_steps "$STEPS"
     --logging_steps 10
     --per_device_eval_batch_size 4
-    $TASK_EXTRA
-    $LOAD_KERNELS
-    $@
-"
+    "${TASK_EXTRA[@]}"
+    "${LOAD_KERNELS_ARGS[@]}"
+    "$@"
+)
 
 if [[ $NUM_GPU > 1 ]]; then
     # Randomly set a port number
@@ -108,11 +134,9 @@ if [[ $NUM_GPU > 1 ]]; then
     # Allow multiple threads
     export OMP_NUM_THREADS=8
 
-    python -m torch.distributed.launch --nproc_per_node $NUM_GPU --master_port $PORT_ID run_aggzo.py \
-        $ALL_ARGS_TOGETHER
+    "$PYTHON_BIN" -m torch.distributed.launch --nproc_per_node "$NUM_GPU" --master_port "$PORT_ID" run_aggzo.py \
+        "${ALL_ARGS_TOGETHER[@]}"
 else
-    python run_aggzo.py \
-        $ALL_ARGS_TOGETHER
+    "$PYTHON_BIN" run_aggzo.py \
+        "${ALL_ARGS_TOGETHER[@]}"
 fi
-
-rm -rf result/$TASK-$MODEL-$TYPE-$TRAINER-$TAG$GRID_TAG/$K-$SEED

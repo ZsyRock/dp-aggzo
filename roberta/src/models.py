@@ -112,14 +112,26 @@ def model_for_prompting_forward_dpzero(
             # Regression task
             if model.label_word_list is not None:
                 labels = torch.stack([1 - (labels.view(-1) - model.lb) / (model.ub - model.lb), (labels.view(-1) - model.lb) / (model.ub - model.lb)], -1)
-                loss = nn.KLDivLoss(log_target=True)(logits.view(-1, 2), labels)
+                if dpzero:
+                    loss = F.kl_div(
+                        logits.view(-1, 2), labels, reduction="none", log_target=True
+                    ).sum(dim=-1)
+                else:
+                    loss = nn.KLDivLoss(log_target=True)(logits.view(-1, 2), labels)
             else:
                 labels = (labels.float().view(-1) - model.lb) / (model.ub - model.lb)
-                loss =  nn.MSELoss()(logits.view(-1), labels)
+                loss = nn.MSELoss(reduction="none" if dpzero else "mean")(
+                    logits.view(-1), labels
+                )
         else:
             if model.model_args.l2_loss:
                 coords = torch.nn.functional.one_hot(labels.squeeze(), model.config.num_labels).float()
-                loss =  nn.MSELoss()(logits.view(-1, logits.size(-1)), coords)
+                if dpzero:
+                    loss = F.mse_loss(
+                        logits.view(-1, logits.size(-1)), coords, reduction="none"
+                    ).mean(dim=-1)
+                else:
+                    loss = nn.MSELoss()(logits.view(-1, logits.size(-1)), coords)
             else:
                 if dpzero:
                     loss =  nn.CrossEntropyLoss(reduction='none')(logits.view(-1, logits.size(-1)), labels.view(-1))
