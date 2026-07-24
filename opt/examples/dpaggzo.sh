@@ -85,6 +85,7 @@ BATCH_TAG=${EXPECTED_BATCH_SIZE:-auto}
 BINS_TAG=${NUM_SLACK_BINS:-auto}
 TAG=${TAG:-${METHOD}-${MODE}-n${N}-steps${STEPS}-q${DP_SAMPLE_RATE}-b${BATCH_TAG}-lr${LR}-zoeps${EPS}-seed${SEED}-eps${DP_EPS}-delta${DP_DELTA}-adj${ADJACENCY}-c0${DP_CLIP}-bins${BINS_TAG}-eta${SLACLIP_ETA}-beta${SLACLIP_BETA}-cmin${SLACLIP_C_MIN}-cmax${SLACLIP_C_MAX}-rdir${RANDOM_DIRECTION_SEED}-sampler${SAMPLER_SEED}-rng${PRIVACY_RNG_MODE}-dnoise${DP_NOISE_SEED:-none}-log${LOGGING_MODE}-hist${DIAGNOSTIC_HIST_BINS}}
 OUTPUT_DIR=${OUTPUT_DIR:-result/${TASK}-${MODEL_NAME}-${TAG}}
+RESULT_FILE=${RESULT_FILE:-$OUTPUT_DIR/final_metrics.json}
 
 PRIVACY_ARGS=(
     --method "$METHOD"
@@ -121,6 +122,7 @@ echo "Expected batch size: ${EXPECTED_BATCH_SIZE:-sample_rate*public_train_size}
     --model_name "$MODEL" \
     --task_name "$TASK" \
     --output_dir "$OUTPUT_DIR" \
+    --result_file "$RESULT_FILE" \
     --tag "$TAG" \
     --train_set_seed "$SEED" \
     --num_train "$TRAIN" \
