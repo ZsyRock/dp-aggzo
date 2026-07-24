@@ -140,6 +140,19 @@ class OurArguments(TrainingArguments):
     logging_mode: str = "dp_safe"
     diagnostic_hist_bins: int = 32
 
+    # Analysis-only oracle-MSE experiment.  The comma-separated values denote
+    # completed optimizer steps, so step 0 is the initial task model and step
+    # 100 is the model after exactly 100 private updates.  At each selected
+    # state the trainer freezes theta, the sampled batch, and the public random
+    # directions, then compares five clipping thresholds with paired noise.
+    oracle_mse_steps: str = ""
+    oracle_mse_noise_pairs: int = 8
+    oracle_mse_seed: int = 20260724
+    oracle_mse_probe_batches: int = 1
+    oracle_mse_c_min: float = 1e-8
+    oracle_mse_c_max: Optional[float] = None
+    oracle_mse_save_final: bool = True
+
 
 def validate_dp_aggzo_args(args: OurArguments) -> None:
     """Fail fast on configurations that invalidate a paired DP experiment."""
@@ -222,6 +235,56 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
     scheduler_name = getattr(args.lr_scheduler_type, "value", str(args.lr_scheduler_type))
     if args.trainer == "zo" and scheduler_name != "constant":
         raise ValueError("The custom DP-AggZO loop currently requires a constant LR schedule")
+
+    oracle_steps = []
+    if args.oracle_mse_steps.strip():
+        try:
+            oracle_steps = [
+                int(value.strip())
+                for value in args.oracle_mse_steps.split(",")
+                if value.strip()
+            ]
+        except ValueError as exc:
+            raise ValueError(
+                "--oracle_mse_steps must be a comma-separated list of integers"
+            ) from exc
+        if not oracle_steps or len(set(oracle_steps)) != len(oracle_steps):
+            raise ValueError("--oracle_mse_steps must contain unique integers")
+        if any(step < 0 or step >= args.max_steps for step in oracle_steps):
+            raise ValueError(
+                "--oracle_mse_steps values must satisfy 0 <= step < max_steps; "
+                "the final state is archived separately"
+            )
+        if oracle_steps != sorted(oracle_steps):
+            raise ValueError("--oracle_mse_steps must be strictly increasing")
+        if not args.dpzero or args.dp_epsilon <= 0 or args.trainer != "zo":
+            raise ValueError("oracle-MSE analysis requires private DP-AggZO training")
+        if args.logging_mode != "diagnostic_non_private":
+            raise ValueError(
+                "oracle-MSE analysis exposes exact coefficients and requires "
+                "--logging_mode diagnostic_non_private"
+            )
+        if args.privacy_rng_mode != "reproducible_non_private":
+            raise ValueError(
+                "oracle-MSE analysis requires reproducible_non_private RNG mode"
+            )
+        if args.random_direction_seed < 0:
+            raise ValueError(
+                "oracle-MSE analysis requires a persisted random-direction seed"
+            )
+    if args.oracle_mse_noise_pairs <= 0:
+        raise ValueError("--oracle_mse_noise_pairs must be positive")
+    if args.oracle_mse_probe_batches <= 0:
+        raise ValueError("--oracle_mse_probe_batches must be positive")
+    if args.oracle_mse_seed < 0:
+        raise ValueError("--oracle_mse_seed must be non-negative")
+    if args.oracle_mse_c_min <= 0:
+        raise ValueError("--oracle_mse_c_min must be positive")
+    if (
+        args.oracle_mse_c_max is not None
+        and args.oracle_mse_c_max < args.oracle_mse_c_min
+    ):
+        raise ValueError("--oracle_mse_c_max must be >= --oracle_mse_c_min")
 
 
 def parse_args():

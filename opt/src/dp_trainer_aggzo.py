@@ -19,6 +19,8 @@ The Trainer class, to easily train a 🤗 Transformers from scratch or finetune 
 import contextlib
 import functools
 import glob
+import hashlib
+import io
 import inspect
 import math
 import os
@@ -31,7 +33,7 @@ import time
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import copy
 from .metrics import f1
 import numpy as np
@@ -155,6 +157,8 @@ from transformers.utils import (
 from transformers.utils.generic import ContextManagers
 from opacus.accountants.utils import get_noise_multiplier
 from dp_aggzo.mechanism import DPAggZOMechanism
+from dp_aggzo.oracle_artifacts import save_oracle_snapshot, verify_snapshot
+from dp_aggzo.oracle_shadow import run_shadow_loss_experiment
 from dp_aggzo.runtime import (
     PrivacyTracker,
     RunArtifacts,
@@ -278,6 +282,717 @@ class OurTrainer(Trainer):
         self.privacy_tracker = None
         self.dp_artifacts = None
         self.dp_privacy_contract = None
+        self._oracle_probe_batches_cache = None
+
+    @staticmethod
+    def _oracle_steps(args) -> Tuple[int, ...]:
+        value = str(getattr(args, "oracle_mse_steps", "")).strip()
+        if not value:
+            return ()
+        return tuple(int(item.strip()) for item in value.split(",") if item.strip())
+
+    @staticmethod
+    def _oracle_stage_label(state_step: int, max_steps: int) -> str:
+        if state_step == 0:
+            return "initial"
+        if state_step >= max_steps:
+            return "final"
+        fraction = state_step / max_steps
+        if fraction <= 0.2:
+            return "early"
+        if fraction <= 0.65:
+            return "middle"
+        return "late"
+
+    @classmethod
+    def _oracle_cpu_clone(cls, value):
+        if isinstance(value, torch.Tensor):
+            return value.detach().cpu().clone()
+        if isinstance(value, Mapping):
+            return {
+                key: cls._oracle_cpu_clone(item) for key, item in value.items()
+            }
+        if isinstance(value, tuple):
+            return tuple(cls._oracle_cpu_clone(item) for item in value)
+        if isinstance(value, list):
+            return [cls._oracle_cpu_clone(item) for item in value]
+        return copy.deepcopy(value)
+
+    @staticmethod
+    def _oracle_object_sha256(value: Any) -> str:
+        buffer = io.BytesIO()
+        torch.save(value, buffer)
+        return hashlib.sha256(buffer.getvalue()).hexdigest()
+
+    @classmethod
+    def _oracle_states_equal(cls, left: Any, right: Any) -> bool:
+        if isinstance(left, torch.Tensor) and isinstance(right, torch.Tensor):
+            return bool(torch.equal(left.detach().cpu(), right.detach().cpu()))
+        if isinstance(left, Mapping) and isinstance(right, Mapping):
+            return set(left) == set(right) and all(
+                cls._oracle_states_equal(left[key], right[key]) for key in left
+            )
+        if isinstance(left, (tuple, list)) and isinstance(right, (tuple, list)):
+            return len(left) == len(right) and all(
+                cls._oracle_states_equal(a, b) for a, b in zip(left, right)
+            )
+        return left == right
+
+    def _oracle_probe_batches(self) -> List[Dict[str, Any]]:
+        if self._oracle_probe_batches_cache is not None:
+            return self._oracle_probe_batches_cache
+        if self.eval_dataset is None:
+            raise RuntimeError("oracle-MSE analysis requires a public probe/eval dataset")
+
+        requested = int(self.args.oracle_mse_probe_batches)
+        batches = []
+        for batch in self.get_eval_dataloader():
+            if not batch:
+                continue
+            batches.append(self._oracle_cpu_clone(batch))
+            if len(batches) == requested:
+                break
+        if len(batches) != requested:
+            raise RuntimeError(
+                f"oracle-MSE requested {requested} probe batches but found {len(batches)}"
+            )
+        self._oracle_probe_batches_cache = batches
+        return batches
+
+    def _oracle_probe_loss(self, model: nn.Module) -> float:
+        total = 0.0
+        count = 0
+        for cached_batch in self._oracle_probe_batches():
+            batch = self._oracle_cpu_clone(cached_batch)
+            loss = self.zo_forward(model, batch)
+            if not isinstance(loss, torch.Tensor) or not loss.is_floating_point():
+                raise RuntimeError("oracle probe loss must be a floating tensor")
+            values = loss.detach().float().reshape(-1)
+            if values.numel() == 0 or not bool(torch.isfinite(values).all().item()):
+                raise RuntimeError("oracle probe loss is empty or non-finite")
+            total += float(values.sum().item())
+            count += int(values.numel())
+        return total / count
+
+    @staticmethod
+    def _oracle_capture_global_rng() -> Dict[str, Any]:
+        return {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch_cpu": torch.random.get_rng_state().clone(),
+            "torch_cuda": (
+                [state.clone() for state in torch.cuda.get_rng_state_all()]
+                if torch.cuda.is_available()
+                else None
+            ),
+        }
+
+    @staticmethod
+    def _oracle_restore_global_rng(state: Mapping[str, Any]) -> None:
+        random.setstate(state["python"])
+        np.random.set_state(state["numpy"])
+        torch.random.set_rng_state(state["torch_cpu"])
+        if state["torch_cuda"] is not None:
+            torch.cuda.set_rng_state_all(state["torch_cuda"])
+
+    @staticmethod
+    def _oracle_restore_parameters(
+        named_parameters: Sequence[Tuple[str, nn.Parameter]],
+        frozen_parameters: Sequence[torch.Tensor],
+    ) -> None:
+        with torch.no_grad():
+            for (_, parameter), frozen in zip(named_parameters, frozen_parameters):
+                parameter.data.copy_(frozen)
+
+    def _oracle_apply_update(
+        self,
+        coefficient_update: torch.Tensor,
+        random_seeds: Sequence[int],
+        learning_rate: float,
+        *,
+        apply_weight_decay: bool = True,
+    ) -> None:
+        if coefficient_update.ndim != 1 or coefficient_update.shape[0] != len(random_seeds):
+            raise ValueError("oracle coefficient update/direction shape mismatch")
+        # The real mechanism emits float32 for the fp16 OPT coefficient path.
+        update = coefficient_update.detach().to(
+            device=self.args.device, dtype=torch.float32
+        )
+        with torch.no_grad():
+            for direction_index, random_seed in enumerate(random_seeds):
+                scalar = learning_rate * update[direction_index]
+                torch.manual_seed(int(random_seed))
+                for _name, parameter in self.named_parameters_to_optim:
+                    direction = torch.normal(
+                        mean=0,
+                        std=1,
+                        size=parameter.data.size(),
+                        device=parameter.data.device,
+                        dtype=parameter.data.dtype,
+                    )
+                    parameter.data.sub_(scalar * direction)
+                    del direction
+
+            if apply_weight_decay:
+                self._oracle_apply_weight_decay(learning_rate)
+
+    def _oracle_apply_weight_decay(self, learning_rate: float) -> None:
+        """Replay only the decoupled weight-decay part of one training step."""
+
+        if not self.args.weight_decay:
+            return
+        decay = 1.0 - learning_rate * float(self.args.weight_decay)
+        with torch.no_grad():
+            for name, parameter in self.named_parameters_to_optim:
+                normalized_name = name.lower().replace("_", "")
+                if "bias" not in normalized_name and "layernorm" not in normalized_name:
+                    parameter.data.mul_(decay)
+
+    def _oracle_direction_weighted_error(
+        self,
+        coefficient_error: torch.Tensor,
+        random_seeds: Sequence[int],
+    ) -> float:
+        """Return ``sum_param ||Z delta||^2`` for the actual fixed directions.
+
+        The release and reference have already been independently downcast by
+        :mod:`dp_aggzo.oracle_shadow`; this method repeats that float32 contract
+        defensively.  Local per-seed generators reproduce ``torch.manual_seed``
+        without advancing the real training RNG.  One float32 accumulator is
+        held per parameter tensor, avoiding a full-model direction matrix.
+        """
+
+        if coefficient_error.ndim != 1 or coefficient_error.shape[0] != len(
+            random_seeds
+        ):
+            raise ValueError("oracle coefficient error/direction shape mismatch")
+        downcast = coefficient_error.detach().to(
+            device=self.args.device, dtype=torch.float32
+        )
+        if not bool(torch.isfinite(downcast).all().item()):
+            raise ValueError("oracle coefficient error must be finite")
+        coefficient_values = [
+            float(value) for value in downcast.detach().cpu().tolist()
+        ]
+        generators_by_device: Dict[str, List[torch.Generator]] = {}
+        squared_norm = 0.0
+        with torch.no_grad():
+            for _name, parameter in self.named_parameters_to_optim:
+                device_key = str(parameter.data.device)
+                if device_key not in generators_by_device:
+                    generators = []
+                    for random_seed in random_seeds:
+                        generator = torch.Generator(device=parameter.data.device)
+                        generator.manual_seed(int(random_seed))
+                        generators.append(generator)
+                    generators_by_device[device_key] = generators
+
+                accumulator = torch.zeros_like(
+                    parameter.data, dtype=torch.float32, memory_format=torch.preserve_format
+                )
+                for scalar, generator in zip(
+                    coefficient_values, generators_by_device[device_key]
+                ):
+                    # Generate even for scalar==0 so each seed remains aligned
+                    # with the parameter order used by the real update path.
+                    direction = torch.normal(
+                        mean=0,
+                        std=1,
+                        size=parameter.data.size(),
+                        generator=generator,
+                        device=parameter.data.device,
+                        dtype=parameter.data.dtype,
+                    )
+                    accumulator.add_(direction, alpha=scalar)
+                    del direction
+                squared_norm += float(
+                    accumulator.square().sum(dtype=torch.float64).item()
+                )
+                del accumulator
+        if not math.isfinite(squared_norm):
+            raise RuntimeError("direction-weighted parameter error is non-finite")
+        return squared_norm
+
+    def _oracle_model_saver(self, model_directory: Path, batch_sampler: Any) -> None:
+        """Save a state-consistent analysis bundle beneath ``model_directory``."""
+
+        self.save_model(str(model_directory), _internal_call=True)
+        self.state.save_to_json(str(model_directory / TRAINER_STATE_NAME))
+        if self.optimizer is not None:
+            torch.save(self.optimizer.state_dict(), model_directory / OPTIMIZER_NAME)
+        if self.lr_scheduler is not None:
+            torch.save(self.lr_scheduler.state_dict(), model_directory / SCHEDULER_NAME)
+        if getattr(self, "scaler", None) is not None:
+            torch.save(self.scaler.state_dict(), model_directory / SCALER_NAME)
+        self._save_rng_state(str(model_directory))
+
+        sampler_generator = getattr(batch_sampler, "generator", None)
+        torch.save(
+            {
+                "schema_version": 1,
+                "sampler_seed": self.args.sampler_seed,
+                "completed_mechanism_steps": int(self.state.global_step),
+                "generator_state_after_current_draw": (
+                    None
+                    if sampler_generator is None
+                    else sampler_generator.get_state().detach().cpu().clone()
+                ),
+                "resume_contract": (
+                    "replay sampler_seed for completed_mechanism_steps; a pre-update "
+                    "snapshot also stores the already-drawn coefficient batch"
+                ),
+            },
+            model_directory / "sampler_state.pt",
+        )
+
+        if self.dp_mechanism is not None and self.privacy_tracker is not None:
+            torch.save(
+                {
+                    "schema_version": 2,
+                    "global_step": int(self.state.global_step),
+                    "mechanism": self._mechanism_state_for_artifact(),
+                    "privacy": self.privacy_tracker.state_dict(),
+                    "privacy_contract": dict(self.dp_privacy_contract),
+                },
+                model_directory / "dp_runtime_state.pt",
+            )
+        if self.dp_artifacts is not None:
+            if self.dp_artifacts.events_path.exists():
+                shutil.copy2(
+                    self.dp_artifacts.events_path,
+                    model_directory / "privacy_events_prefix.jsonl",
+                )
+            else:
+                (model_directory / "privacy_events_prefix.jsonl").touch()
+            if self.dp_artifacts.metadata_path.exists():
+                shutil.copy2(
+                    self.dp_artifacts.metadata_path,
+                    model_directory / "resolved_config.json",
+                )
+
+    def _oracle_snapshot_metadata(
+        self,
+        *,
+        state_step: int,
+        batch_sampler: Any,
+        direction_seed_values: Optional[Sequence[int]],
+        probe_batches: Optional[Sequence[Mapping[str, Any]]],
+        shadow_report: Optional[Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        event_steps = self.dp_artifacts.event_steps() if self.dp_artifacts is not None else []
+        return {
+            "backend": "opt",
+            "run_id": os.environ.get("DPAGGZO_RUN_ID"),
+            "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+            "source_commit": os.environ.get("DPAGGZO_SOURCE_COMMIT"),
+            "source_snapshot_hash": os.environ.get("DPAGGZO_SOURCE_HASH"),
+            "parent_submission_manifest": os.environ.get("DPAGGZO_SUBMISSION_MANIFEST"),
+            "model": str(self.args.model_name),
+            "task": str(self.args.task_name),
+            "method": str(self.args.method),
+            "num_directions": int(self.args.n),
+            "target_epsilon": float(self.args.dp_epsilon),
+            "delta": float(self.args.dp_delta),
+            "sample_rate": float(self.args.dp_sample_rate),
+            "expected_batch_size": float(self.dp_mechanism.expected_batch_size),
+            "noise_multiplier": float(self.dp_mechanism.noise_multiplier),
+            "training_clip_threshold": float(self.dp_mechanism.clip_threshold),
+            "learning_rate": float(self._get_learning_rate()),
+            "zo_eps": float(self.args.zo_eps),
+            "weight_decay": float(self.args.weight_decay),
+            "model_update_dtype": "float32_coefficient_release_into_model_parameter_dtype",
+            "model_and_data_seed": int(self.args.seed),
+            "train_set_seed": self.args.train_set_seed,
+            "random_direction_seed": int(self.args.random_direction_seed),
+            "sampler_seed": self.args.sampler_seed,
+            "dp_noise_seed": self.args.dp_noise_seed,
+            "oracle_noise_seed_base": int(self.args.oracle_mse_seed),
+            "state_step": int(state_step),
+            "privacy_accountant_steps": int(self.privacy_tracker.steps),
+            "privacy_epsilon_at_state": float(self.privacy_tracker.epsilon()),
+            "privacy_ledger_last_step": int(event_steps[-1]) if event_steps else 0,
+            "direction_seeds": (
+                None if direction_seed_values is None else [int(seed) for seed in direction_seed_values]
+            ),
+            "probe_batches": 0 if probe_batches is None else len(probe_batches),
+            "probe_batches_sha256": (
+                None if probe_batches is None else self._oracle_object_sha256(probe_batches)
+            ),
+            "shadow_report_sha256": (
+                None if shadow_report is None else self._oracle_object_sha256(dict(shadow_report))
+            ),
+            "sampler_has_generator_state": bool(
+                getattr(batch_sampler, "generator", None) is not None
+            ),
+            "evaluation_data_assumption": "public_probe_required_not_verified",
+            "exact_resume_certified": False,
+        }
+
+    def _run_oracle_mse_snapshot(
+        self,
+        model: nn.Module,
+        coefficients: torch.Tensor,
+        random_seeds: Sequence[int],
+        batch_sampler: Any,
+    ) -> Path:
+        """Evaluate five counterfactual C values without touching training state."""
+
+        state_step = int(self.state.global_step)
+        if coefficients.shape[1] == 0:
+            raise RuntimeError(
+                f"oracle-MSE state {state_step} received an empty Poisson batch"
+            )
+        if self.dp_mechanism is None or self.privacy_tracker is None:
+            raise RuntimeError("oracle-MSE requires an initialized private runtime")
+
+        global_step_before = int(self.state.global_step)
+        privacy_steps_before = int(self.privacy_tracker.steps)
+        mechanism_state_before = copy.deepcopy(self.dp_mechanism.state_dict())
+        global_rng_before = self._oracle_capture_global_rng()
+        model_was_training = bool(model.training)
+        named_parameters = list(self.named_parameters_to_optim)
+        frozen_parameters = [
+            parameter.detach().clone(memory_format=torch.preserve_format)
+            for _name, parameter in named_parameters
+        ]
+        probe_batches = self._oracle_probe_batches()
+        learning_rate = float(self._get_learning_rate())
+        seed_digest = hashlib.blake2b(
+            f"{int(self.args.oracle_mse_seed)}:state:{state_step}".encode("utf-8"),
+            digest_size=8,
+        ).digest()
+        oracle_noise_seed = int.from_bytes(seed_digest, "big") & ((1 << 63) - 1)
+        reference_call_index = 0
+        decay_only_call_count = 0
+
+        def evaluate_update(
+            update: torch.Tensor,
+            *,
+            apply_direction_update: bool,
+            apply_weight_decay: bool,
+        ) -> float:
+            self._oracle_restore_parameters(named_parameters, frozen_parameters)
+            try:
+                if apply_direction_update:
+                    self._oracle_apply_update(
+                        update,
+                        random_seeds,
+                        learning_rate,
+                        apply_weight_decay=apply_weight_decay,
+                    )
+                elif apply_weight_decay:
+                    self._oracle_apply_weight_decay(learning_rate)
+                return self._oracle_probe_loss(model)
+            finally:
+                self._oracle_restore_parameters(named_parameters, frozen_parameters)
+                model.train(model_was_training)
+
+        def branch_loss(update: torch.Tensor) -> float:
+            return evaluate_update(
+                update,
+                apply_direction_update=True,
+                apply_weight_decay=True,
+            )
+
+        def reference_loss(update: torch.Tensor) -> float:
+            nonlocal reference_call_index
+            # oracle_shadow calls no-update first, followed by the B0 and
+            # realized-B unclipped updates. Only the latter two include the
+            # training path's decoupled weight decay.
+            apply_direction_update = reference_call_index != 0
+            reference_call_index += 1
+            return evaluate_update(
+                update,
+                apply_direction_update=apply_direction_update,
+                apply_weight_decay=apply_direction_update,
+            )
+
+        def decay_only_loss(update: torch.Tensor) -> float:
+            nonlocal decay_only_call_count
+            decay_only_call_count += 1
+            return evaluate_update(
+                update,
+                apply_direction_update=False,
+                apply_weight_decay=True,
+            )
+
+        def direction_weighted_error(coefficient_error: torch.Tensor) -> float:
+            return self._oracle_direction_weighted_error(
+                coefficient_error,
+                random_seeds,
+            )
+
+        try:
+            shadow = run_shadow_loss_experiment(
+                coefficients,
+                expected_batch_size=float(self.dp_mechanism.expected_batch_size),
+                noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+                num_noise_pairs=int(self.args.oracle_mse_noise_pairs),
+                noise_seed=oracle_noise_seed,
+                branch_loss_callback=branch_loss,
+                reference_loss_callback=reference_loss,
+                decay_only_loss_callback=decay_only_loss,
+                direction_weighted_error_callback=direction_weighted_error,
+                c_min=float(self.args.oracle_mse_c_min),
+                c_max=(
+                    None
+                    if self.args.oracle_mse_c_max is None
+                    else float(self.args.oracle_mse_c_max)
+                ),
+            )
+            if reference_call_index != 3:
+                raise RuntimeError("oracle shadow reference callback contract changed")
+            if decay_only_call_count != 1:
+                raise RuntimeError("oracle shadow decay-only callback contract changed")
+            report = dict(shadow.report)
+            report["checkpoint_context"] = {
+                "state_step": state_step,
+                "state_semantics": "theta_after_state_step_committed_private_updates",
+                "mechanism_step_evaluated": state_step + 1,
+                "direction_seeds": [int(seed) for seed in random_seeds],
+                "probe_batches_sha256": self._oracle_object_sha256(probe_batches),
+                "learning_rate": learning_rate,
+                "weight_decay": float(self.args.weight_decay),
+                "model_update_coefficient_dtype": "float32",
+                "loss_regret_reference_for_release_only_effect": "decay_only",
+                "direction_weighted_parameter_error": (
+                    "sum_param_norm_squared_Z_times_float32_coefficient_error; "
+                    "multiply by learning_rate_squared for the pre-decay step"
+                ),
+            }
+            # Model branches use torch.manual_seed to replay public directions.
+            # Put the real training RNG streams back before serializing the
+            # checkpoint so rng_state.pth describes the untouched trajectory.
+            self._oracle_restore_global_rng(global_rng_before)
+            metadata = self._oracle_snapshot_metadata(
+                state_step=state_step,
+                batch_sampler=batch_sampler,
+                direction_seed_values=random_seeds,
+                probe_batches=probe_batches,
+                shadow_report=report,
+            )
+            metadata.update(
+                {
+                    "mechanism_step_evaluated": state_step + 1,
+                    "oracle_noise_seed": oracle_noise_seed,
+                    "coefficients_sha256": self._oracle_object_sha256(
+                        coefficients.detach().cpu()
+                    ),
+                    "standard_noises_sha256": self._oracle_object_sha256(
+                        shadow.standard_noises.detach().cpu()
+                    ),
+                    "thresholds": [
+                        float(value)
+                        for value in shadow.thresholds.detach().cpu().tolist()
+                    ],
+                }
+            )
+            label = self._oracle_stage_label(state_step, int(self.state.max_steps))
+            snapshot = save_oracle_snapshot(
+                self.args.output_dir,
+                state_step=state_step,
+                label=label,
+                state_semantics="theta_after_state_step_committed_private_updates_before_next_release",
+                reuse_mode=(
+                    "frozen_shadow_and_fresh_branch_initialization; exact trajectory "
+                    "resume requires an explicit audited restore procedure"
+                ),
+                metadata=metadata,
+                model_saver=lambda directory: self._oracle_model_saver(
+                    directory, batch_sampler
+                ),
+                tensors={
+                    "analysis/coefficients.pt": coefficients.detach().cpu(),
+                    "analysis/standard_noises.pt": shadow.standard_noises.detach().cpu(),
+                    "analysis/thresholds.pt": shadow.thresholds.detach().cpu(),
+                    "analysis/probe_batches.pt": self._oracle_cpu_clone(probe_batches),
+                    "analysis/direction_seeds.pt": torch.tensor(
+                        [int(seed) for seed in random_seeds], dtype=torch.int64
+                    ),
+                },
+                json_artifacts={
+                    "analysis/shadow_report.json": report,
+                    "analysis/checkpoint_notes.json": {
+                        "stage": label,
+                        "state_step": state_step,
+                        "mechanism_step_evaluated": state_step + 1,
+                        "primary_question": (
+                            "Does the exact coefficient-MSE oracle also minimize "
+                            "conditional one-step public-probe loss?"
+                        ),
+                        "five_threshold_ratios": [0.25, 0.5, 1.0, 1.5, 2.0],
+                    },
+                },
+                text_artifacts={
+                    "README.txt": (
+                        "OWNER-ONLY NON-PRIVATE ORACLE SNAPSHOT\n"
+                        "Contains exact signed training coefficients and counterfactual losses.\n"
+                        "The model directory is reusable for frozen analysis or as an explicit\n"
+                        "fresh-branch initialization. Exact private-trajectory resume is not yet\n"
+                        "certified by an automated restore test.\n"
+                    )
+                },
+            )
+            verification = verify_snapshot(snapshot)
+            if not verification.get("ok"):
+                raise RuntimeError(f"oracle snapshot verification failed: {snapshot}")
+            logger.info(
+                "Saved verified oracle-MSE snapshot for state %d at %s",
+                state_step,
+                snapshot,
+            )
+            return snapshot
+        finally:
+            self._oracle_restore_parameters(named_parameters, frozen_parameters)
+            model.train(model_was_training)
+            self._oracle_restore_global_rng(global_rng_before)
+            for (_name, parameter), frozen in zip(named_parameters, frozen_parameters):
+                if not torch.equal(parameter.detach(), frozen):
+                    raise RuntimeError("oracle shadow failed to restore model parameters")
+            if int(self.state.global_step) != global_step_before:
+                raise RuntimeError("oracle shadow changed TrainerState.global_step")
+            if int(self.privacy_tracker.steps) != privacy_steps_before:
+                raise RuntimeError("oracle shadow changed the privacy accountant")
+            if not self._oracle_states_equal(
+                self.dp_mechanism.state_dict(), mechanism_state_before
+            ):
+                raise RuntimeError("oracle shadow changed the real DP mechanism state")
+            del frozen_parameters
+            torch.cuda.empty_cache()
+
+    def _save_oracle_final_snapshot(
+        self, model: nn.Module, batch_sampler: Any
+    ) -> Optional[Path]:
+        if not self._oracle_steps(self.args) or not bool(self.args.oracle_mse_save_final):
+            return None
+        state_step = int(self.state.global_step)
+        configured_max_steps = int(self.state.max_steps)
+        if state_step > configured_max_steps:
+            logger.warning(
+                "Skipping oracle trajectory archive: global_step=%d exceeds max_steps=%d",
+                state_step,
+                configured_max_steps,
+            )
+            return None
+        is_partial = state_step < configured_max_steps
+        if self.privacy_tracker is None or int(self.privacy_tracker.steps) != state_step:
+            logger.warning(
+                "Skipping %s oracle trajectory archive because accountant steps "
+                "do not match global_step=%d",
+                "partial" if is_partial else "final",
+                state_step,
+            )
+            return None
+        if is_partial:
+            logger.warning(
+                "Training stopped at global_step=%d before configured max_steps=%d; "
+                "saving an explicitly partial oracle trajectory archive",
+                state_step,
+                configured_max_steps,
+            )
+        try:
+            metadata = self._oracle_snapshot_metadata(
+                state_step=state_step,
+                batch_sampler=batch_sampler,
+                direction_seed_values=None,
+                probe_batches=self._oracle_probe_batches_cache,
+                shadow_report=None,
+            )
+            archived_probe_batches = (
+                None
+                if self._oracle_probe_batches_cache is None
+                else {
+                    "analysis/probe_batches.pt": self._oracle_cpu_clone(
+                        self._oracle_probe_batches_cache
+                    )
+                }
+            )
+        except Exception:
+            if not is_partial:
+                raise
+            logger.exception(
+                "Could not assemble partial oracle archive metadata at step %d; "
+                "skipping the optional archive",
+                state_step,
+            )
+            return None
+        metadata.update(
+            {
+                "archive_role": (
+                    "partial_trajectory_state_without_new_oracle_batch"
+                    if is_partial
+                    else "final_trajectory_state_without_new_oracle_batch"
+                ),
+                "training_completion_status": (
+                    "partial_global_step_below_configured_max_steps"
+                    if is_partial
+                    else "completed_configured_max_steps"
+                ),
+                "is_partial_trajectory": is_partial,
+                "configured_max_steps": configured_max_steps,
+                "completed_steps": state_step,
+                "remaining_configured_steps": configured_max_steps - state_step,
+                "next_mechanism_step_evaluated": None,
+            }
+        )
+        snapshot_kwargs = {
+            "state_step": state_step,
+            "label": "partial" if is_partial else "final",
+            "state_semantics": (
+                "theta_after_partial_private_training_termination"
+                if is_partial
+                else "theta_after_all_configured_private_updates"
+            ),
+            "reuse_mode": (
+                ("partial" if is_partial else "final")
+                + "_frozen_analysis_and_fresh_branch_initialization; exact "
+                "trajectory resume requires an explicit audited restore procedure"
+            ),
+            "metadata": metadata,
+            "model_saver": lambda directory: self._oracle_model_saver(
+                directory, batch_sampler
+            ),
+            "tensors": archived_probe_batches,
+            "json_artifacts": {
+                "analysis/checkpoint_notes.json": {
+                    "stage": "partial" if is_partial else "final",
+                    "state_step": state_step,
+                    "configured_max_steps": configured_max_steps,
+                    "is_partial_trajectory": is_partial,
+                    "training_completion_status": (
+                        "partial_global_step_below_configured_max_steps"
+                        if is_partial
+                        else "completed_configured_max_steps"
+                    ),
+                    "oracle_evaluated_here": False,
+                    "reason": (
+                        "The online oracle uses the already-computed next-step "
+                        "coefficients; the archive has no next training batch."
+                    ),
+                }
+            },
+        }
+        try:
+            snapshot = save_oracle_snapshot(
+                self.args.output_dir,
+                **snapshot_kwargs,
+            )
+            verify_snapshot(snapshot)
+        except Exception:
+            if not is_partial:
+                raise
+            logger.exception(
+                "Could not save the partial oracle trajectory archive at step %d; "
+                "leaving the completed training state untouched",
+                state_step,
+            )
+            return None
+        logger.info(
+            "Saved verified %s oracle archive at %s",
+            "partial" if is_partial else "final",
+            snapshot,
+        )
+        return snapshot
 
     @staticmethod
     def _assert_per_example_loss(
@@ -997,6 +1712,14 @@ class OurTrainer(Trainer):
                         device=self.args.device,
                     )
 
+                if int(self.state.global_step) in self._oracle_steps(self.args):
+                    self._run_oracle_mse_snapshot(
+                        model,
+                        stacked_grads,
+                        [int(seed) for seed in all_random_seeds],
+                        train_dataloader.batch_sampler,
+                    )
+
                 release = None
                 if self.args.dp_epsilon > 0:
                     if self.dp_mechanism is None or self.privacy_tracker is None:
@@ -1226,6 +1949,11 @@ class OurTrainer(Trainer):
         if args.past_index and hasattr(self, "_past"):
             # Clean the state at the end of training
             delattr(self, "_past")
+
+        # Archive theta_T before Hugging Face optionally replaces it with the
+        # best validation checkpoint. This directory is outside checkpoint-*
+        # rotation and remains bound to the final DP accountant/ledger state.
+        self._save_oracle_final_snapshot(model, train_dataloader.batch_sampler)
 
         logger.info("\n\nTraining completed. Do not forget to share your model on huggingface.co/models =)\n\n")
         if args.load_best_model_at_end and self.state.best_model_checkpoint is not None:

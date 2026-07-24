@@ -42,6 +42,16 @@ SAMPLER_SEED=${SAMPLER_SEED:--1}
 LOGGING_MODE=${LOGGING_MODE:-dp_safe}
 DIAGNOSTIC_HIST_BINS=${DIAGNOSTIC_HIST_BINS:-32}
 
+# Optional owner-only oracle-MSE pilot. Values are completed-update states,
+# for example "0,100,500,900".  The final theta is archived separately.
+ORACLE_MSE_STEPS=${ORACLE_MSE_STEPS:-}
+ORACLE_MSE_NOISE_PAIRS=${ORACLE_MSE_NOISE_PAIRS:-8}
+ORACLE_MSE_SEED=${ORACLE_MSE_SEED:-20260724}
+ORACLE_MSE_PROBE_BATCHES=${ORACLE_MSE_PROBE_BATCHES:-1}
+ORACLE_MSE_C_MIN=${ORACLE_MSE_C_MIN:-1e-8}
+ORACLE_MSE_C_MAX=${ORACLE_MSE_C_MAX:-}
+ORACLE_MSE_SAVE_FINAL=${ORACLE_MSE_SAVE_FINAL:-true}
+
 if [[ "$METHOD" != "baseline" && "$METHOD" != "slaclip" ]]; then
     echo "METHOD must be exactly baseline or slaclip" >&2
     exit 2
@@ -109,6 +119,19 @@ if [[ -n "$NUM_SLACK_BINS" ]]; then
 fi
 if [[ -n "$DP_NOISE_SEED" ]]; then
     PRIVACY_ARGS+=(--dp_noise_seed "$DP_NOISE_SEED")
+fi
+if [[ -n "$ORACLE_MSE_STEPS" ]]; then
+    PRIVACY_ARGS+=(
+        --oracle_mse_steps "$ORACLE_MSE_STEPS"
+        --oracle_mse_noise_pairs "$ORACLE_MSE_NOISE_PAIRS"
+        --oracle_mse_seed "$ORACLE_MSE_SEED"
+        --oracle_mse_probe_batches "$ORACLE_MSE_PROBE_BATCHES"
+        --oracle_mse_c_min "$ORACLE_MSE_C_MIN"
+        --oracle_mse_save_final "$ORACLE_MSE_SAVE_FINAL"
+    )
+    if [[ -n "$ORACLE_MSE_C_MAX" ]]; then
+        PRIVACY_ARGS+=(--oracle_mse_c_max "$ORACLE_MSE_C_MAX")
+    fi
 fi
 
 echo "Tag: $TAG"
