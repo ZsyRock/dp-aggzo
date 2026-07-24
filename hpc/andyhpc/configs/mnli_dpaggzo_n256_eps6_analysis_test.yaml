@@ -1,0 +1,59 @@
+schema_version: 1
+name: mnli-dpaggzo-n256-eps6-analysis-test-andyhpc
+description: >-
+  AndyHPC analysis-only reproduction of the official artifact README command
+  for RoBERTa-large MNLI with K=256 and epsilon=6. Exact private diagnostics
+  make the full output non-releasable.
+backend: roberta
+
+launcher:
+  workdir: roberta
+  wrapper: examples/dpaggzo.sh
+  output_root: outputs/analysis/roberta
+
+runtime:
+  cuda_visible_devices: inherit
+  num_gpu: 1
+  python_bin: python
+  run_test: true
+  privacy_rng_mode: system
+  logging_mode: diagnostic_non_private
+  diagnostic_hist_bins: 32
+
+experiment:
+  base_algorithm: dpaggzo
+  task: MNLI
+  model: data/models/roberta-large
+  num_k_shot: 512
+
+training:
+  steps: 1000
+  eval_steps: 100
+  batch_size: 64
+  learning_rate: 1.0e-4
+  zero_order_eps: 1.0e-3
+  weight_decay: 0.0
+
+zeroth_order:
+  num_directions: 256
+
+dp:
+  clip_threshold: 2.5
+  epsilon: 6.0
+  delta: 1.0e-5
+  sample_rate: 0.0416
+  expected_batch_size: null
+  adjacency: add_remove
+
+slaclip:
+  num_slack_bins: null
+  eta: 0.2
+  beta: 0.5
+  c_min: 1.0e-6
+  c_max: 1.0e+12
+
+seeds:
+  model_and_data: 42
+  random_direction: 100
+  sampler: null
+  dp_noise: null
