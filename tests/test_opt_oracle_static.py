@@ -77,6 +77,32 @@ def test_opt_shell_forwards_the_fixed_oracle_design() -> None:
     assert '--oracle_mse_c_min "$ORACLE_MSE_C_MIN"' in source
 
 
+def test_oracle_rng_snapshot_matches_pinned_transformers_resume_contract(
+    tmp_path,
+) -> None:
+    sys.path.insert(0, str(ROOT / "opt"))
+    from src.dp_trainer_aggzo import OurTrainer  # noqa: E402
+
+    trainer = OurTrainer.__new__(OurTrainer)
+    trainer.args = SimpleNamespace(local_rank=-1, world_size=1, process_index=0)
+    python_state = random.getstate()
+    numpy_state = np.random.get_state()
+    torch_state = torch.random.get_rng_state().clone()
+
+    trainer._oracle_save_rng_state(tmp_path)
+
+    saved = torch.load(tmp_path / "rng_state.pth")
+    assert set(saved) >= {"python", "numpy", "cpu"}
+    assert saved["python"] == python_state
+    assert all(
+        np.array_equal(a, b) if isinstance(a, np.ndarray) else a == b
+        for a, b in zip(saved["numpy"], numpy_state)
+    )
+    assert torch.equal(saved["cpu"], torch_state)
+    if torch.cuda.is_available():
+        assert isinstance(saved["cuda"], list)
+
+
 def test_tiny_shadow_snapshot_is_state_neutral_and_verified(tmp_path) -> None:
     # Import from the OPT frontend only for this compact integration test.
     sys.path.insert(0, str(ROOT / "opt"))

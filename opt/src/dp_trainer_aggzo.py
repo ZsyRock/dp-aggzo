@@ -513,6 +513,34 @@ class OurTrainer(Trainer):
             raise RuntimeError("direction-weighted parameter error is non-finite")
         return squared_norm
 
+    def _oracle_save_rng_state(self, model_directory: Path) -> None:
+        """Persist RNG state using the Transformers 4.28 resume contract.
+
+        Transformers 4.28 only implements the matching save logic inline in
+        ``Trainer._save_checkpoint``; newer releases expose a private
+        ``_save_rng_state`` helper.  The pinned paper environment uses 4.28.1,
+        so keep this compatibility implementation local instead of depending
+        on a version-specific private method.
+        """
+
+        rng_states = {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "cpu": torch.random.get_rng_state(),
+        }
+        if torch.cuda.is_available():
+            rng_states["cuda"] = (
+                torch.cuda.random.get_rng_state_all()
+                if int(self.args.local_rank) == -1
+                else torch.cuda.random.get_rng_state()
+            )
+        filename = (
+            "rng_state.pth"
+            if int(self.args.world_size) <= 1
+            else f"rng_state_{int(self.args.process_index)}.pth"
+        )
+        torch.save(rng_states, model_directory / filename)
+
     def _oracle_model_saver(self, model_directory: Path, batch_sampler: Any) -> None:
         """Save a state-consistent analysis bundle beneath ``model_directory``."""
 
@@ -524,7 +552,7 @@ class OurTrainer(Trainer):
             torch.save(self.lr_scheduler.state_dict(), model_directory / SCHEDULER_NAME)
         if getattr(self, "scaler", None) is not None:
             torch.save(self.scaler.state_dict(), model_directory / SCALER_NAME)
-        self._save_rng_state(str(model_directory))
+        self._oracle_save_rng_state(model_directory)
 
         sampler_generator = getattr(batch_sampler, "generator", None)
         torch.save(
