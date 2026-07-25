@@ -41,6 +41,8 @@ def test_oracle_arguments_and_analysis_only_guards_are_exposed() -> None:
         "oracle_mse_c_min",
         "oracle_mse_c_max",
         "oracle_mse_save_final",
+        "oracle_mse_primary_reference",
+        "oracle_mse_snapshot_mode",
     } <= fields
     assert "oracle-MSE analysis exposes exact coefficients" in source
     assert "requires reproducible_non_private RNG mode" in source
@@ -75,6 +77,8 @@ def test_opt_shell_forwards_the_fixed_oracle_design() -> None:
     assert '--oracle_mse_noise_pairs "$ORACLE_MSE_NOISE_PAIRS"' in source
     assert '--oracle_mse_probe_batches "$ORACLE_MSE_PROBE_BATCHES"' in source
     assert '--oracle_mse_c_min "$ORACLE_MSE_C_MIN"' in source
+    assert '--oracle_mse_primary_reference "$ORACLE_MSE_PRIMARY_REFERENCE"' in source
+    assert '--oracle_mse_snapshot_mode "$ORACLE_MSE_SNAPSHOT_MODE"' in source
 
 
 def test_oracle_rng_snapshot_matches_pinned_transformers_resume_contract(
@@ -213,6 +217,36 @@ def test_tiny_shadow_snapshot_is_state_neutral_and_verified(tmp_path) -> None:
         ]
         is not None
         for row in report["draw_rows"]
+    )
+
+    trainer.args.output_dir = str(tmp_path / "light")
+    trainer.args.oracle_mse_snapshot_mode = "analysis_only"
+    trainer.args.oracle_mse_primary_reference = "realized_batch_size"
+    light_snapshot = trainer._run_oracle_mse_snapshot(
+        model,
+        coefficients=torch.tensor([[2.0, -0.5]], dtype=torch.float32),
+        random_seeds=[123],
+        batch_sampler=SimpleNamespace(generator=torch.Generator().manual_seed(7)),
+    )
+    assert not (light_snapshot / "model").exists()
+    light_metadata = json.loads(
+        (light_snapshot / "METADATA.json").read_text(encoding="utf-8")
+    )
+    assert light_metadata["model_payload_saved"] is False
+    light_report = json.loads(
+        (light_snapshot / "analysis" / "shadow_report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert light_report["design"]["comparison_primary_reference"] == (
+        "realized_batch_size"
+    )
+    assert all(
+        row[
+            "direction_weighted_parameter_squared_error_vs_unclipped_realized_batch_size"
+        ]
+        is not None
+        for row in light_report["draw_rows"]
     )
 
 

@@ -37,6 +37,11 @@ PRIVACY_CLASSIFICATION = (
 CONDITIONAL_EXPECTATION_SCOPE = (
     "conditional_on_frozen_parameters_batch_directions_and_signed_coefficients"
 )
+PRIMARY_REFERENCE_EXPECTED_BATCH = "expected_batch_size"
+PRIMARY_REFERENCE_REALIZED_MEZO = "realized_batch_size"
+PRIMARY_REFERENCE_MODES = frozenset(
+    {PRIMARY_REFERENCE_EXPECTED_BATCH, PRIMARY_REFERENCE_REALIZED_MEZO}
+)
 
 LossCallback = Callable[[torch.Tensor], float]
 DirectionWeightedErrorCallback = Callable[[torch.Tensor], float]
@@ -187,15 +192,19 @@ def run_shadow_loss_experiment(
     direction_weighted_error_callback: Optional[
         DirectionWeightedErrorCallback
     ] = None,
+    primary_reference: str = PRIMARY_REFERENCE_EXPECTED_BATCH,
     c_min: float = 0.0,
     c_max: Optional[float] = None,
 ) -> ShadowLossExperimentResult:
     """Run the fixed five-threshold, frozen-state counterfactual experiment.
 
-    The primary oracle targets the mechanism-normalized non-private aggregate
-    ``sum(a_i) / B_0``.  A second oracle and MSE column target the realized-MeZO
-    aggregate ``sum(a_i) / B`` so a Poisson batch-size mismatch is visible
-    rather than silently folded into clipping bias.
+    ``primary_reference`` selects which non-private update defines ``C_MSE``
+    and the five comparison arms.  ``expected_batch_size`` targets the
+    mechanism-normalized aggregate ``sum(a_i) / B_0``; ``realized_batch_size``
+    targets ordinary non-private MeZO's realized-batch aggregate
+    ``sum(a_i) / B``.  Both oracle objectives remain in the report so a Poisson
+    batch-size mismatch is visible rather than silently folded into clipping
+    bias.
 
     The five arms use identical standard-normal draws at their respective
     marginal noise scales.  Draws are antithetic; summaries first average the
@@ -217,7 +226,7 @@ def run_shadow_loss_experiment(
     contract and leaves decay-only regret unavailable rather than guessing it.
 
     ``direction_weighted_error_callback`` receives
-    ``float32(release) - float32(unclipped_B0_reference)`` for every noisy arm.
+    ``float32(release) - float32(selected_primary_reference)`` for every noisy arm.
     It should return ``sum_param ||Z delta||^2`` for the actual frozen public
     directions.  This metric excludes the learning-rate square and weight
     decay.  It exposes when coefficient-space MSE is a poor proxy because
@@ -241,6 +250,10 @@ def run_shadow_loss_experiment(
         direction_weighted_error_callback
     ):
         raise TypeError("direction_weighted_error_callback must be callable")
+    if primary_reference not in PRIMARY_REFERENCE_MODES:
+        raise ValueError(
+            "primary_reference must be expected_batch_size or realized_batch_size"
+        )
     reference_callback = (
         reference_loss_callback
         if reference_loss_callback is not None
@@ -252,7 +265,7 @@ def run_shadow_loss_experiment(
 
     # The oracle utilities perform the full tensor, B_0, sigma, and seed
     # validation.  Retain a float64 detached view for the realized-B reference.
-    primary_oracle = exact_mse_threshold(
+    expected_oracle = exact_mse_threshold(
         coefficients,
         expected_batch_size,
         noise_multiplier,
@@ -264,7 +277,7 @@ def run_shadow_loss_experiment(
     if realized_batch_size <= 0:
         raise ValueError("coefficients must contain at least one example")
     realized_reference = work.sum(dim=1) / realized_batch_size
-    expected_reference = primary_oracle.breakdown.reference_aggregate
+    expected_reference = expected_oracle.breakdown.reference_aggregate
     realized_oracle = exact_mse_threshold(
         work,
         expected_batch_size,
@@ -274,7 +287,16 @@ def run_shadow_loss_experiment(
         c_max=c_max,
     )
 
-    threshold_values = comparison_thresholds(primary_oracle.threshold)
+    if primary_reference == PRIMARY_REFERENCE_EXPECTED_BATCH:
+        comparison_oracle = expected_oracle
+        comparison_reference = expected_reference
+        comparison_reference_report_key = "unclipped_expected_batch_size"
+    else:
+        comparison_oracle = realized_oracle
+        comparison_reference = realized_reference
+        comparison_reference_report_key = "unclipped_realized_batch_size"
+
+    threshold_values = comparison_thresholds(comparison_oracle.threshold)
     noises = antithetic_standard_noises(
         num_directions,
         pairs,
@@ -287,7 +309,17 @@ def run_shadow_loss_experiment(
         expected_batch_size,
         noise_multiplier,
         noises,
-        reference_aggregate=expected_reference,
+        reference_aggregate=comparison_reference,
+    )
+    expected_breakdowns = tuple(
+        mse_breakdown(
+            work,
+            threshold,
+            expected_batch_size,
+            noise_multiplier,
+            reference_aggregate=expected_reference,
+        )
+        for threshold in threshold_values
     )
     realized_breakdowns = tuple(
         mse_breakdown(
@@ -298,6 +330,9 @@ def run_shadow_loss_experiment(
             reference_aggregate=realized_reference,
         )
         for threshold in threshold_values
+    )
+    expected_errors = torch.sum(
+        (releases.updates - expected_reference[None, None, :]).square(), dim=2
     )
     realized_errors = torch.sum(
         (releases.updates - realized_reference[None, None, :]).square(), dim=2
@@ -313,6 +348,11 @@ def run_shadow_loss_experiment(
     )
     downcast_realized_error_vectors = (
         downcast_updates - downcast_realized_reference[None, None, :]
+    )
+    downcast_primary_error_vectors = (
+        downcast_expected_error_vectors
+        if primary_reference == PRIMARY_REFERENCE_EXPECTED_BATCH
+        else downcast_realized_error_vectors
     )
     downcast_expected_errors = torch.sum(
         downcast_expected_error_vectors.to(dtype=torch.float64).square(), dim=2
@@ -356,7 +396,7 @@ def run_shadow_loss_experiment(
         zip(
             COMPARISON_MULTIPLIERS,
             threshold_values,
-            releases.breakdowns,
+            expected_breakdowns,
             realized_breakdowns,
         )
     ):
@@ -371,10 +411,7 @@ def run_shadow_loss_experiment(
         pair_losses = _pair_averages(arm_losses, pairs)
         expected_error_values = [
             float(value)
-            for value in releases.squared_errors_to_reference[arm_index]
-            .detach()
-            .cpu()
-            .tolist()
+            for value in expected_errors[arm_index].detach().cpu().tolist()
         ]
         realized_error_values = [
             float(value)
@@ -394,7 +431,7 @@ def run_shadow_loss_experiment(
             else [
                 _call_direction_weighted_error(
                     direction_weighted_error_callback,
-                    downcast_expected_error_vectors[arm_index, draw_index],
+                    downcast_primary_error_vectors[arm_index, draw_index],
                 )
                 for draw_index in range(num_draws)
             ]
@@ -457,6 +494,18 @@ def run_shadow_loss_experiment(
                     "direction_weighted_parameter_squared_error_vs_unclipped_expected_batch_size": (
                         None
                         if direction_weighted_error_values is None
+                        or primary_reference != PRIMARY_REFERENCE_EXPECTED_BATCH
+                        else direction_weighted_error_values[draw_index]
+                    ),
+                    "direction_weighted_parameter_squared_error_vs_unclipped_realized_batch_size": (
+                        None
+                        if direction_weighted_error_values is None
+                        or primary_reference != PRIMARY_REFERENCE_REALIZED_MEZO
+                        else direction_weighted_error_values[draw_index]
+                    ),
+                    "direction_weighted_parameter_squared_error_vs_primary_reference": (
+                        None
+                        if direction_weighted_error_values is None
                         else direction_weighted_error_values[draw_index]
                     ),
                     "probe_loss": probe_loss,
@@ -505,14 +554,14 @@ def run_shadow_loss_experiment(
                 c_mse_tied_best_count += 1
 
     threshold_arms: List[Dict[str, Any]] = []
-    mean_loss_regrets: List[float] = []
+    mean_primary_loss_regrets: List[float] = []
     theory_mses: List[float] = []
     mean_direction_weighted_errors: List[float] = []
     for arm_index, (ratio, threshold, breakdown, realized_breakdown) in enumerate(
         zip(
             COMPARISON_MULTIPLIERS,
             threshold_values,
-            releases.breakdowns,
+            expected_breakdowns,
             realized_breakdowns,
         )
     ):
@@ -537,9 +586,19 @@ def run_shadow_loss_experiment(
             value - c_mse_pair_losses[pair_index]
             for pair_index, value in enumerate(pair_losses)
         ]
-        regret_summary = _sample_summary(pair_regret_expected)
-        mean_loss_regrets.append(regret_summary["mean"])
-        theory_mses.append(float(breakdown.total_mse))
+        primary_regrets = (
+            pair_regret_expected
+            if primary_reference == PRIMARY_REFERENCE_EXPECTED_BATCH
+            else pair_regret_realized
+        )
+        primary_breakdown = (
+            breakdown
+            if primary_reference == PRIMARY_REFERENCE_EXPECTED_BATCH
+            else realized_breakdown
+        )
+        primary_regret_summary = _sample_summary(primary_regrets)
+        mean_primary_loss_regrets.append(primary_regret_summary["mean"])
+        theory_mses.append(float(primary_breakdown.total_mse))
         if pair_direction_weighted_errors_by_arm[arm_index] is not None:
             mean_direction_weighted_errors.append(
                 _sample_summary(
@@ -556,12 +615,15 @@ def run_shadow_loss_experiment(
                 "theory_realized_mezo_reference": _breakdown_json(
                     realized_breakdown
                 ),
+                "theory_primary_reference": _breakdown_json(primary_breakdown),
                 "antithetic_pair_summary": {
                     "probe_loss": _sample_summary(pair_losses),
                     "probe_loss_regret_vs_no_update": _sample_summary(
                         pair_regret_no_update
                     ),
-                    "probe_loss_regret_vs_unclipped_expected_batch_size": regret_summary,
+                    "probe_loss_regret_vs_unclipped_expected_batch_size": _sample_summary(
+                        pair_regret_expected
+                    ),
                     "probe_loss_regret_vs_unclipped_realized_batch_size": _sample_summary(
                         pair_regret_realized
                     ),
@@ -585,6 +647,22 @@ def run_shadow_loss_experiment(
                     "direction_weighted_parameter_squared_error_vs_unclipped_expected_batch_size": (
                         None
                         if pair_direction_weighted_errors_by_arm[arm_index] is None
+                        or primary_reference != PRIMARY_REFERENCE_EXPECTED_BATCH
+                        else _sample_summary(
+                            pair_direction_weighted_errors_by_arm[arm_index]
+                        )
+                    ),
+                    "direction_weighted_parameter_squared_error_vs_unclipped_realized_batch_size": (
+                        None
+                        if pair_direction_weighted_errors_by_arm[arm_index] is None
+                        or primary_reference != PRIMARY_REFERENCE_REALIZED_MEZO
+                        else _sample_summary(
+                            pair_direction_weighted_errors_by_arm[arm_index]
+                        )
+                    ),
+                    "direction_weighted_parameter_squared_error_vs_primary_reference": (
+                        None
+                        if pair_direction_weighted_errors_by_arm[arm_index] is None
                         else _sample_summary(
                             pair_direction_weighted_errors_by_arm[arm_index]
                         )
@@ -596,7 +674,7 @@ def run_shadow_loss_experiment(
             }
         )
 
-    spearman = _spearman(theory_mses, mean_loss_regrets)
+    spearman = _spearman(theory_mses, mean_primary_loss_regrets)
     direction_weighted_spearman = (
         None
         if direction_weighted_error_callback is None
@@ -629,6 +707,8 @@ def run_shadow_loss_experiment(
             "oracle_c_max": None if c_max is None else float(c_max),
         },
         "design": {
+            "comparison_primary_reference": primary_reference,
+            "comparison_primary_reference_report_key": comparison_reference_report_key,
             "threshold_multipliers": [
                 float(value) for value in COMPARISON_MULTIPLIERS
             ],
@@ -656,7 +736,7 @@ def run_shadow_loss_experiment(
                 "available": bool(
                     direction_weighted_error_callback is not None
                 ),
-                "reference": "unclipped_expected_batch_size",
+                "reference": comparison_reference_report_key,
                 "coefficient_error_dtype": (
                     "float32(release)-float32(reference)"
                 ),
@@ -671,19 +751,31 @@ def run_shadow_loss_experiment(
             "comparison_thresholds_are_unclamped_exact_multiples": True,
         },
         "oracle": {
+            "comparison_primary": {
+                "reference": primary_reference,
+                "reference_report_key": comparison_reference_report_key,
+                "threshold": float(comparison_oracle.threshold),
+                "threshold_search_min": float(comparison_oracle.c_min),
+                "threshold_search_max": float(comparison_oracle.c_max),
+                "interval_count": int(comparison_oracle.interval_count),
+                "breakdown": _breakdown_json(comparison_oracle.breakdown),
+            },
             "primary_expected_batch_reference": {
                 "reference": "sum_per_example_coefficients_divided_by_B0",
-                "threshold": float(primary_oracle.threshold),
-                "threshold_search_min": float(primary_oracle.c_min),
-                "threshold_search_max": float(primary_oracle.c_max),
-                "interval_count": int(primary_oracle.interval_count),
-                "breakdown": _breakdown_json(primary_oracle.breakdown),
+                "threshold": float(expected_oracle.threshold),
+                "threshold_search_min": float(expected_oracle.c_min),
+                "threshold_search_max": float(expected_oracle.c_max),
+                "interval_count": int(expected_oracle.interval_count),
+                "breakdown": _breakdown_json(expected_oracle.breakdown),
             },
             "realized_mezo_reference_sensitivity": {
                 "reference": "sum_per_example_coefficients_divided_by_realized_B",
                 "threshold": float(realized_oracle.threshold),
-                "threshold_ratio_to_primary": _relative_ratio(
-                    realized_oracle.threshold, primary_oracle.threshold
+                "threshold_ratio_to_expected_batch_reference": _relative_ratio(
+                    realized_oracle.threshold, expected_oracle.threshold
+                ),
+                "threshold_ratio_to_comparison_primary": _relative_ratio(
+                    realized_oracle.threshold, comparison_oracle.threshold
                 ),
                 "threshold_search_min": float(realized_oracle.c_min),
                 "threshold_search_max": float(realized_oracle.c_max),
@@ -732,7 +824,12 @@ def run_shadow_loss_experiment(
             "c_mse_not_best_pair_count": pairs - c_mse_best_count,
             "best_tie_relative_tolerance": tolerance_relative,
             "best_tie_absolute_tolerance": tolerance_absolute,
-            "spearman_theory_total_mse_vs_mean_probe_loss_regret_to_unclipped_expected_batch_reference": spearman,
+            "spearman_theory_total_mse_vs_mean_probe_loss_regret_to_primary_reference": spearman,
+            "spearman_theory_total_mse_vs_mean_probe_loss_regret_to_unclipped_expected_batch_reference": (
+                spearman
+                if primary_reference == PRIMARY_REFERENCE_EXPECTED_BATCH
+                else None
+            ),
             "spearman_is_defined": bool(spearman is not None),
             "spearman_theory_coefficient_mse_vs_mean_direction_weighted_parameter_error": direction_weighted_spearman,
             "direction_weighted_spearman_is_defined": bool(
@@ -753,6 +850,9 @@ def run_shadow_loss_experiment(
 __all__ = [
     "CONDITIONAL_EXPECTATION_SCOPE",
     "DirectionWeightedErrorCallback",
+    "PRIMARY_REFERENCE_EXPECTED_BATCH",
+    "PRIMARY_REFERENCE_MODES",
+    "PRIMARY_REFERENCE_REALIZED_MEZO",
     "PRIVACY_CLASSIFICATION",
     "ShadowLossExperimentResult",
     "run_shadow_loss_experiment",

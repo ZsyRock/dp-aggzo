@@ -75,8 +75,59 @@ def test_realized_batch_reference_is_reported_as_sensitivity_not_primary_oracle(
     oracle = result.report["oracle"]
     assert oracle["primary_expected_batch_reference"]["threshold"] == pytest.approx(0.8)
     assert oracle["realized_mezo_reference_sensitivity"]["threshold"] == pytest.approx(1.6)
-    assert oracle["realized_mezo_reference_sensitivity"]["threshold_ratio_to_primary"] == pytest.approx(2.0)
+    assert oracle["realized_mezo_reference_sensitivity"][
+        "threshold_ratio_to_expected_batch_reference"
+    ] == pytest.approx(2.0)
+    assert oracle["realized_mezo_reference_sensitivity"][
+        "threshold_ratio_to_comparison_primary"
+    ] == pytest.approx(2.0)
     assert oracle["realized_mezo_reference_sensitivity"]["squared_distance_between_unclipped_references"] == pytest.approx(1.0)
+
+
+def test_realized_mezo_reference_can_define_the_five_comparison_arms() -> None:
+    coefficients = torch.tensor([[2.0, 2.0]], dtype=torch.float64)
+
+    result = run_shadow_loss_experiment(
+        coefficients,
+        expected_batch_size=4,
+        noise_multiplier=6**0.5,
+        num_noise_pairs=1,
+        noise_seed=4,
+        branch_loss_callback=lambda update: float(update.square().sum().item()),
+        primary_reference="realized_batch_size",
+    )
+
+    assert result.thresholds.tolist() == pytest.approx([0.4, 0.8, 1.6, 2.4, 3.2])
+    report = result.report
+    assert report["design"]["comparison_primary_reference"] == (
+        "realized_batch_size"
+    )
+    assert report["oracle"]["comparison_primary"]["threshold"] == pytest.approx(
+        1.6
+    )
+    assert report["oracle"]["realized_mezo_reference_sensitivity"][
+        "threshold_ratio_to_comparison_primary"
+    ] == pytest.approx(1.0)
+    assert report["threshold_arms"][2]["theory_primary_reference"][
+        "total_mse"
+    ] == pytest.approx(
+        report["oracle"]["realized_mezo_reference_sensitivity"]["breakdown"][
+            "total_mse"
+        ]
+    )
+
+
+def test_primary_reference_rejects_unknown_value() -> None:
+    with pytest.raises(ValueError, match="primary_reference"):
+        run_shadow_loss_experiment(
+            torch.tensor([[1.0]], dtype=torch.float64),
+            1,
+            1,
+            1,
+            1,
+            lambda update: float(update.square().sum().item()),
+            primary_reference="ambiguous",
+        )
 
 
 def test_pair_best_and_tied_counts_use_antithetic_pair_as_unit() -> None:

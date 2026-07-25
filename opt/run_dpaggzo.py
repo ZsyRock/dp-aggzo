@@ -152,6 +152,8 @@ class OurArguments(TrainingArguments):
     oracle_mse_c_min: float = 1e-8
     oracle_mse_c_max: Optional[float] = None
     oracle_mse_save_final: bool = True
+    oracle_mse_primary_reference: str = "expected_batch_size"
+    oracle_mse_snapshot_mode: str = "full"
 
 
 def validate_dp_aggzo_args(args: OurArguments) -> None:
@@ -285,6 +287,18 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         and args.oracle_mse_c_max < args.oracle_mse_c_min
     ):
         raise ValueError("--oracle_mse_c_max must be >= --oracle_mse_c_min")
+    if args.oracle_mse_primary_reference not in {
+        "expected_batch_size",
+        "realized_batch_size",
+    }:
+        raise ValueError(
+            "--oracle_mse_primary_reference must be expected_batch_size or "
+            "realized_batch_size"
+        )
+    if args.oracle_mse_snapshot_mode not in {"full", "analysis_only"}:
+        raise ValueError(
+            "--oracle_mse_snapshot_mode must be full or analysis_only"
+        )
 
 
 def parse_args():

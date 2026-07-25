@@ -635,6 +635,16 @@ class OurTrainer(Trainer):
             "sampler_seed": self.args.sampler_seed,
             "dp_noise_seed": self.args.dp_noise_seed,
             "oracle_noise_seed_base": int(self.args.oracle_mse_seed),
+            "oracle_mse_primary_reference": str(
+                getattr(
+                    self.args,
+                    "oracle_mse_primary_reference",
+                    "expected_batch_size",
+                )
+            ),
+            "oracle_mse_snapshot_mode": str(
+                getattr(self.args, "oracle_mse_snapshot_mode", "full")
+            ),
             "state_step": int(state_step),
             "privacy_accountant_steps": int(self.privacy_tracker.steps),
             "privacy_epsilon_at_state": float(self.privacy_tracker.epsilon()),
@@ -761,6 +771,13 @@ class OurTrainer(Trainer):
                 reference_loss_callback=reference_loss,
                 decay_only_loss_callback=decay_only_loss,
                 direction_weighted_error_callback=direction_weighted_error,
+                primary_reference=str(
+                    getattr(
+                        self.args,
+                        "oracle_mse_primary_reference",
+                        "expected_batch_size",
+                    )
+                ),
                 c_min=float(self.args.oracle_mse_c_min),
                 c_max=(
                     None
@@ -813,21 +830,34 @@ class OurTrainer(Trainer):
                         float(value)
                         for value in shadow.thresholds.detach().cpu().tolist()
                     ],
+                    "model_payload_saved": bool(
+                        getattr(self.args, "oracle_mse_snapshot_mode", "full")
+                        == "full"
+                    ),
                 }
             )
             label = self._oracle_stage_label(state_step, int(self.state.max_steps))
+            full_snapshot = bool(
+                getattr(self.args, "oracle_mse_snapshot_mode", "full") == "full"
+            )
             snapshot = save_oracle_snapshot(
                 self.args.output_dir,
                 state_step=state_step,
                 label=label,
                 state_semantics="theta_after_state_step_committed_private_updates_before_next_release",
                 reuse_mode=(
-                    "frozen_shadow_and_fresh_branch_initialization; exact trajectory "
-                    "resume requires an explicit audited restore procedure"
+                    (
+                        "frozen_shadow_and_fresh_branch_initialization; exact "
+                        "trajectory resume requires an explicit audited restore procedure"
+                    )
+                    if full_snapshot
+                    else "analysis_only_statistics_without_model_payload_not_replayable"
                 ),
                 metadata=metadata,
-                model_saver=lambda directory: self._oracle_model_saver(
-                    directory, batch_sampler
+                model_saver=(
+                    (lambda directory: self._oracle_model_saver(directory, batch_sampler))
+                    if full_snapshot
+                    else None
                 ),
                 tensors={
                     "analysis/coefficients.pt": coefficients.detach().cpu(),
@@ -849,15 +879,28 @@ class OurTrainer(Trainer):
                             "conditional one-step public-probe loss?"
                         ),
                         "five_threshold_ratios": [0.25, 0.5, 1.0, 1.5, 2.0],
+                        "primary_mse_reference": str(
+                            getattr(
+                                self.args,
+                                "oracle_mse_primary_reference",
+                                "expected_batch_size",
+                            )
+                        ),
+                        "model_payload_saved": full_snapshot,
                     },
                 },
                 text_artifacts={
                     "README.txt": (
                         "OWNER-ONLY NON-PRIVATE ORACLE SNAPSHOT\n"
                         "Contains exact signed training coefficients and counterfactual losses.\n"
-                        "The model directory is reusable for frozen analysis or as an explicit\n"
-                        "fresh-branch initialization. Exact private-trajectory resume is not yet\n"
-                        "certified by an automated restore test.\n"
+                        + (
+                            "The model directory is reusable for frozen analysis or as an explicit\n"
+                            "fresh-branch initialization. Exact private-trajectory resume is not yet\n"
+                            "certified by an automated restore test.\n"
+                            if full_snapshot
+                            else "This lightweight snapshot intentionally omits model weights and is\n"
+                            "not replayable; the normal trainer checkpoint preserves the final model.\n"
+                        )
                     )
                 },
             )
@@ -961,7 +1004,14 @@ class OurTrainer(Trainer):
                 "completed_steps": state_step,
                 "remaining_configured_steps": configured_max_steps - state_step,
                 "next_mechanism_step_evaluated": None,
+                "model_payload_saved": bool(
+                    getattr(self.args, "oracle_mse_snapshot_mode", "full")
+                    == "full"
+                ),
             }
+        )
+        full_snapshot = bool(
+            getattr(self.args, "oracle_mse_snapshot_mode", "full") == "full"
         )
         snapshot_kwargs = {
             "state_step": state_step,
@@ -972,13 +1022,19 @@ class OurTrainer(Trainer):
                 else "theta_after_all_configured_private_updates"
             ),
             "reuse_mode": (
-                ("partial" if is_partial else "final")
-                + "_frozen_analysis_and_fresh_branch_initialization; exact "
-                "trajectory resume requires an explicit audited restore procedure"
+                (
+                    ("partial" if is_partial else "final")
+                    + "_frozen_analysis_and_fresh_branch_initialization; exact "
+                    "trajectory resume requires an explicit audited restore procedure"
+                )
+                if full_snapshot
+                else "analysis_only_statistics_without_model_payload_not_replayable"
             ),
             "metadata": metadata,
-            "model_saver": lambda directory: self._oracle_model_saver(
-                directory, batch_sampler
+            "model_saver": (
+                (lambda directory: self._oracle_model_saver(directory, batch_sampler))
+                if full_snapshot
+                else None
             ),
             "tensors": archived_probe_batches,
             "json_artifacts": {
@@ -993,6 +1049,7 @@ class OurTrainer(Trainer):
                         else "completed_configured_max_steps"
                     ),
                     "oracle_evaluated_here": False,
+                    "model_payload_saved": full_snapshot,
                     "reason": (
                         "The online oracle uses the already-computed next-step "
                         "coefficients; the archive has no next training batch."

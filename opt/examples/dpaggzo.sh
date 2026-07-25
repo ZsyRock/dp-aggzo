@@ -51,6 +51,8 @@ ORACLE_MSE_PROBE_BATCHES=${ORACLE_MSE_PROBE_BATCHES:-1}
 ORACLE_MSE_C_MIN=${ORACLE_MSE_C_MIN:-1e-8}
 ORACLE_MSE_C_MAX=${ORACLE_MSE_C_MAX:-}
 ORACLE_MSE_SAVE_FINAL=${ORACLE_MSE_SAVE_FINAL:-true}
+ORACLE_MSE_PRIMARY_REFERENCE=${ORACLE_MSE_PRIMARY_REFERENCE:-expected_batch_size}
+ORACLE_MSE_SNAPSHOT_MODE=${ORACLE_MSE_SNAPSHOT_MODE:-full}
 
 if [[ "$METHOD" != "baseline" && "$METHOD" != "slaclip" ]]; then
     echo "METHOD must be exactly baseline or slaclip" >&2
@@ -128,6 +130,8 @@ if [[ -n "$ORACLE_MSE_STEPS" ]]; then
         --oracle_mse_probe_batches "$ORACLE_MSE_PROBE_BATCHES"
         --oracle_mse_c_min "$ORACLE_MSE_C_MIN"
         --oracle_mse_save_final "$ORACLE_MSE_SAVE_FINAL"
+        --oracle_mse_primary_reference "$ORACLE_MSE_PRIMARY_REFERENCE"
+        --oracle_mse_snapshot_mode "$ORACLE_MSE_SNAPSHOT_MODE"
     )
     if [[ -n "$ORACLE_MSE_C_MAX" ]]; then
         PRIVACY_ARGS+=(--oracle_mse_c_max "$ORACLE_MSE_C_MAX")
