@@ -22,6 +22,16 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import torch
 
+from .signed_slaclip import (
+    ControllerStep,
+    SignedCDFReconstruction,
+    SignedMSEController,
+    SignedSlaClipConfig,
+    build_signed_slack_vectors,
+    extended_vector_norms,
+    reconstruct_signed_cdf,
+)
+
 ALLOWED_METHODS: Tuple[str, str] = ("baseline", "slaclip")
 """The complete set of externally supported mechanism names."""
 
@@ -170,13 +180,17 @@ class MechanismRelease:
     threshold_next: float
     noise_std: float
     slack_indicator: Optional[torch.Tensor]
+    signed_positive_indicator: Optional[torch.Tensor]
+    signed_negative_indicator: Optional[torch.Tensor]
+    signed_cdf: Optional[SignedCDFReconstruction]
+    signed_controller_step: Optional[ControllerStep]
     diagnostics: Mapping[str, Any]
 
 
 class DPAggZOMechanism:
     """Stateful baseline/SlaClip Gaussian release for DP-AggZO coefficients."""
 
-    _STATE_VERSION = 1
+    _STATE_VERSION = 3
     _SLACK_SEED_OFFSET = 0x1E3779B97F4A7C15
     _MAX_SEED = 2**63 - 1
 
@@ -195,6 +209,7 @@ class DPAggZOMechanism:
         seed: Optional[int] = None,
         update_generator: Optional[torch.Generator] = None,
         slack_generator: Optional[torch.Generator] = None,
+        signed_slaclip: Optional[SignedSlaClipConfig] = None,
     ) -> None:
         self.method = validate_method(method)
         self.noise_multiplier = _finite_real("noise_multiplier", noise_multiplier)
@@ -222,9 +237,36 @@ class DPAggZOMechanism:
         if not self.c_min <= initial_clip <= self.c_max:
             raise ValueError("clip_threshold must lie within [c_min, c_max]")
 
+        if signed_slaclip is None:
+            signed_slaclip = SignedSlaClipConfig(enabled=False)
+        if not isinstance(signed_slaclip, SignedSlaClipConfig):
+            raise TypeError("signed_slaclip must be SignedSlaClipConfig")
+        self.signed_slaclip = signed_slaclip
+        if self.signed_slaclip.enabled and self.method != "slaclip":
+            raise ValueError("signed SlaClip is a variant of method='slaclip'")
+        if self.signed_slaclip.controller_enabled and not self.signed_slaclip.enabled:
+            raise ValueError("the signed controller requires signed SlaClip")
+
         if num_bins is not None:
             num_bins = _positive_int("num_bins", num_bins)
-        if self.method == "slaclip":
+        if self.signed_slaclip.enabled:
+            if num_bins is not None and num_bins != self.signed_slaclip.num_bins:
+                raise ValueError(
+                    "num_bins and signed_slaclip.num_bins must agree when both are set"
+                )
+            self.num_bins = self.signed_slaclip.num_bins
+            if not (
+                self.c_min
+                <= self.signed_slaclip.min_c
+                <= initial_clip
+                <= self.signed_slaclip.max_c
+                <= self.c_max
+            ):
+                raise ValueError(
+                    "signed controller bounds must lie within mechanism bounds and "
+                    "contain the initial threshold"
+                )
+        elif self.method == "slaclip":
             if num_bins is None:
                 num_bins = auto_num_bins(
                     self.expected_batch_size, self.noise_multiplier
@@ -282,6 +324,13 @@ class DPAggZOMechanism:
             self._slack_generator = self._clone_generator(slack_generator)
 
         self._clip_threshold = initial_clip
+        self._non_private_oracle_override_count = 0
+        self._last_non_private_oracle_threshold: Optional[float] = None
+        self._signed_controller = (
+            SignedMSEController(self.signed_slaclip)
+            if self.signed_slaclip.enabled
+            else None
+        )
 
     @staticmethod
     def _make_generator(seed: int) -> torch.Generator:
@@ -302,6 +351,49 @@ class DPAggZOMechanism:
         """The threshold that will be used by the next release."""
 
         return self._clip_threshold
+
+    def set_non_private_oracle_clip_threshold(self, threshold: float) -> None:
+        """Override the threshold for the next release in an oracle run.
+
+        This hook exists only for explicitly NON-PRIVATE research diagnostics
+        in which ``threshold`` was computed from unreleased per-example
+        coefficients.  Calling it on a data-dependent value invalidates the
+        mechanism's DP claim: neither this setter nor the ordinary privacy
+        accountant privatizes the threshold selection.  Production/private
+        controllers must instead update ``C`` solely by post-processing a DP
+        release (as the signed-SlaClip controller does).
+
+        The method deliberately changes no random-generator or controller
+        state.  Consequently the following :meth:`release` consumes the same
+        next Gaussian draw as the fixed-threshold baseline, scaled by the
+        supplied threshold.
+        """
+
+        value = _finite_real("non-private oracle clip threshold", threshold)
+        if not self.c_min <= value <= self.c_max:
+            raise ValueError(
+                "non-private oracle clip threshold must lie within [c_min, c_max]"
+            )
+        if self.method != "baseline" or self.signed_slaclip.enabled:
+            raise RuntimeError(
+                "non-private oracle threshold override is restricted to the "
+                "fixed baseline mechanism"
+            )
+        self._clip_threshold = value
+        self._non_private_oracle_override_count += 1
+        self._last_non_private_oracle_threshold = value
+
+    @property
+    def non_private_oracle_override_count(self) -> int:
+        """Number of NON-PRIVATE threshold installations (resume-persistent)."""
+
+        return self._non_private_oracle_override_count
+
+    @property
+    def last_non_private_oracle_threshold(self) -> Optional[float]:
+        """Last data-dependent oracle threshold, or ``None`` when unused."""
+
+        return self._last_non_private_oracle_threshold
 
     def _draw_standard_normal(
         self,
@@ -401,10 +493,86 @@ class DPAggZOMechanism:
             raise FloatingPointError("private update contains a non-finite value")
 
         slack_indicator: Optional[torch.Tensor] = None
+        signed_positive_indicator: Optional[torch.Tensor] = None
+        signed_negative_indicator: Optional[torch.Tensor] = None
+        signed_cdf: Optional[SignedCDFReconstruction] = None
+        signed_controller_step: Optional[ControllerStep] = None
         gamma_t: Optional[float] = None
         lambda_t: Optional[float] = None
         next_threshold = threshold
-        if self.method == "slaclip":
+        signed_diagnostics: Optional[Dict[str, Any]] = None
+        if self.signed_slaclip.enabled:
+            if work.shape[0] != 1:
+                raise ValueError(
+                    "signed SlaClip currently supports scalar DP-ZO only; "
+                    "num_directions must equal one"
+                )
+            if self.num_bins is None or self._signed_controller is None:
+                raise RuntimeError("signed SlaClip was not initialized")
+            encoding = build_signed_slack_vectors(
+                work[0], threshold, self.num_bins
+            )
+            lambda_t = encoding.lambda_t
+            norms_ext = extended_vector_norms(work[0], encoding, threshold)
+            tolerance = 64.0 * torch.finfo(work_dtype).eps * max(1.0, threshold)
+            if bool((norms_ext > threshold + tolerance).any().item()):
+                raise RuntimeError(
+                    "signed SlaClip extended query violated its certified L2 bound"
+                )
+            slack_noise = self._draw_standard_normal(
+                (2, self.num_bins),
+                self._slack_generator,
+                dtype=work_dtype,
+                device=work.device,
+            )
+            positive_average = (
+                encoding.positive.sum(dim=1) / self.expected_batch_size
+                + noise_std * slack_noise[0]
+            )
+            negative_average = (
+                encoding.negative.sum(dim=1) / self.expected_batch_size
+                + noise_std * slack_noise[1]
+            )
+            signed_positive_indicator = positive_average / lambda_t
+            signed_negative_indicator = negative_average / lambda_t
+            signed_cdf = reconstruct_signed_cdf(
+                update[0],
+                signed_positive_indicator,
+                signed_negative_indicator,
+                threshold,
+                project=self.signed_slaclip.cdf_projection,
+            )
+            signed_controller_step = self._signed_controller.step(
+                signed_cdf,
+                current_threshold=threshold,
+                expected_batch_size=self.expected_batch_size,
+                noise_multiplier=self.noise_multiplier,
+            )
+            next_threshold = signed_controller_step.threshold_next
+            self._clip_threshold = next_threshold
+            signed_diagnostics = {
+                "schema_version": 1,
+                "value_space": "scalar_per_example_directional_finite_difference",
+                "joint_release_dimension": 1 + 2 * self.num_bins,
+                "main_coordinate_only_updates_model": True,
+                "auxiliary_coordinates_are_postprocessing_only": True,
+                "accountant_steps_for_joint_release": 1,
+                "coordinate_noise_std": float(noise_std),
+                "normalization_denominator": float(self.expected_batch_size),
+                "normalization_source": "public_expected_batch_size",
+                "lambda_t": float(lambda_t),
+                "num_bins": int(self.num_bins),
+                "extended_vector_norm_invariant_checked": True,
+                # The exact observed maximum is itself private.  A formal log
+                # records only the deterministic certified bound.
+                "extended_vector_norm_certified_upper_bound": float(threshold),
+                "max_observed_extended_vector_norm": None,
+                "contains_non_private_extended_norm": False,
+                "cdf": signed_cdf.as_log_dict(),
+                "controller": signed_controller_step.as_log_dict(),
+                "tail_excess_not_estimated_by_release": True,
+            }
+        elif self.method == "slaclip":
             if self.num_bins is None:  # Defensive; resolved in __init__.
                 raise RuntimeError("slaclip requires num_bins")
             lambda_t = threshold / math.sqrt(self.num_bins)
@@ -440,6 +608,8 @@ class DPAggZOMechanism:
             "slack_indicator_last": (
                 None if slack_indicator is None else float(slack_indicator[-1].item())
             ),
+            "signed_slaclip_enabled": self.signed_slaclip.enabled,
+            "signed_slaclip": signed_diagnostics,
         }
 
         return MechanismRelease(
@@ -451,6 +621,10 @@ class DPAggZOMechanism:
             threshold_next=float(next_threshold),
             noise_std=float(noise_std),
             slack_indicator=(None if slack_indicator is None else slack_indicator),
+            signed_positive_indicator=signed_positive_indicator,
+            signed_negative_indicator=signed_negative_indicator,
+            signed_cdf=signed_cdf,
+            signed_controller_step=signed_controller_step,
             diagnostics=MappingProxyType(diagnostics),
         )
 
@@ -468,6 +642,18 @@ class DPAggZOMechanism:
             "beta": self.beta,
             "c_min": self.c_min,
             "c_max": self.c_max,
+            "signed_slaclip": self.signed_slaclip.state_dict(),
+            "signed_controller_state": (
+                None
+                if self._signed_controller is None
+                else self._signed_controller.state_dict()
+            ),
+            "non_private_oracle_override_count": (
+                self._non_private_oracle_override_count
+            ),
+            "last_non_private_oracle_threshold": (
+                self._last_non_private_oracle_threshold
+            ),
             "update_generator_state": self._update_generator.get_state().clone(),
             "slack_generator_state": self._slack_generator.get_state().clone(),
         }
@@ -481,8 +667,11 @@ class DPAggZOMechanism:
 
         if not isinstance(state, Mapping):
             raise TypeError("state must be a mapping")
-        if state.get("version") != self._STATE_VERSION:
+        version = state.get("version")
+        if version not in {1, 2, self._STATE_VERSION}:
             raise ValueError("unsupported mechanism state version")
+        if version == 1 and self.signed_slaclip.enabled:
+            raise ValueError("legacy mechanism state cannot restore signed SlaClip")
 
         expected = {
             "method": self.method,
@@ -497,6 +686,9 @@ class DPAggZOMechanism:
         for key, value in expected.items():
             if state.get(key) != value:
                 raise ValueError(f"state configuration mismatch for {key}")
+        if version in {2, self._STATE_VERSION}:
+            if state.get("signed_slaclip") != self.signed_slaclip.state_dict():
+                raise ValueError("state configuration mismatch for signed_slaclip")
 
         threshold = _finite_real("state clip_threshold", state.get("clip_threshold"))
         if not self.c_min <= threshold <= self.c_max:
@@ -516,6 +708,36 @@ class DPAggZOMechanism:
         self._update_generator.set_state(update_state)
         self._slack_generator.set_state(slack_state)
         self._clip_threshold = threshold
+        if version == self._STATE_VERSION:
+            override_count = state.get("non_private_oracle_override_count")
+            last_override = state.get("last_non_private_oracle_threshold")
+            if (
+                isinstance(override_count, bool)
+                or not isinstance(override_count, int)
+                or override_count < 0
+            ):
+                raise ValueError("invalid non-private oracle override count")
+            if last_override is None:
+                if override_count != 0:
+                    raise ValueError(
+                        "nonzero oracle override count requires a last threshold"
+                    )
+            else:
+                last_override = _finite_real(
+                    "last non-private oracle threshold", last_override
+                )
+                if override_count == 0 or not self.c_min <= last_override <= self.c_max:
+                    raise ValueError("invalid last non-private oracle threshold")
+            self._non_private_oracle_override_count = override_count
+            self._last_non_private_oracle_threshold = last_override
+        else:
+            self._non_private_oracle_override_count = 0
+            self._last_non_private_oracle_threshold = None
+        if self._signed_controller is not None:
+            controller_state = state.get("signed_controller_state")
+            if controller_state is None:
+                raise ValueError("signed mechanism state lacks controller state")
+            self._signed_controller.load_state_dict(controller_state)
 
 
 __all__ = [

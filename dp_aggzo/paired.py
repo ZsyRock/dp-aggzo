@@ -21,6 +21,8 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
+from .signed_slaclip import SignedSlaClipConfig
+
 SCHEMA_VERSION = 1
 ALLOWED_METHODS: Tuple[str, str] = ("baseline", "slaclip")
 ALLOWED_BASE_ALGORITHMS: Tuple[str, str] = ("dpzero", "dpaggzo")
@@ -55,6 +57,7 @@ _ARM_ENV_KEYS = {
     "DPAGGZO_CONFIG_HASH",
     "DPAGGZO_RUN_ID",
     "OUTPUT_DIR",
+    "SIGNED_SLACLIP_ENABLED",
 }
 
 
@@ -186,12 +189,294 @@ def _positive_number(value: Any, path: str) -> float:
     return result
 
 
+def _optional_number(
+    value: Any, path: str, minimum: Optional[float] = None
+) -> Optional[float]:
+    """Validate an optional finite numeric YAML scalar."""
+
+    if value is None:
+        return None
+    return _number(value, path, minimum)
+
+
+def _env_boolean(value: bool) -> str:
+    """Render booleans in the spelling expected by the shell wrappers."""
+
+    return "true" if value else "false"
+
+
+def _env_optional_number(value: Optional[Union[int, float]]) -> str:
+    return "" if value is None else _env_number(value)
+
+
 def _relative_path(value: Any, path: str) -> str:
     text = _string(value, path)
     candidate = PurePosixPath(text)
     if candidate.is_absolute() or ".." in candidate.parts:
         raise PairConfigError("{} must stay within the repository".format(path))
     return str(candidate)
+
+
+_SIGNED_SLACLIP_FIELDS: Tuple[str, ...] = (
+    "enabled",
+    "num_bins",
+    "cdf_projection",
+    "controller_enabled",
+    "update_frequency",
+    "warmup_steps",
+    "tail_mode",
+    "m_plus_lower",
+    "m_plus_upper",
+    "m_minus_lower",
+    "m_minus_upper",
+    "alpha_plus_lower",
+    "alpha_plus_upper",
+    "alpha_minus_lower",
+    "alpha_minus_upper",
+    "tail_probability_plus_lower",
+    "tail_probability_plus_upper",
+    "tail_probability_minus_lower",
+    "tail_probability_minus_upper",
+    "conditional_excess_plus_lower",
+    "conditional_excess_plus_upper",
+    "conditional_excess_minus_lower",
+    "conditional_excess_minus_upper",
+    "tail_grid_size",
+    "candidate_grid",
+    "dense_grid_size",
+    "selection_policy",
+    "epsilon",
+    "relative_epsilon",
+    "tail_prior_weights",
+    "ema_rate",
+    "min_c",
+    "max_c",
+    "max_relative_change",
+    "expand_if_censored",
+    "expansion_factor",
+    "expansion_patience",
+    "oracle_debug",
+)
+
+_SIGNED_OPTIONAL_BOUND_FIELDS: Tuple[str, ...] = (
+    "m_plus_lower",
+    "m_plus_upper",
+    "m_minus_lower",
+    "m_minus_upper",
+    "alpha_plus_lower",
+    "alpha_plus_upper",
+    "alpha_minus_lower",
+    "alpha_minus_upper",
+    "tail_probability_plus_lower",
+    "tail_probability_plus_upper",
+    "tail_probability_minus_lower",
+    "tail_probability_minus_upper",
+    "conditional_excess_plus_lower",
+    "conditional_excess_plus_upper",
+    "conditional_excess_minus_lower",
+    "conditional_excess_minus_upper",
+)
+
+
+def _normalize_signed_slaclip(
+    raw: Mapping[str, Any],
+    *,
+    base_algorithm: str,
+    num_directions: int,
+    initial_threshold: float,
+    canonical_num_bins: Optional[int],
+    canonical_c_min: float,
+    canonical_c_max: float,
+    privacy_rng_mode: str,
+    logging_mode: str,
+) -> Dict[str, Any]:
+    """Normalize the optional signed-SlaClip scientific configuration.
+
+    The YAML block mirrors :class:`SignedSlaClipConfig`.  It is optional so
+    schema-v1 configurations written before the signed extension retain their
+    original behavior.  When present, unknown keys and ambiguous scalar types
+    fail before either experiment arm starts.
+    """
+
+    defaults = SignedSlaClipConfig()
+    if "signed_slaclip" not in raw:
+        return defaults.state_dict()
+
+    block = _mapping(raw["signed_slaclip"], "signed_slaclip")
+    _expect_keys(block, "signed_slaclip", required=(), optional=_SIGNED_SLACLIP_FIELDS)
+
+    values: Dict[str, Any] = {
+        "enabled": _boolean(
+            block.get("enabled", defaults.enabled), "signed_slaclip.enabled"
+        ),
+        "num_bins": _integer(
+            block.get("num_bins", defaults.num_bins),
+            "signed_slaclip.num_bins",
+            minimum=1,
+        ),
+        "cdf_projection": _boolean(
+            block.get("cdf_projection", defaults.cdf_projection),
+            "signed_slaclip.cdf_projection",
+        ),
+        "controller_enabled": _boolean(
+            block.get("controller_enabled", defaults.controller_enabled),
+            "signed_slaclip.controller_enabled",
+        ),
+        "update_frequency": _integer(
+            block.get("update_frequency", defaults.update_frequency),
+            "signed_slaclip.update_frequency",
+            minimum=1,
+        ),
+        "warmup_steps": _integer(
+            block.get("warmup_steps", defaults.warmup_steps),
+            "signed_slaclip.warmup_steps",
+            minimum=0,
+        ),
+        "tail_mode": _string(
+            block.get("tail_mode", defaults.tail_mode),
+            "signed_slaclip.tail_mode",
+        ),
+        "tail_grid_size": _integer(
+            block.get("tail_grid_size", defaults.tail_grid_size),
+            "signed_slaclip.tail_grid_size",
+            minimum=1,
+        ),
+        "candidate_grid": _string(
+            block.get("candidate_grid", defaults.candidate_grid),
+            "signed_slaclip.candidate_grid",
+        ),
+        "dense_grid_size": _integer(
+            block.get("dense_grid_size", defaults.dense_grid_size),
+            "signed_slaclip.dense_grid_size",
+            minimum=1,
+        ),
+        "selection_policy": _string(
+            block.get("selection_policy", defaults.selection_policy),
+            "signed_slaclip.selection_policy",
+        ),
+        "epsilon": _number(
+            block.get("epsilon", defaults.epsilon),
+            "signed_slaclip.epsilon",
+            minimum=0.0,
+        ),
+        "relative_epsilon": _boolean(
+            block.get("relative_epsilon", defaults.relative_epsilon),
+            "signed_slaclip.relative_epsilon",
+        ),
+        "ema_rate": _positive_number(
+            block.get("ema_rate", defaults.ema_rate),
+            "signed_slaclip.ema_rate",
+        ),
+        "min_c": _positive_number(
+            block.get("min_c", defaults.min_c), "signed_slaclip.min_c"
+        ),
+        "max_c": _positive_number(
+            block.get("max_c", defaults.max_c), "signed_slaclip.max_c"
+        ),
+        "max_relative_change": _optional_number(
+            block.get("max_relative_change", defaults.max_relative_change),
+            "signed_slaclip.max_relative_change",
+            minimum=0.0,
+        ),
+        "expand_if_censored": _boolean(
+            block.get("expand_if_censored", defaults.expand_if_censored),
+            "signed_slaclip.expand_if_censored",
+        ),
+        "expansion_factor": _positive_number(
+            block.get("expansion_factor", defaults.expansion_factor),
+            "signed_slaclip.expansion_factor",
+        ),
+        "expansion_patience": _integer(
+            block.get("expansion_patience", defaults.expansion_patience),
+            "signed_slaclip.expansion_patience",
+            minimum=1,
+        ),
+        "oracle_debug": _boolean(
+            block.get("oracle_debug", defaults.oracle_debug),
+            "signed_slaclip.oracle_debug",
+        ),
+    }
+    for field_name in _SIGNED_OPTIONAL_BOUND_FIELDS:
+        parsed = _optional_number(
+            block.get(field_name, getattr(defaults, field_name)),
+            "signed_slaclip.{}".format(field_name),
+            minimum=0.0,
+        )
+        if field_name.startswith("tail_probability_") and parsed is not None:
+            if parsed > 1.0:
+                raise PairConfigError(
+                    "signed_slaclip.{} must be <= 1".format(field_name)
+                )
+        values[field_name] = parsed
+
+    raw_weights = block.get("tail_prior_weights", defaults.tail_prior_weights)
+    if raw_weights is None:
+        weights: Optional[Tuple[float, ...]] = None
+    else:
+        if not isinstance(raw_weights, (list, tuple)):
+            raise PairConfigError(
+                "signed_slaclip.tail_prior_weights must be a YAML sequence or null"
+            )
+        weights = tuple(
+            _number(
+                item,
+                "signed_slaclip.tail_prior_weights[{}]".format(index),
+                minimum=0.0,
+            )
+            for index, item in enumerate(raw_weights)
+        )
+    values["tail_prior_weights"] = weights
+
+    try:
+        config = SignedSlaClipConfig(**values)
+    except (TypeError, ValueError) as exc:
+        raise PairConfigError("invalid signed_slaclip configuration: {}".format(exc)) from exc
+
+    if config.controller_enabled and not config.enabled:
+        raise PairConfigError(
+            "signed_slaclip.controller_enabled requires signed_slaclip.enabled"
+        )
+    if config.enabled:
+        if base_algorithm != "dpzero" or num_directions != 1:
+            raise PairConfigError(
+                "signed_slaclip is supported only for DPZero with exactly one direction"
+            )
+        if canonical_num_bins is not None and canonical_num_bins != config.num_bins:
+            raise PairConfigError(
+                "slaclip.num_slack_bins must equal signed_slaclip.num_bins when set"
+            )
+        if not (
+            canonical_c_min
+            <= config.min_c
+            <= initial_threshold
+            <= config.max_c
+            <= canonical_c_max
+        ):
+            raise PairConfigError(
+                "signed_slaclip threshold bounds must lie within slaclip bounds "
+                "and contain dp.clip_threshold"
+            )
+    if config.oracle_debug:
+        if not config.enabled:
+            raise PairConfigError(
+                "signed_slaclip.oracle_debug requires signed_slaclip.enabled"
+            )
+        if logging_mode != "diagnostic_non_private":
+            raise PairConfigError(
+                "signed_slaclip.oracle_debug requires diagnostic_non_private logging"
+            )
+        if privacy_rng_mode != "reproducible_non_private":
+            raise PairConfigError(
+                "signed_slaclip.oracle_debug requires reproducible_non_private RNG"
+            )
+    if config.tail_prior_weights is not None:
+        expected_weights = config.tail_grid_size * config.tail_grid_size
+        if len(config.tail_prior_weights) != expected_weights:
+            raise PairConfigError(
+                "signed_slaclip.tail_prior_weights must contain tail_grid_size^2 values"
+            )
+
+    return config.state_dict()
 
 
 def _normalize_config(raw: Mapping[str, Any]) -> Dict[str, Any]:
@@ -212,7 +497,7 @@ def _normalize_config(raw: Mapping[str, Any]) -> Dict[str, Any]:
             "slaclip",
             "seeds",
         ),
-        optional=("description",),
+        optional=("description", "signed_slaclip"),
     )
 
     schema_version = _integer(raw["schema_version"], "schema_version")
@@ -412,6 +697,18 @@ def _normalize_config(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "c_max": c_max,
     }
 
+    normalized_signed_slaclip = _normalize_signed_slaclip(
+        raw,
+        base_algorithm=base_algorithm,
+        num_directions=num_directions,
+        initial_threshold=normalized_dp["clip_threshold"],
+        canonical_num_bins=num_slack_bins,
+        canonical_c_min=c_min,
+        canonical_c_max=c_max,
+        privacy_rng_mode=privacy_rng_mode,
+        logging_mode=logging_mode,
+    )
+
     seeds = _mapping(raw["seeds"], "seeds")
     _expect_keys(
         seeds,
@@ -471,6 +768,7 @@ def _normalize_config(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "zeroth_order": normalized_zeroth_order,
         "dp": normalized_dp,
         "slaclip": normalized_slaclip,
+        "signed_slaclip": normalized_signed_slaclip,
         "seeds": normalized_seeds,
     }
 
@@ -506,8 +804,25 @@ def _shared_payload(config: Mapping[str, Any]) -> Dict[str, Any]:
         "zeroth_order": copy.deepcopy(config["zeroth_order"]),
         "dp": copy.deepcopy(config["dp"]),
         "slaclip": copy.deepcopy(config["slaclip"]),
+        "signed_slaclip": copy.deepcopy(config["signed_slaclip"]),
         "seeds": copy.deepcopy(config["seeds"]),
     }
+
+
+def _config_hash_payload(shared_config: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return the version-compatible scientific identity used for pair hashes.
+
+    Before signed SlaClip existed, otherwise identical schema-v1 files did not
+    contain a ``signed_slaclip`` member.  Omit only the exact disabled defaults
+    from the hash input so resolving an old configuration retains its historic
+    identity. Any effective or non-default signed setting is hashed in full.
+    The resolved manifest still records the complete normalized block.
+    """
+
+    payload = copy.deepcopy(dict(shared_config))
+    if payload.get("signed_slaclip") == SignedSlaClipConfig().state_dict():
+        payload.pop("signed_slaclip", None)
+    return payload
 
 
 def canonical_json(value: Mapping[str, Any]) -> str:
@@ -613,6 +928,7 @@ def render_shared_env(config: Mapping[str, Any]) -> Dict[str, str]:
     zeroth_order = config["zeroth_order"]
     dp = config["dp"]
     slaclip = config["slaclip"]
+    signed = config["signed_slaclip"]
     seeds = config["seeds"]
     runtime = config["runtime"]
     env = {
@@ -657,6 +973,102 @@ def render_shared_env(config: Mapping[str, Any]) -> Dict[str, str]:
         "SLACLIP_BETA": _env_number(slaclip["beta"]),
         "SLACLIP_C_MIN": _env_number(slaclip["c_min"]),
         "SLACLIP_C_MAX": _env_number(slaclip["c_max"]),
+        # SIGNED_SLACLIP_ENABLED is deliberately arm-specific: the baseline
+        # carries the same scientific configuration but must not release the
+        # signed auxiliary coordinates.
+        "SIGNED_SLACLIP_NUM_BINS": _env_number(signed["num_bins"]),
+        "SIGNED_SLACLIP_CDF_PROJECTION": _env_boolean(
+            signed["cdf_projection"]
+        ),
+        "SIGNED_SLACLIP_CONTROLLER_ENABLED": _env_boolean(
+            signed["controller_enabled"]
+        ),
+        "SIGNED_SLACLIP_UPDATE_FREQUENCY": _env_number(
+            signed["update_frequency"]
+        ),
+        "SIGNED_SLACLIP_WARMUP_STEPS": _env_number(signed["warmup_steps"]),
+        "SIGNED_SLACLIP_TAIL_MODE": signed["tail_mode"],
+        "SIGNED_SLACLIP_M_PLUS_LOWER": _env_optional_number(
+            signed["m_plus_lower"]
+        ),
+        "SIGNED_SLACLIP_M_PLUS_UPPER": _env_optional_number(
+            signed["m_plus_upper"]
+        ),
+        "SIGNED_SLACLIP_M_MINUS_LOWER": _env_optional_number(
+            signed["m_minus_lower"]
+        ),
+        "SIGNED_SLACLIP_M_MINUS_UPPER": _env_optional_number(
+            signed["m_minus_upper"]
+        ),
+        "SIGNED_SLACLIP_ALPHA_PLUS_LOWER": _env_optional_number(
+            signed["alpha_plus_lower"]
+        ),
+        "SIGNED_SLACLIP_ALPHA_PLUS_UPPER": _env_optional_number(
+            signed["alpha_plus_upper"]
+        ),
+        "SIGNED_SLACLIP_ALPHA_MINUS_LOWER": _env_optional_number(
+            signed["alpha_minus_lower"]
+        ),
+        "SIGNED_SLACLIP_ALPHA_MINUS_UPPER": _env_optional_number(
+            signed["alpha_minus_upper"]
+        ),
+        "SIGNED_SLACLIP_TAIL_PROBABILITY_PLUS_LOWER": _env_optional_number(
+            signed["tail_probability_plus_lower"]
+        ),
+        "SIGNED_SLACLIP_TAIL_PROBABILITY_PLUS_UPPER": _env_optional_number(
+            signed["tail_probability_plus_upper"]
+        ),
+        "SIGNED_SLACLIP_TAIL_PROBABILITY_MINUS_LOWER": _env_optional_number(
+            signed["tail_probability_minus_lower"]
+        ),
+        "SIGNED_SLACLIP_TAIL_PROBABILITY_MINUS_UPPER": _env_optional_number(
+            signed["tail_probability_minus_upper"]
+        ),
+        "SIGNED_SLACLIP_CONDITIONAL_EXCESS_PLUS_LOWER": _env_optional_number(
+            signed["conditional_excess_plus_lower"]
+        ),
+        "SIGNED_SLACLIP_CONDITIONAL_EXCESS_PLUS_UPPER": _env_optional_number(
+            signed["conditional_excess_plus_upper"]
+        ),
+        "SIGNED_SLACLIP_CONDITIONAL_EXCESS_MINUS_LOWER": _env_optional_number(
+            signed["conditional_excess_minus_lower"]
+        ),
+        "SIGNED_SLACLIP_CONDITIONAL_EXCESS_MINUS_UPPER": _env_optional_number(
+            signed["conditional_excess_minus_upper"]
+        ),
+        "SIGNED_SLACLIP_TAIL_GRID_SIZE": _env_number(signed["tail_grid_size"]),
+        "SIGNED_SLACLIP_CANDIDATE_GRID": signed["candidate_grid"],
+        "SIGNED_SLACLIP_DENSE_GRID_SIZE": _env_number(
+            signed["dense_grid_size"]
+        ),
+        "SIGNED_SLACLIP_SELECTION_POLICY": signed["selection_policy"],
+        "SIGNED_SLACLIP_EPSILON": _env_number(signed["epsilon"]),
+        "SIGNED_SLACLIP_RELATIVE_EPSILON": _env_boolean(
+            signed["relative_epsilon"]
+        ),
+        "SIGNED_SLACLIP_TAIL_PRIOR_WEIGHTS": (
+            ""
+            if signed["tail_prior_weights"] is None
+            else ",".join(
+                _env_number(value) for value in signed["tail_prior_weights"]
+            )
+        ),
+        "SIGNED_SLACLIP_EMA_RATE": _env_number(signed["ema_rate"]),
+        "SIGNED_SLACLIP_MIN_C": _env_number(signed["min_c"]),
+        "SIGNED_SLACLIP_MAX_C": _env_number(signed["max_c"]),
+        "SIGNED_SLACLIP_MAX_RELATIVE_CHANGE": _env_optional_number(
+            signed["max_relative_change"]
+        ),
+        "SIGNED_SLACLIP_EXPAND_IF_CENSORED": _env_boolean(
+            signed["expand_if_censored"]
+        ),
+        "SIGNED_SLACLIP_EXPANSION_FACTOR": _env_number(
+            signed["expansion_factor"]
+        ),
+        "SIGNED_SLACLIP_EXPANSION_PATIENCE": _env_number(
+            signed["expansion_patience"]
+        ),
+        "SIGNED_SLACLIP_ORACLE_DEBUG": _env_boolean(signed["oracle_debug"]),
         "NUM_GPU": _env_number(runtime["num_gpu"]),
         "PYTHON_BIN": runtime["python_bin"],
         "RUN_TEST": "1" if runtime["run_test"] else "0",
@@ -774,7 +1186,7 @@ def assert_pair_invariants(arms: Sequence[ResolvedArm]) -> None:
         validate_method(arm.method)
 
     reference = arms[0]
-    expected_hash = canonical_hash(reference.shared_config)
+    expected_hash = canonical_hash(_config_hash_payload(reference.shared_config))
     if reference.config_hash != expected_hash:
         raise PairConfigError(
             "config_hash does not match the canonical shared configuration"
@@ -822,6 +1234,14 @@ def assert_pair_invariants(arms: Sequence[ResolvedArm]) -> None:
             )
         if arm.env.get("METHOD") != arm.method:
             raise PairConfigError("METHOD env does not match resolved arm")
+        expected_signed_treatment = _env_boolean(
+            arm.method == "slaclip"
+            and bool(arm.shared_config["signed_slaclip"]["enabled"])
+        )
+        if arm.env.get("SIGNED_SLACLIP_ENABLED") != expected_signed_treatment:
+            raise PairConfigError(
+                "SIGNED_SLACLIP_ENABLED does not match the resolved treatment arm"
+            )
         if arm.env.get("OUTPUT_DIR") != str(arm.output_dir):
             raise PairConfigError("OUTPUT_DIR env does not match the isolated arm path")
         if arm.env.get("TAG") != arm.run_id:
@@ -865,7 +1285,7 @@ def build_resolved_pair(
     # loading merely by avoiding ``load_pair_config``.
     normalized = _normalize_config(config)
     shared_config = _shared_payload(normalized)
-    config_hash = canonical_hash(shared_config)
+    config_hash = canonical_hash(_config_hash_payload(shared_config))
     pair_id = "{}-{}".format(_slug(normalized["name"]), config_hash[:12])
 
     root = Path(repo_root).resolve()
@@ -909,6 +1329,10 @@ def build_resolved_pair(
                 "DPAGGZO_CONFIG_HASH": config_hash,
                 "DPAGGZO_RUN_ID": run_id,
                 "OUTPUT_DIR": str(model_output),
+                "SIGNED_SLACLIP_ENABLED": _env_boolean(
+                    method == "slaclip"
+                    and bool(normalized["signed_slaclip"]["enabled"])
+                ),
             }
         )
         command = (

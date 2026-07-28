@@ -34,6 +34,7 @@ from filelock import FileLock
 from datetime import datetime
 
 from dp_aggzo.metrics import classification_metrics_from_logits
+from dp_aggzo.signed_slaclip import signed_slaclip_config_from_namespace
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -591,6 +592,45 @@ class DynamicTrainingArguments(TrainingArguments):
         },
     )
 
+    signed_slaclip_enabled: bool = field(default=False)
+    signed_slaclip_num_bins: int = field(default=40)
+    signed_slaclip_cdf_projection: bool = field(default=True)
+    signed_slaclip_controller_enabled: bool = field(default=False)
+    signed_slaclip_update_frequency: int = field(default=1)
+    signed_slaclip_warmup_steps: int = field(default=0)
+    signed_slaclip_tail_mode: str = field(default="normalized")
+    signed_slaclip_m_plus_lower: Optional[float] = field(default=None)
+    signed_slaclip_m_plus_upper: Optional[float] = field(default=None)
+    signed_slaclip_m_minus_lower: Optional[float] = field(default=None)
+    signed_slaclip_m_minus_upper: Optional[float] = field(default=None)
+    signed_slaclip_alpha_plus_lower: Optional[float] = field(default=None)
+    signed_slaclip_alpha_plus_upper: Optional[float] = field(default=None)
+    signed_slaclip_alpha_minus_lower: Optional[float] = field(default=None)
+    signed_slaclip_alpha_minus_upper: Optional[float] = field(default=None)
+    signed_slaclip_tail_probability_plus_lower: Optional[float] = field(default=None)
+    signed_slaclip_tail_probability_plus_upper: Optional[float] = field(default=None)
+    signed_slaclip_tail_probability_minus_lower: Optional[float] = field(default=None)
+    signed_slaclip_tail_probability_minus_upper: Optional[float] = field(default=None)
+    signed_slaclip_conditional_excess_plus_lower: Optional[float] = field(default=None)
+    signed_slaclip_conditional_excess_plus_upper: Optional[float] = field(default=None)
+    signed_slaclip_conditional_excess_minus_lower: Optional[float] = field(default=None)
+    signed_slaclip_conditional_excess_minus_upper: Optional[float] = field(default=None)
+    signed_slaclip_tail_grid_size: int = field(default=5)
+    signed_slaclip_candidate_grid: str = field(default="bin_boundaries")
+    signed_slaclip_dense_grid_size: int = field(default=161)
+    signed_slaclip_selection_policy: str = field(default="minimax_regret")
+    signed_slaclip_epsilon: float = field(default=0.1)
+    signed_slaclip_relative_epsilon: bool = field(default=True)
+    signed_slaclip_tail_prior_weights: Optional[str] = field(default=None)
+    signed_slaclip_ema_rate: float = field(default=0.2)
+    signed_slaclip_min_c: float = field(default=1e-6)
+    signed_slaclip_max_c: float = field(default=1e12)
+    signed_slaclip_max_relative_change: Optional[float] = field(default=0.25)
+    signed_slaclip_expand_if_censored: bool = field(default=False)
+    signed_slaclip_expansion_factor: float = field(default=1.25)
+    signed_slaclip_expansion_patience: int = field(default=2)
+    signed_slaclip_oracle_debug: bool = field(default=False)
+
 @dataclass
 class MyDataCollatorWithPadding:
     """
@@ -733,6 +773,51 @@ def validate_dp_aggzo_args(training_args: DynamicTrainingArguments) -> None:
         ):
             raise ValueError(
                 "SlaClip bounds must satisfy 0 < c_min <= initial threshold <= c_max"
+            )
+
+    signed_config = signed_slaclip_config_from_namespace(training_args)
+    if signed_config.enabled:
+        if training_args.method != "slaclip":
+            raise ValueError("signed SlaClip requires --method slaclip")
+        if training_args.n != 1:
+            raise ValueError("signed SlaClip currently requires --num_directions 1")
+        if (
+            training_args.num_slack_bins is not None
+            and training_args.num_slack_bins != signed_config.num_bins
+        ):
+            raise ValueError(
+                "--num_slack_bins and --signed_slaclip_num_bins must agree"
+            )
+        if not (
+            training_args.slaclip_c_min
+            <= signed_config.min_c
+            <= training_args.dpzero_clip_threshold
+            <= signed_config.max_c
+            <= training_args.slaclip_c_max
+        ):
+            raise ValueError(
+                "signed threshold bounds must lie within SlaClip bounds and contain C_0"
+            )
+    if (
+        training_args.method == "slaclip"
+        and training_args.signed_slaclip_controller_enabled
+        and not training_args.signed_slaclip_enabled
+    ):
+        raise ValueError("signed controller requires --signed_slaclip_enabled")
+    if (
+        training_args.method == "slaclip"
+        and training_args.signed_slaclip_oracle_debug
+        and not training_args.signed_slaclip_enabled
+    ):
+        raise ValueError("signed oracle debug requires --signed_slaclip_enabled")
+    if signed_config.oracle_debug:
+        if training_args.logging_mode != "diagnostic_non_private":
+            raise ValueError(
+                "signed oracle debug requires --logging_mode diagnostic_non_private"
+            )
+        if training_args.privacy_rng_mode != "reproducible_non_private":
+            raise ValueError(
+                "signed oracle debug requires reproducible_non_private RNG mode"
             )
 
     if training_args.dpzero and training_args.dp_epsilon <= 0 and training_args.method != "baseline":
@@ -1171,8 +1256,17 @@ def main():
         final_result.update(
             {
                 "method": training_args.method,
+                "method_variant": (
+                    "signed_slaclip"
+                    if training_args.method == "slaclip"
+                    and training_args.signed_slaclip_enabled
+                    else training_args.method
+                ),
                 "baseline": "dpzero" if training_args.n == 1 else "dpaggzo",
                 "num_directions": training_args.n,
+                "signed_slaclip": signed_slaclip_config_from_namespace(
+                    training_args
+                ).state_dict(),
                 "pair_id": os.environ.get("DPAGGZO_PAIR_ID"),
                 "pair_config_hash": os.environ.get("DPAGGZO_CONFIG_HASH"),
                 "run_id": os.environ.get("DPAGGZO_RUN_ID"),

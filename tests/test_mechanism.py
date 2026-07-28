@@ -1,3 +1,4 @@
+import json
 import math
 
 import pytest
@@ -10,6 +11,7 @@ from dp_aggzo import (
     auto_num_bins,
     build_slack_vectors,
     validate_method,
+    SignedSlaClipConfig,
 )
 
 
@@ -132,6 +134,60 @@ def test_noise_std_tracks_the_threshold_used_each_step():
     assert second.threshold_used == pytest.approx(first.threshold_next)
     assert second.noise_std == pytest.approx(0.25 * second.threshold_used / 4.0)
     assert second.noise_std != pytest.approx(first.noise_std)
+
+
+def test_non_private_oracle_override_changes_next_baseline_release_only():
+    coefficients = torch.tensor([[-3.0, 0.5]], dtype=torch.float64)
+    mechanism = make_mechanism(noise_multiplier=0.0)
+    rng_before = mechanism.state_dict()["update_generator_state"].clone()
+
+    mechanism.set_non_private_oracle_clip_threshold(1.0)
+    assert mechanism.non_private_oracle_override_count == 1
+    assert mechanism.last_non_private_oracle_threshold == 1.0
+    release = mechanism.release(coefficients)
+
+    assert release.threshold_used == release.threshold_next == 1.0
+    assert mechanism.clip_threshold == 1.0
+    torch.testing.assert_close(
+        release.update, torch.tensor([-0.25], dtype=torch.float64)
+    )
+    # Setting C itself consumes no Gaussian draw; release advances it once.
+    reference = make_mechanism(noise_multiplier=0.0)
+    assert torch.equal(reference.state_dict()["update_generator_state"], rng_before)
+    reference.release(coefficients)
+    assert torch.equal(
+        mechanism.state_dict()["update_generator_state"],
+        reference.state_dict()["update_generator_state"],
+    )
+
+
+def test_non_private_oracle_override_state_resumes_exactly():
+    original = make_mechanism(noise_multiplier=0.4, seed=123)
+    original.set_non_private_oracle_clip_threshold(0.75)
+    original.release(torch.tensor([[2.0, -0.25]]))
+    state = original.state_dict()
+
+    resumed = make_mechanism(noise_multiplier=0.4, seed=999)
+    resumed.load_state_dict(state)
+
+    assert resumed.clip_threshold == 0.75
+    assert resumed.non_private_oracle_override_count == 1
+    assert resumed.last_non_private_oracle_threshold == 0.75
+    expected = original.release(torch.tensor([[1.0, -3.0]]))
+    actual = resumed.release(torch.tensor([[1.0, -3.0]]))
+    torch.testing.assert_close(actual.update, expected.update, rtol=0, atol=0)
+
+
+def test_non_private_oracle_override_is_bounded_and_baseline_only():
+    baseline = make_mechanism(c_min=0.5, c_max=3.0)
+    with pytest.raises(ValueError, match="within"):
+        baseline.set_non_private_oracle_clip_threshold(0.25)
+    with pytest.raises(ValueError, match="finite"):
+        baseline.set_non_private_oracle_clip_threshold(float("nan"))
+
+    slaclip = make_mechanism("slaclip")
+    with pytest.raises(RuntimeError, match="fixed baseline"):
+        slaclip.set_non_private_oracle_clip_threshold(1.0)
 
 
 @pytest.mark.parametrize("method", ALLOWED_METHODS)
@@ -420,3 +476,161 @@ def test_state_dict_rejects_a_different_mechanism_configuration():
     different = make_mechanism("slaclip", noise_multiplier=0.6)
     with pytest.raises(ValueError, match="noise_multiplier"):
         different.load_state_dict(state)
+
+
+def _signed_config(*, controller=False, **overrides):
+    arguments = {
+        "enabled": True,
+        "num_bins": 4,
+        "controller_enabled": controller,
+        "tail_mode": "normalized",
+        "alpha_plus_lower": 0.0,
+        "alpha_plus_upper": 0.0,
+        "alpha_minus_lower": 0.0,
+        "alpha_minus_upper": 0.0,
+        "epsilon": 1e6,
+        "relative_epsilon": False,
+        "ema_rate": 1.0,
+        "min_c": 1e-6,
+        "max_c": 1e12,
+        "max_relative_change": None,
+    }
+    arguments.update(overrides)
+    return SignedSlaClipConfig(**arguments)
+
+
+def test_signed_fixed_c_main_coordinate_matches_baseline_across_steps():
+    coefficients = torch.tensor([[-3.0, -0.25, 0.0, 1.5, 4.0]])
+    baseline = make_mechanism(noise_multiplier=0.7, seed=411)
+    signed = make_mechanism(
+        "slaclip",
+        noise_multiplier=0.7,
+        seed=411,
+        signed_slaclip=_signed_config(),
+    )
+
+    for _ in range(3):
+        baseline_release = baseline.release(coefficients)
+        signed_release = signed.release(coefficients)
+        torch.testing.assert_close(
+            signed_release.update, baseline_release.update, rtol=0, atol=0
+        )
+        assert signed_release.threshold_used == baseline_release.threshold_used == 2.0
+        assert signed_release.threshold_next == 2.0
+        assert signed_release.signed_positive_indicator.shape == (4,)
+        assert signed_release.signed_negative_indicator.shape == (4,)
+        assert signed_release.slack_indicator is None
+        assert signed_release.diagnostics["signed_slaclip"][
+            "joint_release_dimension"
+        ] == 9
+
+
+def test_signed_release_requires_exactly_one_direction():
+    mechanism = make_mechanism(
+        "slaclip", signed_slaclip=_signed_config()
+    )
+    with pytest.raises(ValueError, match="num_directions must equal one"):
+        mechanism.release(torch.ones(2, 3))
+
+
+def test_signed_empty_batch_is_one_finite_joint_noise_release():
+    mechanism = make_mechanism(
+        "slaclip",
+        noise_multiplier=0.5,
+        signed_slaclip=_signed_config(),
+    )
+    release = mechanism.release(torch.empty(1, 0))
+    assert release.update.shape == (1,)
+    assert release.signed_positive_indicator.shape == (4,)
+    assert release.signed_negative_indicator.shape == (4,)
+    assert bool(torch.isfinite(release.signed_positive_indicator).all())
+    assert bool(torch.isfinite(release.signed_negative_indicator).all())
+    assert release.diagnostics["signed_slaclip"][
+        "accountant_steps_for_joint_release"
+    ] == 1
+
+
+def test_signed_controller_threshold_and_phase_resume_exactly():
+    config = _signed_config(controller=True, update_frequency=2, warmup_steps=1)
+    coefficients = torch.tensor([[-3.0, -0.5, 0.25, 4.0]], dtype=torch.float64)
+    original = make_mechanism(
+        "slaclip",
+        noise_multiplier=0.3,
+        seed=777,
+        signed_slaclip=config,
+    )
+    original.release(coefficients)
+    original.release(coefficients)
+    state = original.state_dict()
+    expected = original.release(coefficients)
+
+    resumed = make_mechanism(
+        "slaclip",
+        noise_multiplier=0.3,
+        seed=999,
+        signed_slaclip=config,
+    )
+    resumed.load_state_dict(state)
+    actual = resumed.release(coefficients)
+
+    torch.testing.assert_close(actual.update, expected.update, rtol=0, atol=0)
+    torch.testing.assert_close(
+        actual.signed_positive_indicator,
+        expected.signed_positive_indicator,
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        actual.signed_negative_indicator,
+        expected.signed_negative_indicator,
+        rtol=0,
+        atol=0,
+    )
+    assert actual.threshold_used == expected.threshold_used
+    assert actual.threshold_next == expected.threshold_next
+    assert (
+        actual.signed_controller_step.release_index
+        == expected.signed_controller_step.release_index
+    )
+
+
+def test_signed_private_diagnostics_log_bound_not_exact_observed_max():
+    release = make_mechanism(
+        "slaclip", signed_slaclip=_signed_config(oracle_debug=False)
+    ).release(torch.tensor([[-0.5, 0.75]]))
+    diagnostics = release.diagnostics["signed_slaclip"]
+    assert diagnostics["extended_vector_norm_invariant_checked"] is True
+    assert diagnostics["extended_vector_norm_certified_upper_bound"] == 2.0
+    assert diagnostics["max_observed_extended_vector_norm"] is None
+    assert diagnostics["contains_non_private_extended_norm"] is False
+
+
+def test_legacy_v1_baseline_checkpoint_remains_loadable():
+    coefficients = torch.tensor([[0.2, -3.0], [0.4, 1.0]])
+    original = make_mechanism("baseline", noise_multiplier=0.4, seed=1234)
+    original.release(coefficients)
+    legacy_state = original.state_dict()
+    legacy_state["version"] = 1
+    legacy_state.pop("signed_slaclip")
+    legacy_state.pop("signed_controller_state")
+    expected = original.release(coefficients)
+
+    resumed = make_mechanism("baseline", noise_multiplier=0.4, seed=9999)
+    resumed.load_state_dict(legacy_state)
+    actual = resumed.release(coefficients)
+
+    torch.testing.assert_close(actual.update, expected.update, rtol=0, atol=0)
+    assert actual.threshold_used == expected.threshold_used
+
+
+def test_signed_structured_diagnostics_are_strict_json_serializable():
+    release = make_mechanism(
+        "slaclip",
+        noise_multiplier=0.2,
+        signed_slaclip=_signed_config(controller=True),
+    ).release(torch.tensor([[-2.0, -0.1, 0.0, 0.4, 3.0]]))
+
+    encoded = json.dumps(dict(release.diagnostics), allow_nan=False)
+    decoded = json.loads(encoded)
+    assert decoded["signed_slaclip"]["cdf"]["pi_plus"] is not None
+    assert decoded["signed_slaclip"]["controller"]["candidate_C"]

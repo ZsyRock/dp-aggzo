@@ -47,6 +47,8 @@ def test_training_never_logs_record_identifiers_or_sampler_membership() -> None:
     assert "def log_batch_identifiers" not in source
     assert "Batch identifiers" not in source
     assert "Batch indices" not in source
+    assert source.count("self.privacy_tracker.step()") == 1
+    assert "release.signed_controller_step" in source
 
 
 def test_final_wall_clock_timestamp_is_non_private_only() -> None:
@@ -86,6 +88,8 @@ def test_analysis_wrapper_uses_owner_only_file_permissions() -> None:
 
     assert 'if [[ "$LOGGING_MODE" == "diagnostic_non_private" ]]' in source
     assert "umask 077" in source
+    assert "SIGNED_SLACLIP_NUM_BINS=${SIGNED_SLACLIP_NUM_BINS:-40}" in source
+    assert "--signed_slaclip_enabled" in source
 
 
 def test_exact_diagnostics_are_not_forwarded_to_callbacks_or_stdout() -> None:
@@ -100,3 +104,30 @@ def test_exact_diagnostics_are_not_forwarded_to_callbacks_or_stdout() -> None:
         "post_update_private_batch_loss",
     ):
         assert private_field in scalar_block
+
+
+def test_roberta_arguments_and_runtime_include_signed_controller_contract() -> None:
+    run_source = _source(RUN_PATH)
+    trainer_source = _source(TRAINER_PATH)
+    tree = ast.parse(run_source)
+    arguments = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+        and node.name == "DynamicTrainingArguments"
+    )
+    fields = {
+        node.target.id
+        for node in arguments.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    }
+    assert {
+        "signed_slaclip_enabled",
+        "signed_slaclip_num_bins",
+        "signed_slaclip_controller_enabled",
+        "signed_slaclip_tail_mode",
+        "signed_slaclip_selection_policy",
+        "signed_slaclip_oracle_debug",
+    } <= fields
+    assert '"signed_slaclip": signed_config.state_dict()' in trainer_source
+    assert "signed_oracle_diagnostics(" in trainer_source

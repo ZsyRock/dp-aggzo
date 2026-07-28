@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-#SBATCH --job-name=dpzo-mse-loss
-#SBATCH --partition=quad_h200,dual_h200
+#SBATCH --job-name=dpzo-oracle-mse
+#SBATCH --partition=quad_h200
 #SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --gres=gpu:1
+#SBATCH --ntasks=2
+#SBATCH --gres=gpu:2
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=96G
+#SBATCH --mem=192G
 #SBATCH --time=12:00:00
 #SBATCH --output=/scratch/%u/runs/dp-aggzo/slurm/%x-%j.out
 #SBATCH --error=/scratch/%u/runs/dp-aggzo/slurm/%x-%j.err
@@ -30,9 +30,9 @@ export TRANSFORMERS_OFFLINE=1
 export HF_DATASETS_OFFLINE=1
 export PYTHONDONTWRITEBYTECODE=1
 export DPAGGZO_LOSS_ALIGNMENT_MANIFEST=$OUTPUT_ROOT/submission_manifest.json
-export ALIGN_LANE_COUNT=${ALIGN_LANE_COUNT:-${SLURM_NTASKS:-1}}
-if [[ ! "$ALIGN_LANE_COUNT" =~ ^[12]$ ]]; then
-    echo "ALIGN_LANE_COUNT must be 1 or 2" >&2
+export ALIGN_LANE_COUNT=${ALIGN_LANE_COUNT:-${SLURM_NTASKS:-2}}
+if [[ "$ALIGN_LANE_COUNT" != "2" ]]; then
+    echo "ALIGN_LANE_COUNT must be exactly 2" >&2
     exit 2
 fi
 install -d -m 700 "$TMPDIR"
@@ -57,7 +57,7 @@ printf 'job=%s host=%s commit=%s source_hash=%s source=%s output=%s\n' \
     "$DPAGGZO_SOURCE_HASH" "$DPAGGZO_REPO" "$OUTPUT_ROOT"
 nvidia-smi >"$OUTPUT_ROOT/nvidia-smi.txt"
 
-# A real one-update preflight uses the same model, realized-B oracle mode, and
+# A real five-update preflight uses the same model, realized-B oracle mode, and
 # eval batch size as the formal runs.  It stays inside this allocation, so it
 # cannot incur a second queue wait.
 SMOKE_ROOT=$OUTPUT_ROOT/preflight-smoke
@@ -71,12 +71,15 @@ SMOKE_ORACLE=$("$PYTHON_BIN" "$MANIFEST_TOOL" \
     --output-root "$OUTPUT_ROOT" --get-seed 0 smoke_oracle_noise)
 
 set +e
-ALIGN_STEPS=1 \
-ALIGN_EVAL_STEPS=1 \
-ALIGN_ORACLE_STEPS=0 \
+ALIGN_STEPS=5 \
+ALIGN_EVAL_STEPS=5 \
+ALIGN_ORACLE_STEPS=0,1,2 \
 ALIGN_ORACLE_PAIRS=1 \
 ALIGN_ORACLE_PROBES=1 \
-ALIGN_EXPECTED_SHADOW_STATES=1 \
+ALIGN_EVERY_STEP_PAIRS=1 \
+ALIGN_EVERY_STEP_PROBES=1 \
+ALIGN_EXPECTED_SHADOW_STATES=3 \
+ALIGN_EXPECTED_EVERY_STEPS=5 \
 srun --exact --exclusive --nodes=1 --ntasks=1 --cpus-per-task=8 \
     --gpus-per-task=1 --gpu-bind=single:1 --mem=96G --unbuffered \
     --output="$SMOKE_ROOT.stdout.log" --error="$SMOKE_ROOT.stderr.log" \
@@ -86,7 +89,8 @@ srun --exact --exclusive --nodes=1 --ntasks=1 --cpus-per-task=8 \
 SMOKE_RC=$?
 
 LANES_RC=125
-ANALYSIS_RC=125
+EVERY_ANALYSIS_RC=125
+STRONG_ANALYSIS_RC=125
 if ((SMOKE_RC == 0)); then
     srun --exact --exclusive --nodes=1 --ntasks="$ALIGN_LANE_COUNT" --cpus-per-task=8 \
         --gpus-per-task=1 --gpu-bind=single:1 --kill-on-bad-exit=1 \
@@ -98,27 +102,40 @@ fi
 
 if ((SMOKE_RC == 0 && LANES_RC == 0)); then
     TRAJECTORY_ARGS=()
+    EVERY_STEP_ARGS=()
     for TRAJECTORY_ID in $(seq 0 11); do
         TRAJECTORY_ARGS+=("$(printf '%s/trajectory-%02d/model_output' "$OUTPUT_ROOT" "$TRAJECTORY_ID")")
+        EVERY_STEP_ARGS+=("$(printf '%s/trajectory-%02d/model_output/oracle_mse_every_step.jsonl' "$OUTPUT_ROOT" "$TRAJECTORY_ID")")
     done
+    "$PYTHON_BIN" "$DPAGGZO_REPO/scripts/analyze_oracle_every_step_trajectories.py" \
+        "${EVERY_STEP_ARGS[@]}" \
+        --expected-states 1000 \
+        --output "$OUTPUT_ROOT/aggregate_oracle_mse_every_step.json" \
+        >"$OUTPUT_ROOT/aggregate_oracle_mse_every_step.stdout" \
+        2>"$OUTPUT_ROOT/aggregate_oracle_mse_every_step.stderr"
+    EVERY_ANALYSIS_RC=$?
+
+    if ((EVERY_ANALYSIS_RC == 0)); then
     "$PYTHON_BIN" "$DPAGGZO_REPO/scripts/analyze_oracle_loss_alignment.py" \
         "${TRAJECTORY_ARGS[@]}" \
-        --expected-shadow-states 5 \
-        --output "$OUTPUT_ROOT/aggregate_loss_alignment.json" \
-        >"$OUTPUT_ROOT/aggregate_loss_alignment.stdout" \
-        2>"$OUTPUT_ROOT/aggregate_loss_alignment.stderr"
-    ANALYSIS_RC=$?
+        --expected-shadow-states 17 \
+        --output "$OUTPUT_ROOT/aggregate_strong_loss_alignment.json" \
+        >"$OUTPUT_ROOT/aggregate_strong_loss_alignment.stdout" \
+        2>"$OUTPUT_ROOT/aggregate_strong_loss_alignment.stderr"
+        STRONG_ANALYSIS_RC=$?
+    fi
 fi
 
 "$PYTHON_BIN" "$MANIFEST_TOOL" \
     --repo "$DPAGGZO_REPO" --output-root "$OUTPUT_ROOT" --finalize \
     --smoke-exit-code "$SMOKE_RC" --lanes-exit-code "$LANES_RC" \
-    --analysis-exit-code "$ANALYSIS_RC"
+    --every-analysis-exit-code "$EVERY_ANALYSIS_RC" \
+    --strong-analysis-exit-code "$STRONG_ANALYSIS_RC"
 FINALIZE_RC=$?
 set -e
 
-if ((SMOKE_RC != 0 || LANES_RC != 0 || ANALYSIS_RC != 0 || FINALIZE_RC != 0)); then
-    echo "K1 loss-alignment failed: smoke=$SMOKE_RC lanes=$LANES_RC analysis=$ANALYSIS_RC finalize=$FINALIZE_RC" >&2
+if ((SMOKE_RC != 0 || LANES_RC != 0 || EVERY_ANALYSIS_RC != 0 || STRONG_ANALYSIS_RC != 0 || FINALIZE_RC != 0)); then
+    echo "K1 oracle every-step failed: smoke=$SMOKE_RC lanes=$LANES_RC every_analysis=$EVERY_ANALYSIS_RC strong_analysis=$STRONG_ANALYSIS_RC finalize=$FINALIZE_RC" >&2
     exit 1
 fi
-printf 'K1 loss-alignment experiment completed: %s\n' "$OUTPUT_ROOT"
+printf 'K1 oracle-MSE every-step experiment completed: %s\n' "$OUTPUT_ROOT"

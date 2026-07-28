@@ -100,6 +100,13 @@ def test_report_uses_antithetic_pairs_for_probabilities_and_paired_ci():
     assert result["state_level_descriptive"][
         "c_mse_is_pair_average_expected_loss_winner_or_tied"
     ] is False
+    assert result["mse_loss_order_alignment"]["rank_informative"] is True
+    assert result["mse_loss_order_alignment"][
+        "expected_one_step_loss_spearman_theory_mse_vs_pair_mean_loss"
+    ] is not None
+    assert result["state_level_descriptive"][
+        "c_mse_pair_average_expected_loss_regret_to_best"
+    ] == pytest.approx(0.5)
 
 
 def test_actual_draw_probability_clusters_indicators_before_inference():
@@ -274,6 +281,13 @@ def test_multiple_trajectories_aggregate_only_after_equal_state_weighting(tmp_pa
     assert aggregate["c_mse_actual_draw_probability_best_or_tied"][
         "mean"
     ] == pytest.approx(0.75)
+    assert aggregate["expected_loss_mse_spearman"]["count"] == 2
+    winner_row = next(
+        item
+        for item in aggregate["expected_loss_winner_rate_by_threshold_ratio"]
+        if item["threshold_ratio"] == 1.5
+    )
+    assert winner_row["trajectory_unit_winner_or_tied_rate"]["count"] == 2
 
     twice = next(
         item
@@ -312,3 +326,67 @@ def test_multiple_trajectories_reject_duplicate_seed_identity(tmp_path):
 
     with pytest.raises(ValueError, match="duplicate trajectory seed identities"):
         MODULE.analyze_trajectories(roots)
+
+
+def test_boundary_censored_oracle_does_not_claim_unique_unconstrained_minimum():
+    report = _report(5, PAIR_LOSSES)
+    report["oracle"]["primary_expected_batch_reference"].update(
+        {
+            "threshold_search_min": 4.0,
+            "threshold_search_max": 20.0,
+        }
+    )
+    # C_MSE=4 is the constrained lower-bound optimum. The 0.25C and 0.5C
+    # diagnostic arms are deliberately outside that search domain and happen
+    # to have lower unconstrained theory values.
+    theory = [0.0, 0.1, 0.2, 0.8, 2.0]
+    for arm, value in zip(report["threshold_arms"], theory):
+        arm["theory_expected_batch_reference"] = {"total_mse": value}
+
+    result = MODULE.analyze_report(report)
+    primary = result["comparison_primary"]
+
+    assert primary["theory_mse_minimum_arm_indices"] == [0]
+    assert primary["c_mse_is_theory_minimum_or_tied"] is False
+    assert primary["boundary_censored_comparison"] is True
+    assert primary["boundary_censored_side"] == "lower"
+    assert primary["oracle_search_bounds"] == [4.0, 20.0]
+
+
+def test_theory_mse_ties_are_preserved_instead_of_rejected():
+    report = _report(5, PAIR_LOSSES)
+    report["threshold_arms"][1]["theory_expected_batch_reference"] = {
+        "total_mse": 0.0
+    }
+
+    result = MODULE.analyze_report(report)
+
+    assert result["comparison_primary"]["theory_mse_minimum_arm_indices"] == [
+        1,
+        2,
+    ]
+    assert result["comparison_primary"]["c_mse_is_theory_minimum_or_tied"] is True
+    assert result["comparison_primary"]["boundary_censored_comparison"] is False
+
+
+def test_fully_degenerate_threshold_state_is_recorded_as_non_informative():
+    report = _report(9, PAIR_LOSSES)
+    report["oracle"]["primary_expected_batch_reference"]["threshold"] = 0.0
+    for arm in report["threshold_arms"]:
+        arm["threshold"] = 0.0
+        arm["theory_expected_batch_reference"] = {"total_mse": 3.0}
+
+    result = MODULE.analyze_report(report)
+    alignment = result["mse_loss_order_alignment"]
+    state = result["state_level_descriptive"]
+
+    assert alignment["rank_informative"] is False
+    assert alignment[
+        "expected_one_step_loss_spearman_theory_mse_vs_pair_mean_loss"
+    ] is None
+    assert alignment[
+        "antithetic_pair_average_spearman_theory_mse_vs_probe_loss"
+    ]["count"] == 0
+    assert state["degenerate_threshold_grid"] is True
+    assert state["selection_informative"] is False
+    assert state["primary_metric_exclusion_reason"] == "degenerate_threshold_grid"

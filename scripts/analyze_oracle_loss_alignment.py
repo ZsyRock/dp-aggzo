@@ -123,6 +123,20 @@ def _mean_summary(values: Sequence[float], *, paired: bool) -> dict:
     }
 
 
+def _optional_mean_summary(values: Sequence[float], *, paired: bool) -> dict:
+    """Summarize defined values while preserving an explicit empty/NA state."""
+
+    if values:
+        return _mean_summary(values, paired=paired)
+    return {
+        "count": 0,
+        "mean": None,
+        "sample_std": None,
+        "standard_error": None,
+        "confidence_interval_95": None,
+    }
+
+
 def _descriptive_summary(values: Sequence[float]) -> dict:
     if not values:
         raise ValueError("cannot summarize an empty sequence")
@@ -131,6 +145,20 @@ def _descriptive_summary(values: Sequence[float]) -> dict:
         "mean": statistics.fmean(values),
         "min": min(values),
         "max": max(values),
+        "inferential_confidence_interval": None,
+    }
+
+
+def _optional_descriptive_summary(values: Sequence[float]) -> dict:
+    """Return a descriptive summary or a machine-readable empty/NA record."""
+
+    if values:
+        return _descriptive_summary(values)
+    return {
+        "count": 0,
+        "mean": None,
+        "min": None,
+        "max": None,
         "inferential_confidence_interval": None,
     }
 
@@ -278,6 +306,36 @@ def _is_tied(left: float, right: float) -> bool:
 def _minimum_indices(values: Sequence[float]) -> List[int]:
     minimum = min(values)
     return [index for index, value in enumerate(values) if _is_tied(value, minimum)]
+
+
+def _order_concordance(
+    ordering_values: Sequence[float], outcome_values: Sequence[float]
+) -> Optional[float]:
+    """Fraction of comparable pairs whose outcome follows the first ordering.
+
+    Ties in ``ordering_values`` are not informative and are omitted.  An
+    outcome tie receives half credit.  ``None`` means the ordering is flat, so
+    reporting 0.5 would incorrectly turn a non-identifiable state into an
+    apparent chance-level observation.
+    """
+
+    if len(ordering_values) != len(outcome_values):
+        raise ValueError("concordance inputs must have equal length")
+    scores: List[float] = []
+    for left in range(len(ordering_values)):
+        for right in range(left + 1, len(ordering_values)):
+            if _is_tied(ordering_values[left], ordering_values[right]):
+                continue
+            lower, higher = (
+                (left, right)
+                if ordering_values[left] < ordering_values[right]
+                else (right, left)
+            )
+            if _is_tied(outcome_values[lower], outcome_values[higher]):
+                scores.append(0.5)
+            else:
+                scores.append(float(outcome_values[lower] < outcome_values[higher]))
+    return statistics.fmean(scores) if scores else None
 
 
 def _snapshot_dirs(source: Path) -> List[Path]:
@@ -491,6 +549,33 @@ def _primary_theory_mse(arm: Mapping[str, object], target: Mapping[str, object])
     return value
 
 
+def _primary_search_bounds(
+    report: Mapping[str, object], target: Mapping[str, object]
+) -> Optional[Tuple[float, float]]:
+    """Return the constrained oracle domain when recorded by the report."""
+
+    oracle = report.get("oracle")
+    if not isinstance(oracle, Mapping):
+        return None
+    candidate = oracle.get("comparison_primary")
+    if not isinstance(candidate, Mapping):
+        legacy_key = (
+            "primary_expected_batch_reference"
+            if target["reference"] == "expected_batch_size"
+            else "realized_mezo_reference_sensitivity"
+        )
+        candidate = oracle.get(legacy_key)
+    if not isinstance(candidate, Mapping):
+        return None
+    if "threshold_search_min" not in candidate or "threshold_search_max" not in candidate:
+        return None
+    lower = float(candidate["threshold_search_min"])
+    upper = float(candidate["threshold_search_max"])
+    if not math.isfinite(lower) or not math.isfinite(upper) or not 0 <= lower <= upper:
+        raise ValueError("primary oracle search bounds are invalid")
+    return lower, upper
+
+
 def _strictly_lower(left: float, right: float) -> bool:
     return left < right and not _is_tied(left, right)
 
@@ -534,8 +619,34 @@ def analyze_report(report: Mapping[str, object], *, snapshot: str = "") -> dict:
     pair_losses, draw_losses = _loss_matrices(report)
     num_pairs = len(pair_losses[0])
     theory_mses = [_primary_theory_mse(arm, primary_target) for arm in arms]
-    if _minimum_indices(theory_mses) != [2]:
-        raise ValueError("the C_MSE arm is not the unique minimum theory-MSE arm")
+    theory_minimum_indices = _minimum_indices(theory_mses)
+    search_bounds = _primary_search_bounds(report, primary_target)
+    boundary_censored = False
+    boundary_side: Optional[str] = None
+    if 2 not in theory_minimum_indices:
+        if search_bounds is None:
+            raise ValueError("the C_MSE arm is not a minimum theory-MSE arm")
+        lower, upper = search_bounds
+        c_mse_threshold = float(arms[2]["threshold"])
+        lower_hit = _is_tied(c_mse_threshold, lower)
+        upper_hit = _is_tied(c_mse_threshold, upper)
+        strictly_better = [
+            index
+            for index, value in enumerate(theory_mses)
+            if _strictly_lower(value, theory_mses[2])
+        ]
+        lower_censored = lower_hit and all(
+            float(arms[index]["threshold"]) < lower for index in strictly_better
+        )
+        upper_censored = upper_hit and all(
+            float(arms[index]["threshold"]) > upper for index in strictly_better
+        )
+        if not strictly_better or not (lower_censored or upper_censored):
+            raise ValueError(
+                "the C_MSE arm is not a minimum within the recorded oracle search domain"
+            )
+        boundary_censored = True
+        boundary_side = "lower" if lower_censored else "upper"
 
     decay_reference = report["references"]["decay_only"]
     if not isinstance(decay_reference, Mapping):
@@ -579,38 +690,31 @@ def analyze_report(report: Mapping[str, object], *, snapshot: str = "") -> dict:
     closest_realized_indices_by_draw = closest_indices_by_draw(non_dp_realized_loss)
     closest_primary_indices_by_draw = closest_indices_by_draw(primary_non_dp_loss)
 
-    pair_spearman = [
+    mean_losses = [statistics.fmean(values) for values in pair_losses]
+    expected_loss_spearman = _spearman(theory_mses, mean_losses)
+    expected_loss_concordance = _order_concordance(theory_mses, mean_losses)
+    pair_spearman_all = [
         _spearman(
             theory_mses,
             [pair_losses[arm][pair] for arm in range(len(RATIOS))],
         )
         for pair in range(num_pairs)
     ]
-    if any(value is None for value in pair_spearman):
-        raise ValueError("within-pair MSE/loss Spearman correlation is undefined")
+    pair_spearman = [
+        float(value) for value in pair_spearman_all if value is not None
+    ]
 
     # Each concordance value averages the ten dependent arm comparisons inside
     # one independent antithetic noise pair.  Inference therefore uses the
     # resulting P values, never the 10*P individual comparisons.
     pair_concordances = []
     for pair in range(num_pairs):
-        concordant = []
-        for left in range(len(RATIOS)):
-            for right in range(left + 1, len(RATIOS)):
-                if _is_tied(theory_mses[left], theory_mses[right]):
-                    continue
-                lower_mse, higher_mse = (
-                    (left, right)
-                    if theory_mses[left] < theory_mses[right]
-                    else (right, left)
-                )
-                low_loss = pair_losses[lower_mse][pair]
-                high_loss = pair_losses[higher_mse][pair]
-                if _is_tied(low_loss, high_loss):
-                    concordant.append(0.5)
-                else:
-                    concordant.append(float(low_loss < high_loss))
-        pair_concordances.append(statistics.fmean(concordant))
+        value = _order_concordance(
+            theory_mses,
+            [pair_losses[arm][pair] for arm in range(len(RATIOS))],
+        )
+        if value is not None:
+            pair_concordances.append(value)
 
     arm_reports = []
     for arm_index, (ratio, arm_losses) in enumerate(zip(RATIOS, pair_losses)):
@@ -754,7 +858,6 @@ def analyze_report(report: Mapping[str, object], *, snapshot: str = "") -> dict:
             }
         )
 
-    mean_losses = [statistics.fmean(values) for values in pair_losses]
     mean_b0_distances = [abs(value - non_dp_b0_loss) for value in mean_losses]
     mean_realized_distances = [
         abs(value - non_dp_realized_loss) for value in mean_losses
@@ -762,6 +865,28 @@ def analyze_report(report: Mapping[str, object], *, snapshot: str = "") -> dict:
     mean_primary_distances = [
         abs(value - primary_non_dp_loss) for value in mean_losses
     ]
+    mean_loss_winner_indices = _minimum_indices(mean_losses)
+    mean_loss_minimum = min(mean_losses)
+    mean_loss_span = max(mean_losses) - mean_loss_minimum
+    c_mse_expected_loss_regret = mean_losses[2] - mean_loss_minimum
+    normalized_c_mse_expected_loss_regret = (
+        None
+        if _is_tied(mean_loss_span, 0.0)
+        else c_mse_expected_loss_regret / mean_loss_span
+    )
+    thresholds = [float(arm["threshold"]) for arm in arms]
+    degenerate_threshold_grid = all(
+        _is_tied(value, thresholds[0]) for value in thresholds[1:]
+    )
+    rank_informative = (
+        expected_loss_spearman is not None
+        and expected_loss_concordance is not None
+    )
+    selection_informative = (
+        rank_informative
+        and not degenerate_threshold_grid
+        and not boundary_censored
+    )
     c_mse_pairwise = []
     for arm_index, ratio in enumerate(RATIOS):
         if arm_index == 2:
@@ -898,6 +1023,20 @@ def analyze_report(report: Mapping[str, object], *, snapshot: str = "") -> dict:
                 "theory_primary_reference_or_"
                 + str(primary_target["legacy_theory_key"])
             ),
+            "theory_mse_minimum_arm_indices": theory_minimum_indices,
+            "c_mse_is_theory_minimum_or_tied": 2 in theory_minimum_indices,
+            "oracle_search_bounds": (
+                None if search_bounds is None else list(search_bounds)
+            ),
+            "boundary_censored_comparison": boundary_censored,
+            "boundary_censored_side": boundary_side,
+            "boundary_censored_note": (
+                "Unclamped comparison multiples outside the constrained C_MSE "
+                "search domain may have lower theory MSE; no unique constrained "
+                "minimum claim is made."
+                if boundary_censored
+                else None
+            ),
         },
         "conditional_inference": {
             "conditioned_on": (
@@ -950,11 +1089,29 @@ def analyze_report(report: Mapping[str, object], *, snapshot: str = "") -> dict:
             "primary_non_dp_loss": primary_non_dp_loss,
         },
         "mse_loss_order_alignment": {
-            "antithetic_pair_average_spearman_theory_mse_vs_probe_loss": _mean_summary(
-                [float(value) for value in pair_spearman], paired=False
+            "antithetic_pair_average_spearman_theory_mse_vs_probe_loss": _optional_mean_summary(
+                pair_spearman, paired=False
             ),
-            "antithetic_pair_average_lower_mse_lower_loss_concordance": _mean_summary(
+            "antithetic_pair_average_lower_mse_lower_loss_concordance": _optional_mean_summary(
                 pair_concordances, paired=False
+            ),
+            "expected_one_step_loss_spearman_theory_mse_vs_pair_mean_loss": (
+                expected_loss_spearman
+            ),
+            "expected_one_step_loss_lower_mse_lower_loss_concordance": (
+                expected_loss_concordance
+            ),
+            "rank_informative": rank_informative,
+            "undefined_antithetic_pair_spearman_count": (
+                len(pair_spearman_all) - len(pair_spearman)
+            ),
+            "undefined_antithetic_pair_concordance_count": (
+                num_pairs - len(pair_concordances)
+            ),
+            "non_informative_reason": (
+                None
+                if rank_informative
+                else "constant_or_tied_MSE_or_expected_loss_ranking"
             ),
             "concordance_unit_note": (
                 "The ten arm comparisons are averaged within each noise pair; "
@@ -964,12 +1121,35 @@ def analyze_report(report: Mapping[str, object], *, snapshot: str = "") -> dict:
         "c_mse_pairwise_loss_comparisons": c_mse_pairwise,
         "arm_metrics": arm_reports,
         "state_level_descriptive": {
-            "pair_average_expected_loss_winner_indices": _minimum_indices(mean_losses),
+            "pair_average_expected_loss_winner_indices": mean_loss_winner_indices,
             "pair_average_expected_loss_winner_ratios": [
-                RATIOS[index] for index in _minimum_indices(mean_losses)
+                RATIOS[index] for index in mean_loss_winner_indices
             ],
             "c_mse_is_pair_average_expected_loss_winner_or_tied": 2
-            in _minimum_indices(mean_losses),
+            in mean_loss_winner_indices,
+            "c_mse_pair_average_expected_loss_regret_to_best": (
+                c_mse_expected_loss_regret
+            ),
+            "c_mse_normalized_expected_loss_regret_to_best": (
+                normalized_c_mse_expected_loss_regret
+            ),
+            "pair_average_expected_loss_span": mean_loss_span,
+            "rank_informative": rank_informative,
+            "selection_informative": selection_informative,
+            "degenerate_threshold_grid": degenerate_threshold_grid,
+            "primary_metric_exclusion_reason": (
+                None
+                if selection_informative
+                else (
+                    "degenerate_threshold_grid"
+                    if degenerate_threshold_grid
+                    else (
+                        "boundary_censored_oracle"
+                        if boundary_censored
+                        else "constant_or_tied_MSE_or_expected_loss_ranking"
+                    )
+                )
+            ),
             "pair_average_expected_loss_closest_to_unclipped_B0_non_dp_indices": (
                 _minimum_indices(mean_b0_distances)
             ),
@@ -1018,41 +1198,93 @@ def _trajectory_equal_state_metrics(states: Sequence[Mapping[str, object]]) -> d
     }
     c_mse_actual_draw_winner_probabilities = []
     c_mse_expected_loss_winners = []
+    c_mse_expected_loss_regrets = []
+    c_mse_normalized_expected_loss_regrets = []
+    expected_loss_winners_by_ratio: Dict[float, List[float]] = {
+        ratio: [] for ratio in RATIOS
+    }
+    expected_loss_fractional_winner_share_by_ratio: Dict[float, List[float]] = {
+        ratio: [] for ratio in RATIOS
+    }
     mse_loss_concordances = []
     mse_loss_spearmans = []
+    expected_loss_concordances = []
+    expected_loss_spearmans = []
+    informative_selection_states = 0
+    excluded_selection_states = 0
+    informative_rank_states = 0
+    excluded_rank_states = 0
     for state in states:
         arms = state["arm_metrics"]
         c_mse_arm = arms[2]
-        c_mse_actual_draw_winner_probabilities.append(
-            float(
-                c_mse_arm[
-                    "actual_draw_probability_best_or_tied_probe_loss"
-                ]["estimate"]
-            )
-        )
-        c_mse_expected_loss_winners.append(
-            float(
-                bool(
-                    state["state_level_descriptive"][
-                        "c_mse_is_pair_average_expected_loss_winner_or_tied"
-                    ]
+        state_level = state["state_level_descriptive"]
+        alignment = state["mse_loss_order_alignment"]
+        if bool(state_level["selection_informative"]):
+            informative_selection_states += 1
+            c_mse_actual_draw_winner_probabilities.append(
+                float(
+                    c_mse_arm[
+                        "actual_draw_probability_best_or_tied_probe_loss"
+                    ]["estimate"]
                 )
             )
-        )
-        mse_loss_concordances.append(
-            float(
-                state["mse_loss_order_alignment"][
-                    "antithetic_pair_average_lower_mse_lower_loss_concordance"
-                ]["mean"]
+            c_mse_expected_loss_winners.append(
+                float(
+                    bool(
+                        state_level[
+                            "c_mse_is_pair_average_expected_loss_winner_or_tied"
+                        ]
+                    )
+                )
             )
-        )
-        mse_loss_spearmans.append(
-            float(
-                state["mse_loss_order_alignment"][
-                    "antithetic_pair_average_spearman_theory_mse_vs_probe_loss"
-                ]["mean"]
+            c_mse_expected_loss_regrets.append(
+                float(state_level["c_mse_pair_average_expected_loss_regret_to_best"])
             )
-        )
+            normalized_regret = state_level[
+                "c_mse_normalized_expected_loss_regret_to_best"
+            ]
+            if normalized_regret is not None:
+                c_mse_normalized_expected_loss_regrets.append(
+                    float(normalized_regret)
+                )
+            winner_indices = list(
+                state_level["pair_average_expected_loss_winner_indices"]
+            )
+            winner_credit = 1.0 / len(winner_indices)
+            for arm_index, ratio in enumerate(RATIOS):
+                is_winner = arm_index in winner_indices
+                expected_loss_winners_by_ratio[ratio].append(float(is_winner))
+                expected_loss_fractional_winner_share_by_ratio[ratio].append(
+                    winner_credit if is_winner else 0.0
+                )
+        else:
+            excluded_selection_states += 1
+
+        expected_spearman = alignment[
+            "expected_one_step_loss_spearman_theory_mse_vs_pair_mean_loss"
+        ]
+        expected_concordance = alignment[
+            "expected_one_step_loss_lower_mse_lower_loss_concordance"
+        ]
+        pair_spearman_mean = alignment[
+            "antithetic_pair_average_spearman_theory_mse_vs_probe_loss"
+        ]["mean"]
+        pair_concordance_mean = alignment[
+            "antithetic_pair_average_lower_mse_lower_loss_concordance"
+        ]["mean"]
+        if expected_spearman is not None and expected_concordance is not None:
+            informative_rank_states += 1
+            expected_loss_spearmans.append(float(expected_spearman))
+            expected_loss_concordances.append(float(expected_concordance))
+        else:
+            excluded_rank_states += 1
+        if pair_spearman_mean is not None:
+            mse_loss_spearmans.append(float(pair_spearman_mean))
+        if pair_concordance_mean is not None:
+            mse_loss_concordances.append(float(pair_concordance_mean))
+
+        if not bool(state_level["selection_informative"]):
+            continue
         for arm in arms:
             ratio = float(arm["threshold_ratio"])
             arm_values = arm_by_ratio[ratio]
@@ -1142,6 +1374,10 @@ def _trajectory_equal_state_metrics(states: Sequence[Mapping[str, object]]) -> d
     return {
         "checkpoint_weighting": "equal_weight_per_state_within_trajectory",
         "state_count": len(states),
+        "informative_selection_state_count": informative_selection_states,
+        "excluded_selection_state_count": excluded_selection_states,
+        "informative_rank_state_count": informative_rank_states,
+        "excluded_rank_state_count": excluded_rank_states,
         "inferential_unit": None,
         "reason_no_within_trajectory_ci": (
             "checkpoints are correlated stages of one training trajectory"
@@ -1149,21 +1385,21 @@ def _trajectory_equal_state_metrics(states: Sequence[Mapping[str, object]]) -> d
         "arm_actual_draw_metrics": [
             {
                 "threshold_ratio": ratio,
-                "actual_draw_probability_loss_decrease": _descriptive_summary(
+                "actual_draw_probability_loss_decrease": _optional_descriptive_summary(
                     arm_by_ratio[ratio]["p_decrease"]
                 ),
                 "actual_draw_probability_arm_loss_lower_than_c_mse": (
-                    _descriptive_summary(
+                    _optional_descriptive_summary(
                         arm_by_ratio[ratio]["p_lower_than_c_mse"]
                     )
                 ),
                 "actual_draw_mean_absolute_loss_distance_to_primary_non_dp": (
-                    _descriptive_summary(
+                    _optional_descriptive_summary(
                         arm_by_ratio[ratio]["mean_absolute_primary_fidelity"]
                     )
                 ),
                 "actual_draw_mean_squared_loss_distance_to_primary_non_dp": (
-                    _descriptive_summary(
+                    _optional_descriptive_summary(
                         arm_by_ratio[ratio]["mean_squared_primary_fidelity"]
                     )
                 ),
@@ -1173,32 +1409,32 @@ def _trajectory_equal_state_metrics(states: Sequence[Mapping[str, object]]) -> d
         "c_mse_vs_other_metrics": [
             {
                 "other_threshold_ratio": ratio,
-                "pair_average_expected_loss_c_mse_minus_other": _descriptive_summary(
+                "pair_average_expected_loss_c_mse_minus_other": _optional_descriptive_summary(
                     pairwise_by_ratio[ratio]["expected_loss_delta"]
                 ),
-                "actual_draw_probability_c_mse_loss_lower": _descriptive_summary(
+                "actual_draw_probability_c_mse_loss_lower": _optional_descriptive_summary(
                     pairwise_by_ratio[ratio]["p_c_mse_lower"]
                 ),
-                "actual_draw_probability_other_loss_lower": _descriptive_summary(
+                "actual_draw_probability_other_loss_lower": _optional_descriptive_summary(
                     pairwise_by_ratio[ratio]["p_other_lower"]
                 ),
                 "actual_draw_net_win_probability_c_mse_minus_other": (
-                    _descriptive_summary(
+                    _optional_descriptive_summary(
                         pairwise_by_ratio[ratio]["net_win_probability"]
                     )
                 ),
                 "actual_draw_probability_loss_decrease_c_mse_minus_other": (
-                    _descriptive_summary(
+                    _optional_descriptive_summary(
                         pairwise_by_ratio[ratio]["p_decrease_difference"]
                     )
                 ),
                 "actual_draw_mean_absolute_primary_fidelity_c_mse_minus_other": (
-                    _descriptive_summary(
+                    _optional_descriptive_summary(
                         pairwise_by_ratio[ratio]["absolute_fidelity_difference"]
                     )
                 ),
                 "actual_draw_mean_squared_primary_fidelity_c_mse_minus_other": (
-                    _descriptive_summary(
+                    _optional_descriptive_summary(
                         pairwise_by_ratio[ratio]["squared_fidelity_difference"]
                     )
                 ),
@@ -1206,14 +1442,40 @@ def _trajectory_equal_state_metrics(states: Sequence[Mapping[str, object]]) -> d
             for ratio in RATIOS
             if ratio != 1.0
         ],
-        "c_mse_actual_draw_probability_best_or_tied": _descriptive_summary(
+        "expected_loss_winner_rate_by_threshold_ratio": [
+            {
+                "threshold_ratio": ratio,
+                "winner_or_tied_rate": _optional_descriptive_summary(
+                    expected_loss_winners_by_ratio[ratio]
+                ),
+                "fractional_winner_share": _optional_descriptive_summary(
+                    expected_loss_fractional_winner_share_by_ratio[ratio]
+                ),
+            }
+            for ratio in RATIOS
+        ],
+        "c_mse_actual_draw_probability_best_or_tied": _optional_descriptive_summary(
             c_mse_actual_draw_winner_probabilities
         ),
-        "c_mse_pair_average_expected_loss_winner_rate": _descriptive_summary(
+        "c_mse_pair_average_expected_loss_winner_rate": _optional_descriptive_summary(
             c_mse_expected_loss_winners
         ),
-        "mse_loss_concordance": _descriptive_summary(mse_loss_concordances),
-        "mse_loss_spearman": _descriptive_summary(mse_loss_spearmans),
+        "c_mse_pair_average_expected_loss_regret_to_best": _optional_descriptive_summary(
+            c_mse_expected_loss_regrets
+        ),
+        "c_mse_normalized_expected_loss_regret_to_best": _optional_descriptive_summary(
+            c_mse_normalized_expected_loss_regrets
+        ),
+        "expected_loss_mse_concordance": _optional_descriptive_summary(
+            expected_loss_concordances
+        ),
+        "expected_loss_mse_spearman": _optional_descriptive_summary(
+            expected_loss_spearmans
+        ),
+        "mse_loss_concordance": _optional_descriptive_summary(
+            mse_loss_concordances
+        ),
+        "mse_loss_spearman": _optional_descriptive_summary(mse_loss_spearmans),
     }
 
 
@@ -1260,9 +1522,16 @@ def analyze(source: Path, *, expected_shadow_states: Optional[int] = None) -> di
         raise ValueError("comparison primary changes across trajectory states")
     primary_reference = next(iter(primary_references))
 
-    c_mse_arms = [state["arm_metrics"][2] for state in states]
+    informative_selection_states = [
+        state
+        for state in states
+        if bool(state["state_level_descriptive"]["selection_informative"])
+    ]
+    c_mse_arms = [
+        state["arm_metrics"][2] for state in informative_selection_states
+    ]
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "privacy_classification": CLASSIFICATION,
         "analysis_question": (
             "Does the exact coefficient-MSE threshold have the highest "
@@ -1290,13 +1559,19 @@ def analyze(source: Path, *, expected_shadow_states: Optional[int] = None) -> di
         },
         "single_trajectory_cross_state_descriptive_only": {
             "state_count": len(states),
+            "informative_selection_state_count": len(
+                informative_selection_states
+            ),
+            "excluded_selection_state_count": (
+                len(states) - len(informative_selection_states)
+            ),
             "c_mse_pair_average_expected_loss_winner_or_tied_state_count": sum(
                 bool(
                     state["state_level_descriptive"][
                         "c_mse_is_pair_average_expected_loss_winner_or_tied"
                     ]
                 )
-                for state in states
+                for state in informative_selection_states
             ),
             "c_mse_pair_average_expected_loss_closest_to_unclipped_B0_state_count": sum(
                 bool(
@@ -1304,7 +1579,7 @@ def analyze(source: Path, *, expected_shadow_states: Optional[int] = None) -> di
                         "c_mse_pair_average_expected_loss_closest_or_tied_to_unclipped_B0_non_dp"
                     ]
                 )
-                for state in states
+                for state in informative_selection_states
             ),
             "c_mse_pair_average_expected_loss_closest_to_primary_non_dp_state_count": sum(
                 bool(
@@ -1312,7 +1587,7 @@ def analyze(source: Path, *, expected_shadow_states: Optional[int] = None) -> di
                         "c_mse_pair_average_expected_loss_closest_or_tied_to_primary_non_dp"
                     ]
                 )
-                for state in states
+                for state in informative_selection_states
             ),
             "c_mse_actual_draw_loss_decrease_probability_estimates_by_state": [
                 arm["actual_draw_probability_loss_decrease"]["estimate"]
@@ -1378,7 +1653,9 @@ def analyze_trajectories(
                 for candidate in trajectory_metric[collection]
                 if float(candidate[ratio_key]) == ratio
             )
-            values.append(float(item[metric]["mean"]))
+            value = item[metric]["mean"]
+            if value is not None:
+                values.append(float(value))
         return values
 
     aggregate_arms = []
@@ -1526,10 +1803,40 @@ def analyze_trajectories(
         )
 
     def trajectory_metric(name: str) -> List[float]:
-        return [float(metrics[name]["mean"]) for metrics in trajectory_metrics]
+        return [
+            float(metrics[name]["mean"])
+            for metrics in trajectory_metrics
+            if metrics[name]["mean"] is not None
+        ]
+
+    aggregate_expected_loss_winners = []
+    for ratio in RATIOS:
+        winner_rates = ratio_metric_values(
+            "expected_loss_winner_rate_by_threshold_ratio",
+            "threshold_ratio",
+            ratio,
+            "winner_or_tied_rate",
+        )
+        fractional_shares = ratio_metric_values(
+            "expected_loss_winner_rate_by_threshold_ratio",
+            "threshold_ratio",
+            ratio,
+            "fractional_winner_share",
+        )
+        aggregate_expected_loss_winners.append(
+            {
+                "threshold_ratio": ratio,
+                "trajectory_unit_winner_or_tied_rate": _optional_mean_summary(
+                    winner_rates, paired=False
+                ),
+                "trajectory_unit_fractional_winner_share": _optional_mean_summary(
+                    fractional_shares, paired=False
+                ),
+            }
+        )
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "privacy_classification": CLASSIFICATION,
         "analysis_level": "multiple_independent_training_trajectories",
         "comparison_primary_reference": next(iter(primary_references)),
@@ -1551,6 +1858,9 @@ def analyze_trajectories(
         "trajectory_unit_aggregate": {
             "arm_actual_draw_metrics": aggregate_arms,
             "c_mse_vs_other_metrics": aggregate_pairwise,
+            "expected_loss_winner_rate_by_threshold_ratio": (
+                aggregate_expected_loss_winners
+            ),
             "c_mse_actual_draw_probability_best_or_tied": _mean_summary(
                 trajectory_metric("c_mse_actual_draw_probability_best_or_tied"),
                 paired=False,
@@ -1560,6 +1870,24 @@ def analyze_trajectories(
                     "c_mse_pair_average_expected_loss_winner_rate"
                 ),
                 paired=False,
+            ),
+            "c_mse_pair_average_expected_loss_regret_to_best": _optional_mean_summary(
+                trajectory_metric(
+                    "c_mse_pair_average_expected_loss_regret_to_best"
+                ),
+                paired=False,
+            ),
+            "c_mse_normalized_expected_loss_regret_to_best": _optional_mean_summary(
+                trajectory_metric(
+                    "c_mse_normalized_expected_loss_regret_to_best"
+                ),
+                paired=False,
+            ),
+            "expected_loss_mse_concordance": _optional_mean_summary(
+                trajectory_metric("expected_loss_mse_concordance"), paired=False
+            ),
+            "expected_loss_mse_spearman": _optional_mean_summary(
+                trajectory_metric("expected_loss_mse_spearman"), paired=False
             ),
             "mse_loss_concordance": _mean_summary(
                 trajectory_metric("mse_loss_concordance"), paired=False

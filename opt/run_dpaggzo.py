@@ -28,6 +28,7 @@ from torch.distributed.fsdp.fully_sharded_data_parallel import FullyShardedDataP
 from src.metrics import calculate_metric
 from src.utils import *
 from src.dp_trainer_aggzo import OurTrainer
+from dp_aggzo.signed_slaclip import signed_slaclip_config_from_namespace
 import random
 from functools import partial
 
@@ -140,6 +141,47 @@ class OurArguments(TrainingArguments):
     logging_mode: str = "dp_safe"
     diagnostic_hist_bins: int = 32
 
+    # Signed SlaClip variant for scalar DP-ZO (n=1).  Tail bounds are optional
+    # for a fixed-C sketch but must be explicit when the controller is enabled.
+    signed_slaclip_enabled: bool = False
+    signed_slaclip_num_bins: int = 40
+    signed_slaclip_cdf_projection: bool = True
+    signed_slaclip_controller_enabled: bool = False
+    signed_slaclip_update_frequency: int = 1
+    signed_slaclip_warmup_steps: int = 0
+    signed_slaclip_tail_mode: str = "normalized"
+    signed_slaclip_m_plus_lower: Optional[float] = None
+    signed_slaclip_m_plus_upper: Optional[float] = None
+    signed_slaclip_m_minus_lower: Optional[float] = None
+    signed_slaclip_m_minus_upper: Optional[float] = None
+    signed_slaclip_alpha_plus_lower: Optional[float] = None
+    signed_slaclip_alpha_plus_upper: Optional[float] = None
+    signed_slaclip_alpha_minus_lower: Optional[float] = None
+    signed_slaclip_alpha_minus_upper: Optional[float] = None
+    signed_slaclip_tail_probability_plus_lower: Optional[float] = None
+    signed_slaclip_tail_probability_plus_upper: Optional[float] = None
+    signed_slaclip_tail_probability_minus_lower: Optional[float] = None
+    signed_slaclip_tail_probability_minus_upper: Optional[float] = None
+    signed_slaclip_conditional_excess_plus_lower: Optional[float] = None
+    signed_slaclip_conditional_excess_plus_upper: Optional[float] = None
+    signed_slaclip_conditional_excess_minus_lower: Optional[float] = None
+    signed_slaclip_conditional_excess_minus_upper: Optional[float] = None
+    signed_slaclip_tail_grid_size: int = 5
+    signed_slaclip_candidate_grid: str = "bin_boundaries"
+    signed_slaclip_dense_grid_size: int = 161
+    signed_slaclip_selection_policy: str = "minimax_regret"
+    signed_slaclip_epsilon: float = 0.1
+    signed_slaclip_relative_epsilon: bool = True
+    signed_slaclip_tail_prior_weights: Optional[str] = None
+    signed_slaclip_ema_rate: float = 0.2
+    signed_slaclip_min_c: float = 1e-6
+    signed_slaclip_max_c: float = 1e12
+    signed_slaclip_max_relative_change: Optional[float] = 0.25
+    signed_slaclip_expand_if_censored: bool = False
+    signed_slaclip_expansion_factor: float = 1.25
+    signed_slaclip_expansion_patience: int = 2
+    signed_slaclip_oracle_debug: bool = False
+
     # Analysis-only oracle-MSE experiment.  The comma-separated values denote
     # completed optimizer steps, so step 0 is the initial task model and step
     # 100 is the model after exactly 100 private updates.  At each selected
@@ -154,6 +196,20 @@ class OurArguments(TrainingArguments):
     oracle_mse_save_final: bool = True
     oracle_mse_primary_reference: str = "expected_batch_size"
     oracle_mse_snapshot_mode: str = "full"
+
+    # NON-PRIVATE oracle controller.  When enabled for scalar DP-ZO, every
+    # non-empty optimizer step selects the exact clipping-MSE minimizer from
+    # that step's unreleased coefficients before making the real noisy update.
+    # This is a research "God's-eye" trajectory and has no DP claim.
+    oracle_mse_training_controller: bool = False
+
+    # Lightweight five-arm counterfactual loss study at every nonempty state
+    # of the NON-PRIVATE oracle-controlled K=1 trajectory.  It reuses a
+    # rotating subset of the cached oracle probe pool and writes owner-only
+    # compact/full JSONL streams after each corresponding real model update.
+    oracle_mse_every_step_enabled: bool = False
+    oracle_mse_every_step_noise_pairs: int = 1
+    oracle_mse_every_step_probe_batches: int = 1
 
 
 def validate_dp_aggzo_args(args: OurArguments) -> None:
@@ -215,6 +271,48 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         if not 0 < args.slaclip_c_min <= args.dpzero_clip_threshold <= args.slaclip_c_max:
             raise ValueError(
                 "SlaClip bounds must satisfy 0 < c_min <= initial threshold <= c_max"
+            )
+
+    signed_config = signed_slaclip_config_from_namespace(args)
+    if signed_config.enabled:
+        if args.method != "slaclip":
+            raise ValueError("signed SlaClip requires --method slaclip")
+        if args.n != 1:
+            raise ValueError("signed SlaClip currently requires --n 1")
+        if args.num_slack_bins is not None and args.num_slack_bins != signed_config.num_bins:
+            raise ValueError(
+                "--num_slack_bins and --signed_slaclip_num_bins must agree"
+            )
+        if not (
+            args.slaclip_c_min
+            <= signed_config.min_c
+            <= args.dpzero_clip_threshold
+            <= signed_config.max_c
+            <= args.slaclip_c_max
+        ):
+            raise ValueError(
+                "signed threshold bounds must lie within SlaClip bounds and contain C_0"
+            )
+    if (
+        args.method == "slaclip"
+        and args.signed_slaclip_controller_enabled
+        and not args.signed_slaclip_enabled
+    ):
+        raise ValueError("signed controller requires --signed_slaclip_enabled")
+    if (
+        args.method == "slaclip"
+        and args.signed_slaclip_oracle_debug
+        and not args.signed_slaclip_enabled
+    ):
+        raise ValueError("signed oracle debug requires --signed_slaclip_enabled")
+    if signed_config.oracle_debug:
+        if args.logging_mode != "diagnostic_non_private":
+            raise ValueError(
+                "signed oracle debug requires --logging_mode diagnostic_non_private"
+            )
+        if args.privacy_rng_mode != "reproducible_non_private":
+            raise ValueError(
+                "signed oracle debug requires reproducible_non_private RNG mode"
             )
 
     if args.dpzero and args.dp_epsilon <= 0 and args.method != "baseline":
@@ -280,8 +378,8 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         raise ValueError("--oracle_mse_probe_batches must be positive")
     if args.oracle_mse_seed < 0:
         raise ValueError("--oracle_mse_seed must be non-negative")
-    if args.oracle_mse_c_min <= 0:
-        raise ValueError("--oracle_mse_c_min must be positive")
+    if args.oracle_mse_c_min < 0:
+        raise ValueError("--oracle_mse_c_min must be non-negative")
     if (
         args.oracle_mse_c_max is not None
         and args.oracle_mse_c_max < args.oracle_mse_c_min
@@ -299,6 +397,81 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         raise ValueError(
             "--oracle_mse_snapshot_mode must be full or analysis_only"
         )
+    if args.oracle_mse_training_controller:
+        if (
+            not args.dpzero
+            or args.dp_epsilon <= 0
+            or args.trainer != "zo"
+            or args.method != "baseline"
+            or args.n != 1
+        ):
+            raise ValueError(
+                "oracle-MSE training controller requires private-mechanism "
+                "scalar DP-ZO (--dpzero, --trainer zo, --method baseline, --n 1)"
+            )
+        if args.logging_mode != "diagnostic_non_private":
+            raise ValueError(
+                "oracle-MSE training controller exposes and uses exact private "
+                "coefficients and requires --logging_mode diagnostic_non_private"
+            )
+        if args.privacy_rng_mode != "reproducible_non_private":
+            raise ValueError(
+                "oracle-MSE training controller requires reproducible_non_private "
+                "RNG mode"
+            )
+        if args.random_direction_seed < 0:
+            raise ValueError(
+                "oracle-MSE training controller requires a persisted "
+                "random-direction seed"
+            )
+        if args.oracle_mse_primary_reference != "realized_batch_size":
+            raise ValueError(
+                "oracle-MSE training controller requires "
+                "--oracle_mse_primary_reference realized_batch_size so shadow "
+                "loss comparisons target the same non-DP MeZO update"
+            )
+        effective_c_min = max(args.oracle_mse_c_min, args.slaclip_c_min)
+        if effective_c_min <= 0:
+            raise ValueError(
+                "oracle-MSE training controller requires a strictly positive "
+                "effective C minimum"
+            )
+        if (
+            args.oracle_mse_c_max is not None
+            and args.oracle_mse_c_max < effective_c_min
+        ):
+            raise ValueError(
+                "--oracle_mse_c_max is below the mechanism-compatible oracle C minimum"
+            )
+    if args.oracle_mse_every_step_noise_pairs <= 0:
+        raise ValueError("--oracle_mse_every_step_noise_pairs must be positive")
+    if args.oracle_mse_every_step_probe_batches <= 0:
+        raise ValueError("--oracle_mse_every_step_probe_batches must be positive")
+    if args.oracle_mse_every_step_probe_batches > args.oracle_mse_probe_batches:
+        raise ValueError(
+            "--oracle_mse_every_step_probe_batches cannot exceed the cached "
+            "--oracle_mse_probe_batches pool"
+        )
+    if args.oracle_mse_every_step_enabled:
+        if not args.oracle_mse_training_controller:
+            raise ValueError(
+                "every-step oracle-MSE shadow requires "
+                "--oracle_mse_training_controller"
+            )
+        # These constraints are intentionally repeated here so future changes
+        # cannot accidentally make the every-step owner-only path look private.
+        if (
+            args.method != "baseline"
+            or args.n != 1
+            or args.oracle_mse_primary_reference != "realized_batch_size"
+            or args.logging_mode != "diagnostic_non_private"
+            or args.privacy_rng_mode != "reproducible_non_private"
+        ):
+            raise ValueError(
+                "every-step oracle-MSE shadow requires baseline K=1, the "
+                "realized-batch reference, diagnostic_non_private logging, "
+                "and reproducible_non_private RNG"
+            )
 
 
 def parse_args():

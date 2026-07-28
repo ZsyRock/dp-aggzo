@@ -64,6 +64,10 @@ import copy
 
 from opacus.accountants.utils import get_noise_multiplier
 from dp_aggzo.mechanism import DPAggZOMechanism
+from dp_aggzo.signed_slaclip import (
+    signed_oracle_diagnostics,
+    signed_slaclip_config_from_namespace,
+)
 from dp_aggzo.runtime import (
     PrivacyTracker,
     RunArtifacts,
@@ -229,6 +233,7 @@ class Trainer(LinearHeadTrainer):
             mode=self.args.privacy_rng_mode,
             seed=self.args.dp_noise_seed,
         )
+        signed_config = signed_slaclip_config_from_namespace(self.args)
         self.dp_mechanism = DPAggZOMechanism(
             method=self.args.method,
             clip_threshold=self.args.dpzero_clip_threshold,
@@ -241,6 +246,7 @@ class Trainer(LinearHeadTrainer):
             c_max=self.args.slaclip_c_max,
             update_generator=update_generator,
             slack_generator=slack_generator,
+            signed_slaclip=signed_config,
         )
         self.privacy_tracker = PrivacyTracker(
             noise_multiplier=noise_multiplier,
@@ -276,6 +282,8 @@ class Trainer(LinearHeadTrainer):
             "pair_config_hash": os.environ.get("DPAGGZO_CONFIG_HASH"),
             "run_id": os.environ.get("DPAGGZO_RUN_ID"),
         }
+        if signed_config.enabled:
+            self.dp_privacy_contract["signed_slaclip"] = signed_config.state_dict()
 
         saved_state = self.dp_artifacts.load_state()
         event_steps = self.dp_artifacts.event_steps()
@@ -324,7 +332,15 @@ class Trainer(LinearHeadTrainer):
             "method_label": (
                 ("DPZero" if self.args.n == 1 else "DP-AggZO")
                 if self.args.method == "baseline"
-                else ("SlaClip+DPZero" if self.args.n == 1 else "SlaClip+DP-AggZO")
+                else (
+                    "SignedSlaClip+DPZero"
+                    if signed_config.enabled
+                    else (
+                        "SlaClip+DPZero"
+                        if self.args.n == 1
+                        else "SlaClip+DP-AggZO"
+                    )
+                )
             ),
             "num_directions": int(self.args.n),
             "num_slack_bins": (
@@ -332,6 +348,7 @@ class Trainer(LinearHeadTrainer):
                 if self.dp_mechanism.num_bins is None
                 else int(self.dp_mechanism.num_bins)
             ),
+            "signed_slaclip": signed_config.state_dict(),
             "expected_batch_size": expected_batch_size,
             "noise_multiplier": float(noise_multiplier),
             "target_epsilon": float(self.args.dp_epsilon),
@@ -402,6 +419,11 @@ class Trainer(LinearHeadTrainer):
                 "ANALYSIS-ONLY diagnostics are enabled: model-update releases "
                 "remain accounted, but this output directory contains exact "
                 "private training statistics and is not a DP release artifact."
+            )
+        if signed_config.oracle_debug:
+            logger.warning(
+                "NON-PRIVATE SIGNED-SLACLIP ORACLE DEBUG is enabled: exact "
+                "per-batch extended-norm diagnostics may be retained."
             )
 
         if ledger_gap is not None:
@@ -874,6 +896,15 @@ class Trainer(LinearHeadTrainer):
                         release = self.dp_mechanism.release(stacked_grads)
                         noisy_mean_grad = release.update
                         self.privacy_tracker.step()
+                        if (
+                            release.signed_controller_step is not None
+                            and release.signed_controller_step.fallback
+                        ):
+                            logger.warning(
+                                "Signed SlaClip controller kept C_t at mechanism step %d: %s",
+                                int(self.state.global_step) + 1,
+                                release.signed_controller_step.fallback_reason,
+                            )
                     else:
                         if stacked_grads.shape[1] == 0:
                             noisy_mean_grad = torch.zeros(
@@ -913,6 +944,7 @@ class Trainer(LinearHeadTrainer):
                     event = {
                         "event_type": "training_mechanism_release",
                         "step": int(self.state.global_step),
+                        "epoch": float(self.epoch),
                         "max_steps": int(self.args.max_steps),
                         "method": self.args.method,
                         "num_directions": int(self.args.n),
@@ -953,6 +985,9 @@ class Trainer(LinearHeadTrainer):
                                 ),
                                 "delta": float(self.args.dp_delta),
                                 "sample_rate": float(self.args.dp_sample_rate),
+                                "accountant": self.args.accountant,
+                                "adjacency": self.args.adjacency,
+                                "privacy_accountant_updates_this_step": 1,
                                 "expected_batch_size": float(
                                     self.dp_mechanism.expected_batch_size
                                 ),
@@ -1002,6 +1037,23 @@ class Trainer(LinearHeadTrainer):
                                 else release.slack_indicator
                             ),
                         )
+                        if (
+                            release is not None
+                            and self.dp_mechanism.signed_slaclip.oracle_debug
+                        ):
+                            event["signed_slaclip_oracle_non_private"] = (
+                                signed_oracle_diagnostics(
+                                    stacked_grads[0],
+                                    release.signed_cdf,
+                                    release.signed_controller_step,
+                                    self.dp_mechanism.signed_slaclip,
+                                    current_threshold=release.threshold_used,
+                                    expected_batch_size=(
+                                        self.dp_mechanism.expected_batch_size
+                                    ),
+                                    noise_multiplier=self.dp_mechanism.noise_multiplier,
+                                )
+                            )
                         event["clip_threshold_at_lower_bound"] = bool(
                             release is not None
                             and math.isclose(

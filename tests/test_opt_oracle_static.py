@@ -2,6 +2,7 @@ import ast
 import json
 import random
 import sys
+from copy import deepcopy
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
@@ -43,10 +44,35 @@ def test_oracle_arguments_and_analysis_only_guards_are_exposed() -> None:
         "oracle_mse_save_final",
         "oracle_mse_primary_reference",
         "oracle_mse_snapshot_mode",
+        "oracle_mse_training_controller",
+        "oracle_mse_every_step_enabled",
+        "oracle_mse_every_step_noise_pairs",
+        "oracle_mse_every_step_probe_batches",
     } <= fields
     assert "oracle-MSE analysis exposes exact coefficients" in source
     assert "requires reproducible_non_private RNG mode" in source
     assert "0 <= step < max_steps" in source
+    assert "if args.oracle_mse_c_min < 0:" in source
+    assert "--oracle_mse_c_min must be non-negative" in source
+    assert "NON-PRIVATE oracle controller" in source
+    assert "every-step oracle-MSE shadow requires" in source
+
+
+def test_oracle_training_selection_is_same_step_before_shadow_and_release() -> None:
+    source = _source(TRAINER_PATH)
+    selector = source.index("self._select_oracle_mse_training_threshold(stacked_grads)")
+    every_step_shadow = source.index(
+        "self._run_oracle_mse_every_step_shadow(", selector
+    )
+    strong_shadow = source.index("self._run_oracle_mse_snapshot(", every_step_shadow)
+    release = source.index("self.dp_mechanism.release(stacked_grads)", strong_shadow)
+    writer = source.index(
+        "self._oracle_every_step_writer_instance().append(", release
+    )
+    assert selector < every_step_shadow < strong_shadow < release < writer
+    assert "oracle-selected C was not used by the same-step release" in source
+    assert "every-step shadow C_MSE does not match" in source
+    assert "NON_PRIVATE_DATA_DEPENDENT_THRESHOLD_INVALIDATES_DP_CLAIM" in source
 
 
 def test_shadow_runs_before_real_release_and_final_archive_precedes_best_load() -> None:
@@ -79,6 +105,11 @@ def test_opt_shell_forwards_the_fixed_oracle_design() -> None:
     assert '--oracle_mse_c_min "$ORACLE_MSE_C_MIN"' in source
     assert '--oracle_mse_primary_reference "$ORACLE_MSE_PRIMARY_REFERENCE"' in source
     assert '--oracle_mse_snapshot_mode "$ORACLE_MSE_SNAPSHOT_MODE"' in source
+    assert "ORACLE_MSE_TRAINING_CONTROLLER=${ORACLE_MSE_TRAINING_CONTROLLER:-false}" in source
+    assert 'PRIVACY_ARGS+=(--oracle_mse_training_controller)' in source
+    assert "ORACLE_MSE_EVERY_STEP_ENABLED=${ORACLE_MSE_EVERY_STEP_ENABLED:-false}" in source
+    assert '--oracle_mse_every_step_noise_pairs "$ORACLE_MSE_EVERY_STEP_NOISE_PAIRS"' in source
+    assert '--oracle_mse_every_step_probe_batches "$ORACLE_MSE_EVERY_STEP_PROBE_BATCHES"' in source
 
 
 def test_oracle_rng_snapshot_matches_pinned_transformers_resume_contract(
@@ -247,6 +278,144 @@ def test_tiny_shadow_snapshot_is_state_neutral_and_verified(tmp_path) -> None:
         ]
         is not None
         for row in light_report["draw_rows"]
+    )
+
+
+def test_oracle_training_helper_selects_exact_realized_batch_c_without_rng_use() -> None:
+    sys.path.insert(0, str(ROOT / "opt"))
+    from src.dp_trainer_aggzo import OurTrainer  # noqa: E402
+
+    class FakeMechanism:
+        expected_batch_size = 1.0
+        noise_multiplier = 1.0
+        c_min = 0.1
+        c_max = 10.0
+        clip_threshold = 1.75
+        non_private_oracle_override_count = 0
+
+        def set_non_private_oracle_clip_threshold(self, threshold):
+            self.clip_threshold = float(threshold)
+            self.non_private_oracle_override_count += 1
+
+    trainer = OurTrainer.__new__(OurTrainer)
+    trainer.args = SimpleNamespace(
+        oracle_mse_training_controller=True,
+        oracle_mse_c_min=0.1,
+        oracle_mse_c_max=1.5,
+    )
+    trainer.dp_mechanism = FakeMechanism()
+    coefficients = torch.tensor([[2.0]], dtype=torch.float32)
+    torch.manual_seed(991)
+    rng_before = torch.random.get_rng_state().clone()
+
+    report = trainer._select_oracle_mse_training_threshold(coefficients)
+
+    # J(C)=(C-2)^2+C^2 has exact global/constrained minimum C=1.
+    assert report["C_before"] == 1.75
+    assert report["C_oracle_global"] == pytest.approx(1.0)
+    assert report["C_oracle_constrained"] == pytest.approx(1.0)
+    assert report["C_used"] is None
+    assert trainer.dp_mechanism.clip_threshold == pytest.approx(1.0)
+    assert trainer.dp_mechanism.non_private_oracle_override_count == 1
+    assert report["clipping_bias_squared"] == pytest.approx(1.0)
+    assert report["noise_variance"] == pytest.approx(1.0)
+    assert report["total_mse"] == pytest.approx(2.0)
+    assert report["realized_batch_size"] == 1
+    assert torch.equal(torch.random.get_rng_state(), rng_before)
+
+
+def test_every_step_shadow_is_state_neutral_and_matches_controller() -> None:
+    sys.path.insert(0, str(ROOT / "opt"))
+    from src.dp_trainer_aggzo import OurTrainer  # noqa: E402
+
+    class FakeMechanism:
+        expected_batch_size = 2.0
+        noise_multiplier = 0.5
+        c_min = 1e-6
+        c_max = 10.0
+        clip_threshold = 1.0
+        non_private_oracle_override_count = 0
+
+        def set_non_private_oracle_clip_threshold(self, threshold):
+            self.clip_threshold = float(threshold)
+            self.non_private_oracle_override_count += 1
+
+        def state_dict(self):
+            return {
+                "clip_threshold": self.clip_threshold,
+                "override_count": self.non_private_oracle_override_count,
+            }
+
+    model = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        model.weight.fill_(0.25)
+    trainer = OurTrainer.__new__(OurTrainer)
+    trainer.args = SimpleNamespace(
+        oracle_mse_training_controller=True,
+        oracle_mse_c_min=1e-6,
+        oracle_mse_c_max=None,
+        oracle_mse_every_step_noise_pairs=1,
+        oracle_mse_every_step_probe_batches=1,
+        oracle_mse_probe_batches=2,
+        oracle_mse_seed=713,
+        weight_decay=0.1,
+        device=torch.device("cpu"),
+    )
+    trainer.state = SimpleNamespace(global_step=3)
+    trainer.dp_mechanism = FakeMechanism()
+    trainer.privacy_tracker = SimpleNamespace(steps=3)
+    trainer.named_parameters_to_optim = list(model.named_parameters())
+    trainer._oracle_probe_batches_cache = [
+        {"probe": torch.tensor([1.0])},
+        {"probe": torch.tensor([2.0])},
+    ]
+    trainer._get_learning_rate = MethodType(lambda self: 0.05, trainer)
+    trainer._oracle_probe_loss_for_batches = MethodType(
+        lambda self, active_model, batches: float(
+            (
+                active_model.weight.detach().float().reshape(())
+                - 0.1 * float(batches[0]["probe"].reshape(()).item())
+            )
+            .square()
+            .item()
+        ),
+        trainer,
+    )
+
+    coefficients = torch.tensor([[2.0, -0.5]], dtype=torch.float32)
+    controller = trainer._select_oracle_mse_training_threshold(coefficients)
+    mechanism_before = deepcopy(trainer.dp_mechanism.state_dict())
+    weight_before = model.weight.detach().clone()
+    torch.manual_seed(991)
+    np.random.seed(992)
+    random.seed(993)
+    torch_before = torch.random.get_rng_state().clone()
+    numpy_before = np.random.get_state()
+    python_before = random.getstate()
+
+    pending = trainer._run_oracle_mse_every_step_shadow(
+        model,
+        coefficients,
+        random_seeds=[123],
+        controller_step=controller,
+    )
+
+    shadow_c = pending["report"]["oracle"]["comparison_primary"]["threshold"]
+    assert shadow_c == pytest.approx(controller["selected_threshold"])
+    assert pending["probe_batch_count"] == 1
+    # state_step=3 rotates a one-batch subset to pool index 1.
+    assert pending["report"]["every_step_context"]["probe_subset_indices"] == [1]
+    assert pending["raw_scalar_coefficients"].tolist() == [2.0, -0.5]
+    assert torch.equal(model.weight.detach(), weight_before)
+    assert trainer.dp_mechanism.state_dict() == mechanism_before
+    assert trainer.privacy_tracker.steps == 3
+    assert trainer.state.global_step == 3
+    assert torch.equal(torch.random.get_rng_state(), torch_before)
+    assert random.getstate() == python_before
+    numpy_after = np.random.get_state()
+    assert all(
+        np.array_equal(a, b) if isinstance(a, np.ndarray) else a == b
+        for a, b in zip(numpy_before, numpy_after)
     )
 
 

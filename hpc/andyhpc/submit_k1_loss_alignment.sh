@@ -7,27 +7,18 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/env.sh"
 
 TEST_ONLY=0
-GPUS=${DPAGGZO_GPUS:-1}
 while (($#)); do
     case "$1" in
         --test-only) TEST_ONLY=1 ;;
-        --gpus)
-            shift
-            GPUS=${1:?--gpus requires 1 or 2}
-            ;;
         -h|--help)
-            echo "Usage: hpc/andyhpc/submit_k1_loss_alignment.sh [--gpus 1|2] [--test-only]"
+            echo "Usage: hpc/andyhpc/submit_k1_loss_alignment.sh [--test-only]"
             exit 0
             ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
-if [[ ! "$GPUS" =~ ^[12]$ ]]; then
-    echo "--gpus must be 1 or 2" >&2
-    exit 2
-fi
-export ALIGN_LANE_COUNT=$GPUS
+export ALIGN_LANE_COUNT=2
 
 "$PYTHON_BIN" "$SCRIPT_DIR/verify_paper_assets.py"
 
@@ -36,14 +27,14 @@ if [[ ! "$RUN_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
     echo "RUN_ID contains unsupported characters: $RUN_ID" >&2
     exit 2
 fi
-PROFILE_ROOT=${DPAGGZO_LOSS_ALIGNMENT_RUN_ROOT:-$DPAGGZO_RUN_ROOT/experiments/k1-loss-alignment}
+PROFILE_ROOT=${DPAGGZO_ORACLE_EVERY_STEP_RUN_ROOT:-$DPAGGZO_RUN_ROOT/experiments/k1-oracle-every-step}
 OUTPUT_ROOT=${OUTPUT_ROOT:-$PROFILE_ROOT/$RUN_ID}
 SOURCE_SNAPSHOT=$OUTPUT_ROOT/source_snapshot
 
-PARTITIONS=${DPAGGZO_PARTITIONS:-quad_h200,dual_h200}
+PARTITION=quad_h200
 TIME_LIMIT=${DPAGGZO_TIME:-12:00:00}
 CPUS_PER_TASK=${DPAGGZO_CPUS_PER_TASK:-8}
-MEMORY=${DPAGGZO_MEM:-$((96 * GPUS))G}
+MEMORY=${DPAGGZO_MEM:-192G}
 export ALIGN_TIME_LIMIT=$TIME_LIMIT
 export ALIGN_MEMORY=$MEMORY
 
@@ -68,11 +59,11 @@ fi
 
 SBATCH_ARGS=(
     --parsable
-    --job-name dpzo-mse-loss
-    --partition "$PARTITIONS"
+    --job-name dpzo-oracle-mse
+    --partition "$PARTITION"
     --nodes 1
-    --ntasks "$GPUS"
-    --gres "gpu:$GPUS"
+    --ntasks 2
+    --gres gpu:2
     --cpus-per-task "$CPUS_PER_TASK"
     --mem "$MEMORY"
     --time "$TIME_LIMIT"
@@ -86,12 +77,13 @@ if ((TEST_ONLY)); then
     SBATCH_ARGS+=(--test-only)
 fi
 
-EXPORTS="ALL,DPAGGZO_REPO=$SOURCE_SNAPSHOT,DPAGGZO_ENV=$DPAGGZO_ENV,OUTPUT_ROOT=$OUTPUT_ROOT,DPAGGZO_RUN_ID=$RUN_ID,ALIGN_LANE_COUNT=$GPUS,ALIGN_TIME_LIMIT=$TIME_LIMIT,ALIGN_MEMORY=$MEMORY"
-printf 'profile=OPT-1.3B/SQuAD K1 realized-B coefficient-MSE/loss alignment\n'
-printf 'trajectories=12 states=0,100,500,900,999 ratios=0.25,0.5,1,1.5,2 pairs=8 probes=4 eval_batch=32\n'
-printf 'training=steps1000,epsilon2,C200,LR2e-6,K1 primary_reference=realized_batch_size\n'
+EXPORTS="ALL,DPAGGZO_REPO=$SOURCE_SNAPSHOT,DPAGGZO_ENV=$DPAGGZO_ENV,OUTPUT_ROOT=$OUTPUT_ROOT,DPAGGZO_RUN_ID=$RUN_ID,ALIGN_LANE_COUNT=2,ALIGN_TIME_LIMIT=$TIME_LIMIT,ALIGN_MEMORY=$MEMORY"
+printf 'profile=OPT-1.3B/SQuAD K1 same-step oracle-MSE controlled loss alignment v3 (NON-PRIVATE)\n'
+printf 'trajectories=12 every_steps=0..999 ratios=0.25,0.5,1,1.5,2 every_pairs=2 every_probes=1\n'
+printf 'strong_states=0,1,2,5,10,20,50,100,200,300,400,500,600,700,800,900,999 strong_pairs=16 strong_probes=4 eval_batch=32\n'
+printf 'training=steps1000,epsilon2-nominal,C_oracle_every_step,LR2e-6,K1 primary_reference=realized_batch_size oracle_c_min=1e-8\n'
 printf 'partition=%s gpus=%s tasks=%s cpus_per_task=%s mem=%s time=%s\n' \
-    "$PARTITIONS" "$GPUS" "$GPUS" "$CPUS_PER_TASK" "$MEMORY" "$TIME_LIMIT"
+    "$PARTITION" 2 2 "$CPUS_PER_TASK" "$MEMORY" "$TIME_LIMIT"
 printf 'output=%s\nsource_snapshot=%s\n' "$OUTPUT_ROOT" "$SOURCE_SNAPSHOT"
 
 SBATCH_BIN=${DPAGGZO_SBATCH_BIN:-sbatch}

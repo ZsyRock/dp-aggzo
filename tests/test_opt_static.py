@@ -53,6 +53,12 @@ def test_opt_arguments_expose_the_shared_dp_contract() -> None:
         "dp_noise_seed",
         "random_direction_seed",
         "sampler_seed",
+        "signed_slaclip_enabled",
+        "signed_slaclip_num_bins",
+        "signed_slaclip_controller_enabled",
+        "signed_slaclip_tail_mode",
+        "signed_slaclip_selection_policy",
+        "signed_slaclip_oracle_debug",
     } <= fields
 
     validation = next(
@@ -89,6 +95,9 @@ def test_opt_trainer_uses_the_shared_release_and_independent_rngs() -> None:
     assert "torch.distributions.Laplace" not in source
     assert "target_epsilon=self.args.dp_epsilon* 0.95" not in source
     assert "empty batch, skip" not in source
+    assert source.count("self.privacy_tracker.step()") == 1
+    assert "release.signed_controller_step" in source
+    assert "signed_oracle_diagnostics(" in source
 
 
 def test_system_rng_state_is_redacted_and_refreshed_on_restore() -> None:
@@ -126,6 +135,7 @@ def test_resume_state_is_bound_to_contract_and_checked_before_metadata() -> None
         '"pair_id"',
         '"pair_config_hash"',
         '"run_id"',
+        '"signed_slaclip"',
     ):
         assert field in source
     assert "event_steps = self.dp_artifacts.event_steps()" in source
@@ -184,6 +194,7 @@ def test_private_diagnostics_are_gated() -> None:
     assert 'event["non_private_diagnostics"]' in block_source
     assert 'event["post_update_private_batch_loss"]' in block_source
     assert 'event["diagnostic_schema_version"]' in block_source
+    assert 'event["signed_slaclip_oracle_non_private"]' in block_source
     assert '"contains_non_private_data": (' in source
     assert '"whole_output_artifact_dp_status": "not_established"' in source
     assert "self.current_flos +=" in block_source
@@ -206,3 +217,5 @@ def test_opt_launcher_separates_methods_and_preserves_outputs() -> None:
     assert '"$@"' in source
     assert 'if [[ "$LOGGING_MODE" == "diagnostic_non_private" ]]' in source
     assert "umask 077" in source
+    assert "SIGNED_SLACLIP_NUM_BINS=${SIGNED_SLACLIP_NUM_BINS:-40}" in source
+    assert "--signed_slaclip_enabled" in source

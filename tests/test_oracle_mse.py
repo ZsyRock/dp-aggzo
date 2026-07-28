@@ -11,6 +11,7 @@ from dp_aggzo.oracle_mse import (
     comparison_thresholds,
     exact_mse_threshold,
     mse_breakdown,
+    realized_batch_oracle_step,
     released_updates,
 )
 
@@ -190,6 +191,46 @@ def test_single_column_oracle_has_known_stationary_point():
     assert oracle.breakdown.clipping_bias_squared == pytest.approx(1.0)
     assert oracle.breakdown.noise_variance == pytest.approx(1.0)
     assert oracle.breakdown.total_mse == pytest.approx(2.0)
+
+
+def test_realized_batch_oracle_step_is_pure_and_reports_both_optima():
+    # Actual mechanism divides by B0=4 while ordinary MeZO divides by B=2.
+    coefficients = torch.tensor([[2.0, 2.0]], dtype=torch.float32)
+    coefficients_before = coefficients.clone()
+    torch.manual_seed(123)
+    rng_before = torch.random.get_rng_state().clone()
+
+    result = realized_batch_oracle_step(
+        coefficients,
+        expected_batch_size=4.0,
+        noise_multiplier=1.0,
+        c_min=0.75,
+        c_max=1.5,
+    )
+
+    assert result.realized_batch_size == 2
+    assert result.expected_batch_size == 4.0
+    assert result.noise_multiplier == 1.0
+    torch.testing.assert_close(
+        result.realized_reference, torch.tensor([2.0], dtype=torch.float64)
+    )
+    assert result.global_optimum.c_min == 0.0
+    assert result.global_optimum.c_max == 2.0
+    assert 0.0 <= result.global_optimum.threshold <= 2.0
+    assert 0.75 <= result.constrained_optimum.threshold <= 1.5
+    assert torch.equal(coefficients, coefficients_before)
+    assert torch.equal(torch.random.get_rng_state(), rng_before)
+
+
+def test_realized_batch_oracle_step_rejects_empty_or_vector_query():
+    with pytest.raises(ValueError, match="nonempty"):
+        realized_batch_oracle_step(
+            torch.empty(1, 0), 2.0, 1.0, c_min=0.1
+        )
+    with pytest.raises(ValueError, match="scalar K=1"):
+        realized_batch_oracle_step(
+            torch.ones(2, 3), 3.0, 1.0, c_min=0.1
+        )
 
 
 def test_comparison_thresholds_use_the_strict_five_multipliers():

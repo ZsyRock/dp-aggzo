@@ -59,6 +59,25 @@ class MSEOracleResult:
 
 
 @dataclass(frozen=True)
+class RealizedBatchOracleStep:
+    """Side-effect-free oracle result for one scalar DP-ZO optimizer step.
+
+    Both optima target ordinary non-private MeZO's realized-batch aggregate
+    while retaining the actual mechanism normalization/noise convention.  The
+    global optimum searches the natural nonnegative range ``[0, max|Delta|]``;
+    the constrained optimum searches the caller's mechanism-compatible range.
+    This object contains exact private batch information and is NON-PRIVATE.
+    """
+
+    realized_batch_size: int
+    expected_batch_size: float
+    noise_multiplier: float
+    realized_reference: torch.Tensor
+    global_optimum: MSEOracleResult
+    constrained_optimum: MSEOracleResult
+
+
+@dataclass(frozen=True)
 class CommonRandomReleases:
     """Paired releases for several thresholds using common random numbers.
 
@@ -339,6 +358,69 @@ def exact_mse_threshold(
         c_min=lower,
         c_max=upper,
         interval_count=len(boundaries) - 1,
+    )
+
+
+def realized_batch_oracle_step(
+    coefficients: torch.Tensor,
+    expected_batch_size: Real,
+    noise_multiplier: Real,
+    *,
+    c_min: Real,
+    c_max: Optional[Real] = None,
+) -> RealizedBatchOracleStep:
+    """Return global and constrained exact ``C_MSE`` for one scalar step.
+
+    This function does not mutate ``coefficients``, any random stream, or a
+    mechanism.  It is therefore the reusable hand-off point for an every-step
+    counterfactual-loss evaluator.  Nevertheless its input and outputs use raw
+    private coefficients, so using or saving the result is explicitly
+    NON-PRIVATE.
+
+    The reference is ``sum_i Delta_i / B`` for the realized nonempty batch.
+    Candidate releases are ``sum_i clip_C(Delta_i)/B_0`` with Gaussian
+    variance ``(sigma*C/B_0)^2``.  Only the scalar ``K=1`` setting is accepted
+    so coefficient-space MSE differs from same-direction parameter-update MSE
+    by a C-independent factor.
+    """
+
+    work = _coefficient_matrix(coefficients)
+    if work.shape[0] != 1:
+        raise ValueError("realized-batch oracle step requires scalar K=1 coefficients")
+    realized_batch_size = int(work.shape[1])
+    if realized_batch_size <= 0:
+        raise ValueError("realized-batch oracle step requires a nonempty batch")
+    batch0 = _expected_batch_size(expected_batch_size)
+    sigma = _noise_multiplier(noise_multiplier)
+    lower = _threshold(c_min, name="c_min")
+    upper = None if c_max is None else _threshold(c_max, name="c_max")
+    if upper is not None and upper < lower:
+        raise ValueError("c_max must be greater than or equal to c_min")
+
+    reference = coefficient_aggregate(work, realized_batch_size)
+    global_optimum = exact_mse_threshold(
+        work,
+        batch0,
+        sigma,
+        reference_aggregate=reference,
+        c_min=0.0,
+        c_max=None,
+    )
+    constrained_optimum = exact_mse_threshold(
+        work,
+        batch0,
+        sigma,
+        reference_aggregate=reference,
+        c_min=lower,
+        c_max=upper,
+    )
+    return RealizedBatchOracleStep(
+        realized_batch_size=realized_batch_size,
+        expected_batch_size=batch0,
+        noise_multiplier=sigma,
+        realized_reference=reference,
+        global_optimum=global_optimum,
+        constrained_optimum=constrained_optimum,
     )
 
 

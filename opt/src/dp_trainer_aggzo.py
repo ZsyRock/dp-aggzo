@@ -157,6 +157,12 @@ from transformers.utils import (
 from transformers.utils.generic import ContextManagers
 from opacus.accountants.utils import get_noise_multiplier
 from dp_aggzo.mechanism import DPAggZOMechanism
+from dp_aggzo.oracle_every_step import EveryStepShadowWriter
+from dp_aggzo.oracle_mse import realized_batch_oracle_step
+from dp_aggzo.signed_slaclip import (
+    signed_oracle_diagnostics,
+    signed_slaclip_config_from_namespace,
+)
 from dp_aggzo.oracle_artifacts import save_oracle_snapshot, verify_snapshot
 from dp_aggzo.oracle_shadow import run_shadow_loss_experiment
 from dp_aggzo.runtime import (
@@ -283,6 +289,7 @@ class OurTrainer(Trainer):
         self.dp_artifacts = None
         self.dp_privacy_contract = None
         self._oracle_probe_batches_cache = None
+        self._oracle_every_step_writer = None
 
     @staticmethod
     def _oracle_steps(args) -> Tuple[int, ...]:
@@ -290,6 +297,118 @@ class OurTrainer(Trainer):
         if not value:
             return ()
         return tuple(int(item.strip()) for item in value.split(",") if item.strip())
+
+    def _select_oracle_mse_training_threshold(
+        self, coefficients: torch.Tensor
+    ) -> Dict[str, Any]:
+        """Select and install the exact realized-batch oracle threshold.
+
+        This is deliberately NON-PRIVATE. ``coefficients`` is the exact
+        ``[1, B]`` scalar DP-ZO query from the current model, Poisson batch and
+        already sampled public direction.  The target reference is ordinary
+        non-private MeZO, ``sum_i Delta_i / B``.  Candidate DP updates retain
+        the implementation's real normalization and noise convention,
+        ``sum_i clip_C(Delta_i) / B_0 + N(0, (sigma C/B_0)^2)``.
+
+        The chosen threshold is installed before the caller invokes the real
+        mechanism, so this same batch and direction are used for both oracle
+        selection and the actual model update.  Since the selection examines
+        unreleased per-example values, its accountant is only nominal and the
+        resulting trajectory must never be claimed as DP.
+        """
+
+        if not bool(getattr(self.args, "oracle_mse_training_controller", False)):
+            raise RuntimeError("oracle-MSE training controller is not enabled")
+        if self.dp_mechanism is None:
+            raise RuntimeError("oracle-MSE training controller requires a mechanism")
+        if coefficients.ndim != 2 or coefficients.shape[0] != 1:
+            raise ValueError(
+                "oracle-MSE training controller requires coefficients with shape [1, B]"
+            )
+        realized_batch_size = int(coefficients.shape[1])
+        if realized_batch_size <= 0:
+            raise ValueError(
+                "oracle-MSE training threshold is undefined for an empty batch"
+            )
+        if not bool(torch.isfinite(coefficients).all().item()):
+            raise ValueError("oracle-MSE training coefficients must be finite")
+
+        threshold_before = float(self.dp_mechanism.clip_threshold)
+        lower = max(
+            float(self.args.oracle_mse_c_min),
+            float(self.dp_mechanism.c_min),
+        )
+        observed_upper = float(
+            coefficients.detach().to(dtype=torch.float64).abs().max().item()
+        )
+        configured_upper = (
+            float(self.dp_mechanism.c_max)
+            if self.args.oracle_mse_c_max is None
+            else min(
+                float(self.args.oracle_mse_c_max),
+                float(self.dp_mechanism.c_max),
+            )
+        )
+        upper = max(lower, min(observed_upper, configured_upper))
+        step_result = realized_batch_oracle_step(
+            coefficients,
+            expected_batch_size=float(self.dp_mechanism.expected_batch_size),
+            noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+            c_min=lower,
+            c_max=upper,
+        )
+        oracle = step_result.constrained_optimum
+        global_oracle = step_result.global_optimum
+        realized_reference = step_result.realized_reference
+        self.dp_mechanism.set_non_private_oracle_clip_threshold(oracle.threshold)
+        breakdown = oracle.breakdown
+        return {
+            "privacy_classification": (
+                "NON_PRIVATE_DATA_DEPENDENT_THRESHOLD_INVALIDATES_DP_CLAIM"
+            ),
+            "objective": (
+                "conditional_coefficient_MSE_to_unclipped_realized_batch_MeZO"
+            ),
+            "release_normalization": "sum_clipped_coefficients_divided_by_B0",
+            "reference_normalization": "sum_unclipped_coefficients_divided_by_B",
+            "noise_variance_formula": "(noise_multiplier*C/B0)^2",
+            "realized_batch_size": realized_batch_size,
+            "expected_batch_size": float(self.dp_mechanism.expected_batch_size),
+            "threshold_before_selection": threshold_before,
+            "selected_threshold": float(oracle.threshold),
+            "C_before": threshold_before,
+            "C_oracle_global": float(global_oracle.threshold),
+            "C_oracle_constrained": float(oracle.threshold),
+            "C_used": None,
+            "global_optimal_threshold": float(global_oracle.threshold),
+            "global_clipping_bias_squared": float(
+                global_oracle.breakdown.clipping_bias_squared
+            ),
+            "global_noise_variance": float(
+                global_oracle.breakdown.noise_variance
+            ),
+            "global_total_mse": float(global_oracle.breakdown.total_mse),
+            "global_search_lower": float(global_oracle.c_min),
+            "global_search_upper": float(global_oracle.c_max),
+            "search_lower": float(oracle.c_min),
+            "search_upper": float(oracle.c_max),
+            "search_interval_count": int(oracle.interval_count),
+            "clipping_bias_squared": float(breakdown.clipping_bias_squared),
+            "noise_variance": float(breakdown.noise_variance),
+            "total_mse": float(breakdown.total_mse),
+            "noise_std": float(breakdown.noise_std),
+            "realized_mezo_reference_coefficient": float(
+                realized_reference.reshape(()).item()
+            ),
+            "selected_clipped_aggregate_coefficient": float(
+                breakdown.clipped_aggregate.reshape(()).item()
+            ),
+            "empty_batch_fallback": False,
+            "accountant_is_privacy_guarantee": False,
+            "oracle_override_count": int(
+                self.dp_mechanism.non_private_oracle_override_count
+            ),
+        }
 
     @staticmethod
     def _oracle_stage_label(state_step: int, max_steps: int) -> str:
@@ -359,10 +478,16 @@ class OurTrainer(Trainer):
         self._oracle_probe_batches_cache = batches
         return batches
 
-    def _oracle_probe_loss(self, model: nn.Module) -> float:
+    def _oracle_probe_loss_for_batches(
+        self,
+        model: nn.Module,
+        probe_batches: Sequence[Mapping[str, Any]],
+    ) -> float:
+        """Evaluate mean loss on an explicit cached public-probe subset."""
+
         total = 0.0
         count = 0
-        for cached_batch in self._oracle_probe_batches():
+        for cached_batch in probe_batches:
             batch = self._oracle_cpu_clone(cached_batch)
             loss = self.zo_forward(model, batch)
             if not isinstance(loss, torch.Tensor) or not loss.is_floating_point():
@@ -372,7 +497,38 @@ class OurTrainer(Trainer):
                 raise RuntimeError("oracle probe loss is empty or non-finite")
             total += float(values.sum().item())
             count += int(values.numel())
+        if count == 0:
+            raise RuntimeError("oracle probe subset must contain at least one value")
         return total / count
+
+    def _oracle_probe_loss(self, model: nn.Module) -> float:
+        return self._oracle_probe_loss_for_batches(
+            model,
+            self._oracle_probe_batches(),
+        )
+
+    def _oracle_every_step_probe_subset(
+        self, state_step: int
+    ) -> Tuple[List[Dict[str, Any]], List[int]]:
+        """Select a deterministic rotating subset of the cached probe pool."""
+
+        pool = self._oracle_probe_batches()
+        requested = int(self.args.oracle_mse_every_step_probe_batches)
+        if requested <= 0 or requested > len(pool):
+            raise RuntimeError(
+                "every-step probe subset must be nonempty and no larger than "
+                "the cached oracle_mse_probe_batches pool"
+            )
+        start = int(state_step) % len(pool)
+        indices = [(start + offset) % len(pool) for offset in range(requested)]
+        return [pool[index] for index in indices], indices
+
+    def _oracle_every_step_writer_instance(self) -> EveryStepShadowWriter:
+        writer = getattr(self, "_oracle_every_step_writer", None)
+        if writer is None:
+            writer = EveryStepShadowWriter(Path(self.args.output_dir))
+            self._oracle_every_step_writer = writer
+        return writer
 
     @staticmethod
     def _oracle_capture_global_rng() -> Dict[str, Any]:
@@ -512,6 +668,195 @@ class OurTrainer(Trainer):
         if not math.isfinite(squared_norm):
             raise RuntimeError("direction-weighted parameter error is non-finite")
         return squared_norm
+
+    def _run_oracle_mse_every_step_shadow(
+        self,
+        model: nn.Module,
+        coefficients: torch.Tensor,
+        random_seeds: Sequence[int],
+        controller_step: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """Run the lightweight five-arm shadow at one pre-release state.
+
+        The real NON-PRIVATE controller has already installed its same-step
+        threshold when this method is called.  This method independently
+        recomputes the exact realized-batch oracle through
+        :func:`run_shadow_loss_experiment`, uses a domain-separated local
+        antithetic-noise stream, and evaluates only a rotating subset of the
+        cached public probes.  Model parameters, global RNG streams, the real
+        mechanism, the accountant, and ``TrainerState.global_step`` are
+        restored exactly before returning.
+        """
+
+        state_step = int(self.state.global_step)
+        if coefficients.ndim != 2 or coefficients.shape[0] != 1:
+            raise ValueError("every-step oracle shadow requires K=1 coefficients")
+        if coefficients.shape[1] == 0:
+            raise ValueError("every-step oracle shadow is undefined for an empty batch")
+        if self.dp_mechanism is None or self.privacy_tracker is None:
+            raise RuntimeError("every-step oracle shadow requires the private runtime")
+
+        global_step_before = state_step
+        privacy_steps_before = int(self.privacy_tracker.steps)
+        mechanism_state_before = copy.deepcopy(self.dp_mechanism.state_dict())
+        global_rng_before = self._oracle_capture_global_rng()
+        model_was_training = bool(model.training)
+        named_parameters = list(self.named_parameters_to_optim)
+        frozen_parameters = [
+            parameter.detach().clone(memory_format=torch.preserve_format)
+            for _name, parameter in named_parameters
+        ]
+        probe_batches, probe_indices = self._oracle_every_step_probe_subset(state_step)
+        probe_batches_sha256 = self._oracle_object_sha256(probe_batches)
+        learning_rate = float(self._get_learning_rate())
+        seed_domain = "oracle-mse-every-step-antithetic-v1"
+        seed_digest = hashlib.blake2b(
+            (
+                f"{seed_domain}:{int(self.args.oracle_mse_seed)}:"
+                f"state:{state_step}"
+            ).encode("utf-8"),
+            digest_size=8,
+        ).digest()
+        noise_seed = int.from_bytes(seed_digest, "big") & ((1 << 63) - 1)
+        reference_call_index = 0
+        decay_only_call_count = 0
+
+        def evaluate_update(
+            update: torch.Tensor,
+            *,
+            apply_direction_update: bool,
+            apply_weight_decay: bool,
+        ) -> float:
+            self._oracle_restore_parameters(named_parameters, frozen_parameters)
+            try:
+                if apply_direction_update:
+                    self._oracle_apply_update(
+                        update,
+                        random_seeds,
+                        learning_rate,
+                        apply_weight_decay=apply_weight_decay,
+                    )
+                elif apply_weight_decay:
+                    self._oracle_apply_weight_decay(learning_rate)
+                return self._oracle_probe_loss_for_batches(model, probe_batches)
+            finally:
+                self._oracle_restore_parameters(named_parameters, frozen_parameters)
+                model.train(model_was_training)
+
+        def branch_loss(update: torch.Tensor) -> float:
+            return evaluate_update(
+                update,
+                apply_direction_update=True,
+                apply_weight_decay=True,
+            )
+
+        def reference_loss(update: torch.Tensor) -> float:
+            nonlocal reference_call_index
+            apply_direction_update = reference_call_index != 0
+            reference_call_index += 1
+            return evaluate_update(
+                update,
+                apply_direction_update=apply_direction_update,
+                apply_weight_decay=apply_direction_update,
+            )
+
+        def decay_only_loss(_update: torch.Tensor) -> float:
+            nonlocal decay_only_call_count
+            decay_only_call_count += 1
+            return evaluate_update(
+                torch.zeros(1, dtype=torch.float64, device=coefficients.device),
+                apply_direction_update=False,
+                apply_weight_decay=True,
+            )
+
+        try:
+            shadow = run_shadow_loss_experiment(
+                coefficients,
+                expected_batch_size=float(self.dp_mechanism.expected_batch_size),
+                noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+                num_noise_pairs=int(self.args.oracle_mse_every_step_noise_pairs),
+                noise_seed=noise_seed,
+                branch_loss_callback=branch_loss,
+                reference_loss_callback=reference_loss,
+                decay_only_loss_callback=decay_only_loss,
+                primary_reference="realized_batch_size",
+                c_min=float(controller_step["search_lower"]),
+                c_max=float(controller_step["search_upper"]),
+            )
+            if reference_call_index != 3:
+                raise RuntimeError(
+                    "every-step shadow reference callback contract changed"
+                )
+            if decay_only_call_count != 1:
+                raise RuntimeError(
+                    "every-step shadow decay-only callback contract changed"
+                )
+            report = dict(shadow.report)
+            report["every_step_context"] = {
+                "state_step": state_step,
+                "mechanism_step_evaluated": state_step + 1,
+                "direction_seeds": [int(seed) for seed in random_seeds],
+                "learning_rate": learning_rate,
+                "weight_decay": float(self.args.weight_decay),
+                "probe_pool_batch_count": int(self.args.oracle_mse_probe_batches),
+                "probe_subset_indices": probe_indices,
+                "probe_batches_sha256": probe_batches_sha256,
+                "noise_seed_domain": seed_domain,
+                "noise_seed": noise_seed,
+                "actual_release_noise_stream_consumed": False,
+                "direction_weighted_parameter_error_omitted": (
+                    "lightweight every-step tier; strong configured snapshots "
+                    "retain the full diagnostic"
+                ),
+            }
+            independent_c_mse = float(
+                report["oracle"]["comparison_primary"]["threshold"]
+            )
+            controller_c_mse = float(controller_step["selected_threshold"])
+            if not math.isclose(
+                independent_c_mse,
+                controller_c_mse,
+                rel_tol=1e-11,
+                abs_tol=1e-12,
+            ):
+                raise RuntimeError(
+                    "every-step shadow C_MSE does not match the independently "
+                    "selected same-step controller threshold"
+                )
+            return {
+                "state_step": state_step,
+                "report": report,
+                "probe_batch_count": len(probe_batches),
+                "probe_batches_sha256": probe_batches_sha256,
+                "controller_c_mse": controller_c_mse,
+                "noise_seed": noise_seed,
+                # Owner-only full JSONL stores these exact raw coefficients so
+                # every C/MSE curve can be independently reconstructed later.
+                "raw_scalar_coefficients": (
+                    coefficients.detach().to(dtype=torch.float64).cpu().reshape(-1)
+                ),
+            }
+        finally:
+            self._oracle_restore_parameters(named_parameters, frozen_parameters)
+            model.train(model_was_training)
+            self._oracle_restore_global_rng(global_rng_before)
+            for (_name, parameter), frozen in zip(
+                named_parameters, frozen_parameters
+            ):
+                if not torch.equal(parameter.detach(), frozen):
+                    raise RuntimeError(
+                        "every-step oracle shadow failed to restore model parameters"
+                    )
+            if int(self.state.global_step) != global_step_before:
+                raise RuntimeError("every-step oracle shadow changed global_step")
+            if int(self.privacy_tracker.steps) != privacy_steps_before:
+                raise RuntimeError("every-step oracle shadow changed the accountant")
+            if not self._oracle_states_equal(
+                self.dp_mechanism.state_dict(), mechanism_state_before
+            ):
+                raise RuntimeError("every-step oracle shadow changed the mechanism")
+            del frozen_parameters
+            torch.cuda.empty_cache()
 
     def _oracle_save_rng_state(self, model_directory: Path) -> None:
         """Persist RNG state using the Transformers 4.28 resume contract.
@@ -1163,6 +1508,7 @@ class OurTrainer(Trainer):
             mode=self.args.privacy_rng_mode,
             seed=self.args.dp_noise_seed,
         )
+        signed_config = signed_slaclip_config_from_namespace(self.args)
         self.dp_mechanism = DPAggZOMechanism(
             method=self.args.method,
             clip_threshold=self.args.dpzero_clip_threshold,
@@ -1175,6 +1521,7 @@ class OurTrainer(Trainer):
             c_max=self.args.slaclip_c_max,
             update_generator=update_generator,
             slack_generator=slack_generator,
+            signed_slaclip=signed_config,
         )
         self.privacy_tracker = PrivacyTracker(
             noise_multiplier=noise_multiplier,
@@ -1209,7 +1556,42 @@ class OurTrainer(Trainer):
             "pair_id": os.environ.get("DPAGGZO_PAIR_ID"),
             "pair_config_hash": os.environ.get("DPAGGZO_CONFIG_HASH"),
             "run_id": os.environ.get("DPAGGZO_RUN_ID"),
+            "oracle_mse_training_controller": {
+                "enabled": bool(self.args.oracle_mse_training_controller),
+                "privacy_classification": (
+                    "NON_PRIVATE_DATA_DEPENDENT_THRESHOLD"
+                    if self.args.oracle_mse_training_controller
+                    else "disabled"
+                ),
+                "reference": "realized_batch_size",
+                "c_min": float(self.args.oracle_mse_c_min),
+                "c_max": (
+                    None
+                    if self.args.oracle_mse_c_max is None
+                    else float(self.args.oracle_mse_c_max)
+                ),
+            },
+            "oracle_mse_every_step": {
+                "enabled": bool(self.args.oracle_mse_every_step_enabled),
+                "privacy_classification": (
+                    "OWNER_ONLY_NON_PRIVATE_EXACT_TRAINING_STATISTICS"
+                    if self.args.oracle_mse_every_step_enabled
+                    else "disabled"
+                ),
+                "primary_reference": "realized_batch_size",
+                "noise_pairs": int(self.args.oracle_mse_every_step_noise_pairs),
+                "probe_batches_per_state": int(
+                    self.args.oracle_mse_every_step_probe_batches
+                ),
+                "cached_probe_pool_batches": int(self.args.oracle_mse_probe_batches),
+                "five_threshold_ratios": [0.25, 0.5, 1.0, 1.5, 2.0],
+                "compact_jsonl": "oracle_mse_every_step.jsonl",
+                "owner_full_jsonl": "oracle_mse_every_step_owner_full.jsonl",
+                "raw_coefficients_only_in_owner_full": True,
+            },
         }
+        if signed_config.enabled:
+            self.dp_privacy_contract["signed_slaclip"] = signed_config.state_dict()
 
         saved_state = self.dp_artifacts.load_state()
         current_step = int(self.state.global_step)
@@ -1266,9 +1648,21 @@ class OurTrainer(Trainer):
             "schema_version": 2,
             "method": self.args.method,
             "method_label": (
-                ("DPZero" if self.args.n == 1 else "DP-AggZO")
-                if self.args.method == "baseline"
-                else ("SlaClip+DPZero" if self.args.n == 1 else "SlaClip+DP-AggZO")
+                "NON-PRIVATE Oracle-MSE-controlled DPZero"
+                if self.args.oracle_mse_training_controller
+                else (
+                    ("DPZero" if self.args.n == 1 else "DP-AggZO")
+                    if self.args.method == "baseline"
+                    else (
+                        "SignedSlaClip+DPZero"
+                        if signed_config.enabled
+                        else (
+                            "SlaClip+DPZero"
+                            if self.args.n == 1
+                            else "SlaClip+DP-AggZO"
+                        )
+                    )
+                )
             ),
             "num_directions": int(self.args.n),
             "num_slack_bins": (
@@ -1276,6 +1670,7 @@ class OurTrainer(Trainer):
                 if self.dp_mechanism.num_bins is None
                 else int(self.dp_mechanism.num_bins)
             ),
+            "signed_slaclip": signed_config.state_dict(),
             "expected_batch_size": expected_batch_size,
             "noise_multiplier": float(noise_multiplier),
             "target_epsilon": float(self.args.dp_epsilon),
@@ -1287,31 +1682,67 @@ class OurTrainer(Trainer):
             "dp_rng_state_persisted": self.args.privacy_rng_mode
             == "reproducible_non_private",
             "logging_mode": self.args.logging_mode,
-            "model_update_mechanism_accounted": True,
+            "model_update_mechanism_accounted": not bool(
+                self.args.oracle_mse_training_controller
+            ),
+            "nominal_accountant_updates_recorded": True,
+            "accountant_is_privacy_guarantee": not bool(
+                self.args.oracle_mse_training_controller
+            ),
+            "oracle_mse_training_controller_enabled": bool(
+                self.args.oracle_mse_training_controller
+            ),
+            "oracle_mse_every_step_enabled": bool(
+                self.args.oracle_mse_every_step_enabled
+            ),
+            "oracle_mse_every_step_noise_pairs": int(
+                self.args.oracle_mse_every_step_noise_pairs
+            ),
+            "oracle_mse_every_step_probe_batches": int(
+                self.args.oracle_mse_every_step_probe_batches
+            ),
+            "privacy_claim_invalid_reason": (
+                "threshold_selected_from_unreleased_current_batch_coefficients"
+                if self.args.oracle_mse_training_controller
+                else None
+            ),
             "contains_non_private_data": (
                 self.args.logging_mode == "diagnostic_non_private"
             ),
             "training_event_artifact_claim_eligible": (
-                self.args.privacy_rng_mode == "system"
+                not self.args.oracle_mse_training_controller
+                and self.args.privacy_rng_mode == "system"
                 and self.args.logging_mode == "dp_safe"
             ),
             "whole_output_artifact_dp_status": "not_established",
-            "accountant_scope": "per_arm_training_update_and_slack_releases",
-            "epsilon_semantics": "cumulative_per_arm_through_mechanism_step",
+            "accountant_scope": (
+                "nominal_only_not_a_privacy_guarantee"
+                if self.args.oracle_mse_training_controller
+                else "per_arm_training_update_and_slack_releases"
+            ),
+            "epsilon_semantics": (
+                "nominal_counter_only_non_private_oracle_controller"
+                if self.args.oracle_mse_training_controller
+                else "cumulative_per_arm_through_mechanism_step"
+            ),
             "evaluation_data_assumption": "public_required_not_verified",
             "joint_pair_release_requires_composition": True,
             "training_event_artifact_status": (
-                "eligible_under_stated_rng_and_data_assumptions"
-                if self.args.privacy_rng_mode == "system"
-                and self.args.logging_mode == "dp_safe"
+                "ineligible_data_dependent_non_private_oracle_controller"
+                if self.args.oracle_mse_training_controller
                 else (
-                    "ineligible_reproducible_rng_and_exact_private_data"
-                    if self.args.privacy_rng_mode == "reproducible_non_private"
-                    and self.args.logging_mode == "diagnostic_non_private"
+                    "eligible_under_stated_rng_and_data_assumptions"
+                    if self.args.privacy_rng_mode == "system"
+                and self.args.logging_mode == "dp_safe"
                     else (
-                        "ineligible_reproducible_rng"
+                        "ineligible_reproducible_rng_and_exact_private_data"
                         if self.args.privacy_rng_mode == "reproducible_non_private"
-                        else "ineligible_contains_exact_private_data"
+                        and self.args.logging_mode == "diagnostic_non_private"
+                        else (
+                            "ineligible_reproducible_rng"
+                            if self.args.privacy_rng_mode == "reproducible_non_private"
+                            else "ineligible_contains_exact_private_data"
+                        )
                     )
                 )
             ),
@@ -1330,6 +1761,24 @@ class OurTrainer(Trainer):
                 "ANALYSIS-ONLY diagnostics are enabled: model-update releases "
                 "remain accounted, but this output directory contains exact "
                 "private training statistics and is not a DP release artifact."
+            )
+        if signed_config.oracle_debug:
+            logger.warning(
+                "NON-PRIVATE SIGNED-SLACLIP ORACLE DEBUG is enabled: exact "
+                "per-batch extended-norm diagnostics may be retained."
+            )
+        if self.args.oracle_mse_training_controller:
+            logger.warning(
+                "NON-PRIVATE ORACLE-MSE TRAINING CONTROLLER is enabled: every "
+                "non-empty step selects C from exact unreleased coefficients. "
+                "The reported accountant/epsilon values are nominal diagnostics "
+                "and provide no DP guarantee for this trajectory."
+            )
+        if self.args.oracle_mse_every_step_enabled:
+            logger.warning(
+                "OWNER-ONLY NON-PRIVATE EVERY-STEP SHADOW is enabled: each "
+                "nonempty pre-release state evaluates five C values and the "
+                "0600 full JSONL retains exact raw scalar coefficients."
             )
 
         logger.info(
@@ -1797,6 +2246,81 @@ class OurTrainer(Trainer):
                         device=self.args.device,
                     )
 
+                oracle_mse_training_step = None
+                oracle_mse_every_step_pending = None
+                if bool(self.args.oracle_mse_training_controller):
+                    state_step = int(self.state.global_step)
+                    mechanism_step = state_step + 1
+                    if empty_batch:
+                        threshold_before = float(self.dp_mechanism.clip_threshold)
+                        oracle_mse_training_step = {
+                            "privacy_classification": (
+                                "NON_PRIVATE_DATA_DEPENDENT_THRESHOLD_INVALIDATES_DP_CLAIM"
+                            ),
+                            "objective": (
+                                "conditional_coefficient_MSE_to_unclipped_realized_batch_MeZO"
+                            ),
+                            "state_step": state_step,
+                            "mechanism_step": mechanism_step,
+                            "realized_batch_size": 0,
+                            "expected_batch_size": float(
+                                self.dp_mechanism.expected_batch_size
+                            ),
+                            "noise_multiplier": float(
+                                self.dp_mechanism.noise_multiplier
+                            ),
+                            "threshold_before_selection": threshold_before,
+                            "selected_threshold": threshold_before,
+                            "threshold_used": threshold_before,
+                            "C_before": threshold_before,
+                            "C_oracle_global": None,
+                            "C_oracle_constrained": None,
+                            "C_used": threshold_before,
+                            "global_optimal_threshold": None,
+                            "global_clipping_bias_squared": None,
+                            "global_noise_variance": None,
+                            "global_total_mse": None,
+                            "clipping_bias_squared": None,
+                            "noise_variance": None,
+                            "total_mse": None,
+                            "empty_batch_fallback": True,
+                            "fallback_reason": (
+                                "realized-B MeZO reference is undefined for an empty Poisson batch"
+                            ),
+                            "accountant_is_privacy_guarantee": False,
+                            "oracle_override_count": int(
+                                self.dp_mechanism.non_private_oracle_override_count
+                            ),
+                        }
+                    else:
+                        oracle_mse_training_step = (
+                            self._select_oracle_mse_training_threshold(stacked_grads)
+                        )
+                        oracle_mse_training_step.update(
+                            {
+                                "state_step": state_step,
+                                "mechanism_step": mechanism_step,
+                                "noise_multiplier": float(
+                                    self.dp_mechanism.noise_multiplier
+                                ),
+                                "fallback_reason": None,
+                            }
+                        )
+
+                if bool(self.args.oracle_mse_every_step_enabled) and not empty_batch:
+                    if oracle_mse_training_step is None:
+                        raise RuntimeError(
+                            "every-step shadow requires the same-step oracle controller"
+                        )
+                    oracle_mse_every_step_pending = (
+                        self._run_oracle_mse_every_step_shadow(
+                            model,
+                            stacked_grads,
+                            [int(seed) for seed in all_random_seeds],
+                            oracle_mse_training_step,
+                        )
+                    )
+
                 if int(self.state.global_step) in self._oracle_steps(self.args):
                     self._run_oracle_mse_snapshot(
                         model,
@@ -1810,8 +2334,33 @@ class OurTrainer(Trainer):
                     if self.dp_mechanism is None or self.privacy_tracker is None:
                         raise RuntimeError("Private runtime was not initialized")
                     release = self.dp_mechanism.release(stacked_grads)
+                    if oracle_mse_training_step is not None:
+                        oracle_mse_training_step["threshold_used"] = float(
+                            release.threshold_used
+                        )
+                        oracle_mse_training_step["C_used"] = float(
+                            release.threshold_used
+                        )
+                        if not math.isclose(
+                            float(release.threshold_used),
+                            float(oracle_mse_training_step["selected_threshold"]),
+                            rel_tol=0.0,
+                            abs_tol=0.0,
+                        ):
+                            raise RuntimeError(
+                                "oracle-selected C was not used by the same-step release"
+                            )
                     noisy_mean_grad = release.update
                     self.privacy_tracker.step()
+                    if (
+                        release.signed_controller_step is not None
+                        and release.signed_controller_step.fallback
+                    ):
+                        logger.warning(
+                            "Signed SlaClip controller kept C_t at mechanism step %d: %s",
+                            int(self.state.global_step) + 1,
+                            release.signed_controller_step.fallback_reason,
+                        )
                 else:
                     if stacked_grads.shape[1] == 0:
                         noisy_mean_grad = torch.zeros(
@@ -1852,9 +2401,54 @@ class OurTrainer(Trainer):
                     self.state.global_step += 1
                     self.state.epoch = epoch + (step + 1) / steps_in_epoch
 
+                    oracle_mse_every_step_summary = None
+                    if oracle_mse_every_step_pending is not None:
+                        if release is None or oracle_mse_training_step is None:
+                            raise RuntimeError(
+                                "every-step shadow cannot be committed without the "
+                                "real same-step mechanism release"
+                            )
+                        if (
+                            int(oracle_mse_every_step_pending["state_step"]) + 1
+                            != int(self.state.global_step)
+                        ):
+                            raise RuntimeError(
+                                "every-step shadow state does not match committed update"
+                            )
+                        oracle_mse_every_step_summary = (
+                            self._oracle_every_step_writer_instance().append(
+                                oracle_mse_every_step_pending["report"],
+                                state_step=int(
+                                    oracle_mse_every_step_pending["state_step"]
+                                ),
+                                probe_batch_count=int(
+                                    oracle_mse_every_step_pending["probe_batch_count"]
+                                ),
+                                detail_tier="every_step_minimal",
+                                controller_c_mse=float(
+                                    oracle_mse_every_step_pending["controller_c_mse"]
+                                ),
+                                training_threshold_used=float(
+                                    release.threshold_used
+                                ),
+                                oracle_controller_enabled=True,
+                                probe_batches_sha256=str(
+                                    oracle_mse_every_step_pending[
+                                        "probe_batches_sha256"
+                                    ]
+                                ),
+                                raw_scalar_coefficients=(
+                                    oracle_mse_every_step_pending[
+                                        "raw_scalar_coefficients"
+                                    ].tolist()
+                                ),
+                            )
+                        )
+
                     event = {
                         "event_type": "training_mechanism_release",
                         "step": int(self.state.global_step),
+                        "epoch": float(self.state.epoch),
                         "max_steps": int(self.state.max_steps),
                         "method": self.args.method,
                         "num_directions": int(self.args.n),
@@ -1866,12 +2460,45 @@ class OurTrainer(Trainer):
                         ),
                         "pair_id": os.environ.get("DPAGGZO_PAIR_ID"),
                         "run_id": os.environ.get("DPAGGZO_RUN_ID"),
-                        "model_update_mechanism_accounted": release is not None,
+                        "model_update_mechanism_accounted": (
+                            release is not None
+                            and not self.args.oracle_mse_training_controller
+                        ),
+                        "nominal_accountant_update_recorded": release is not None,
+                        "accountant_is_privacy_guarantee": (
+                            release is not None
+                            and not self.args.oracle_mse_training_controller
+                        ),
+                        "oracle_mse_training_controller_enabled": bool(
+                            self.args.oracle_mse_training_controller
+                        ),
+                        "oracle_mse_every_step_enabled": bool(
+                            self.args.oracle_mse_every_step_enabled
+                        ),
+                        "oracle_mse_every_step_state_recorded": bool(
+                            oracle_mse_every_step_summary is not None
+                        ),
+                        "oracle_mse_every_step_missing_reason": (
+                            "empty_poisson_batch_has_no_realized_batch_oracle"
+                            if self.args.oracle_mse_every_step_enabled and empty_batch
+                            else None
+                        ),
+                        "oracle_mse_every_step_compact_jsonl": (
+                            "oracle_mse_every_step.jsonl"
+                            if self.args.oracle_mse_every_step_enabled
+                            else None
+                        ),
+                        "oracle_mse_every_step_owner_full_jsonl": (
+                            "oracle_mse_every_step_owner_full.jsonl"
+                            if self.args.oracle_mse_every_step_enabled
+                            else None
+                        ),
                         "contains_non_private_data": (
                             self.args.logging_mode == "diagnostic_non_private"
                         ),
                         "training_event_artifact_claim_eligible": (
                             release is not None
+                            and not self.args.oracle_mse_training_controller
                             and self.args.privacy_rng_mode == "system"
                             and self.args.logging_mode == "dp_safe"
                         ),
@@ -1888,13 +2515,20 @@ class OurTrainer(Trainer):
                                 ),
                                 "epsilon": float(self.privacy_tracker.epsilon()),
                                 "epsilon_semantics": (
-                                    "cumulative_per_arm_through_mechanism_step"
+                                    "nominal_counter_only_non_private_oracle_controller"
+                                    if self.args.oracle_mse_training_controller
+                                    else "cumulative_per_arm_through_mechanism_step"
                                 ),
                                 "accountant_scope": (
-                                    "per_arm_training_update_and_slack_releases"
+                                    "nominal_only_not_a_privacy_guarantee"
+                                    if self.args.oracle_mse_training_controller
+                                    else "per_arm_training_update_and_slack_releases"
                                 ),
                                 "delta": float(self.args.dp_delta),
                                 "sample_rate": float(self.args.dp_sample_rate),
+                                "accountant": self.args.accountant,
+                                "adjacency": self.args.adjacency,
+                                "privacy_accountant_updates_this_step": 1,
                                 "expected_batch_size": float(
                                     self.dp_mechanism.expected_batch_size
                                 ),
@@ -1909,6 +2543,10 @@ class OurTrainer(Trainer):
                             event["approx_unclipped_fraction"] = float(
                                 slack_indicator[0].item()
                             )
+                    if oracle_mse_training_step is not None:
+                        event["oracle_mse_training_non_private"] = (
+                            oracle_mse_training_step
+                        )
 
                     if self.args.logging_mode == "diagnostic_non_private":
                         event["diagnostic_schema_version"] = 1
@@ -1944,6 +2582,23 @@ class OurTrainer(Trainer):
                                 else release.slack_indicator
                             ),
                         )
+                        if (
+                            release is not None
+                            and self.dp_mechanism.signed_slaclip.oracle_debug
+                        ):
+                            event["signed_slaclip_oracle_non_private"] = (
+                                signed_oracle_diagnostics(
+                                    stacked_grads[0],
+                                    release.signed_cdf,
+                                    release.signed_controller_step,
+                                    self.dp_mechanism.signed_slaclip,
+                                    current_threshold=release.threshold_used,
+                                    expected_batch_size=(
+                                        self.dp_mechanism.expected_batch_size
+                                    ),
+                                    noise_multiplier=self.dp_mechanism.noise_multiplier,
+                                )
+                            )
                         event["clip_threshold_at_lower_bound"] = bool(
                             release is not None
                             and math.isclose(

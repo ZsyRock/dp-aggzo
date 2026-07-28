@@ -27,14 +27,45 @@ from write_oracle_mse_manifest import (
 )
 
 
-PROFILE = "opt1.3b-squad-k1-realized-b-loss-alignment-v1"
+PROFILE = "opt1.3b-squad-k1-same-step-oracle-mse-loss-alignment-v3"
 CLASSIFICATION = "analysis_only_contains_exact_private_training_statistics"
 TRAJECTORY_COUNT = 12
-SHADOW_STEPS = [0, 100, 500, 900, 999]
+EVERY_STEP_COUNT = 1000
+SHADOW_STEPS = [
+    0,
+    1,
+    2,
+    5,
+    10,
+    20,
+    50,
+    100,
+    200,
+    300,
+    400,
+    500,
+    600,
+    700,
+    800,
+    900,
+    999,
+]
 EXPECTED_SNAPSHOTS = [
     "state-step-000000-initial",
+    "state-step-000001-early",
+    "state-step-000002-early",
+    "state-step-000005-early",
+    "state-step-000010-early",
+    "state-step-000020-early",
+    "state-step-000050-early",
     "state-step-000100-early",
+    "state-step-000200-early",
+    "state-step-000300-middle",
+    "state-step-000400-middle",
     "state-step-000500-middle",
+    "state-step-000600-middle",
+    "state-step-000700-late",
+    "state-step-000800-late",
     "state-step-000900-late",
     "state-step-000999-late",
 ]
@@ -88,11 +119,11 @@ def _compact_inventory(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def build_payload(repo: Path, opt_model: Path, squad: Path) -> dict[str, Any]:
-    lane_count = int(os.environ.get("ALIGN_LANE_COUNT", "1"))
-    if lane_count not in {1, 2}:
-        raise ValueError("ALIGN_LANE_COUNT must be 1 or 2")
+    lane_count = int(os.environ.get("ALIGN_LANE_COUNT", "2"))
+    if lane_count != 2:
+        raise ValueError("ALIGN_LANE_COUNT must be exactly 2")
     time_limit = os.environ.get("ALIGN_TIME_LIMIT", "12:00:00")
-    memory = os.environ.get("ALIGN_MEMORY", f"{96 * lane_count}G")
+    memory = os.environ.get("ALIGN_MEMORY", "192G")
     hashes = checkout_hashes(repo)
     opt_inventory = asset_inventory(opt_model)
     squad_inventory = asset_inventory(squad)
@@ -102,8 +133,9 @@ def build_payload(repo: Path, opt_model: Path, squad: Path) -> dict[str, Any]:
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "artifact_classification": CLASSIFICATION,
         "warning": (
-            "Owner-only non-private diagnostic containing exact signed training "
-            "coefficients and counterfactual losses."
+            "Owner-only NON-PRIVATE diagnostic. Every same-step clipping threshold "
+            "is selected from exact current-batch coefficients; the nominal privacy "
+            "accountant is not a DP guarantee for these trajectories."
         ),
         "repository": {
             "path": str(repo),
@@ -146,7 +178,11 @@ def build_payload(repo: Path, opt_model: Path, squad: Path) -> dict[str, Any]:
             "delta": 1e-5,
             "poisson_sample_rate": 0.064,
             "expected_batch_size": 64.0,
-            "training_clip_threshold": 200.0,
+            "initial_clip_threshold": 200.0,
+            "training_clip_threshold_policy": (
+                "same-step exact realized-batch coefficient-MSE minimizer"
+            ),
+            "oracle_threshold_search_min": 1e-8,
             "learning_rate": 2e-6,
             "zo_eps": 1e-3,
             "max_steps": 1000,
@@ -154,14 +190,16 @@ def build_payload(repo: Path, opt_model: Path, squad: Path) -> dict[str, Any]:
             "model_and_data_seed": 0,
             "privacy_rng_mode": "reproducible_non_private",
             "logging_mode": "diagnostic_non_private",
+            "privacy_claim": "invalidated_by_current_batch_data_dependent_threshold",
+            "accountant_semantics": "nominal_counter_only_not_a_privacy_guarantee",
             "trajectory_count": TRAJECTORY_COUNT,
             "trajectory_seed_table": _seed_table(),
         },
         "preregistration": {
             "question": (
-                "Does the exact coefficient-MSE threshold maximize, or at least "
-                "reliably improve, the probability and magnitude of one-step "
-                "public-probe loss decrease relative to other thresholds?"
+                "Along a training trajectory actually advanced by the exact "
+                "current-batch realized-B C_MSE at every step, does lower coefficient "
+                "MSE align with lower one-step public-probe loss across five C arms?"
             ),
             "primary_non_dp_target": (
                 "ordinary MeZO coefficient sum(a_i)/realized_batch_size"
@@ -170,25 +208,93 @@ def build_payload(repo: Path, opt_model: Path, squad: Path) -> dict[str, Any]:
                 "DP mechanism normalization sum(a_i)/expected_batch_size"
             ),
             "threshold_ratios_to_selected_c_mse": [0.25, 0.5, 1.0, 1.5, 2.0],
-            "shadow_state_steps": SHADOW_STEPS,
-            "noise_pairs_per_state": 8,
+            "oracle_threshold_search_min": 1e-8,
+            "oracle_threshold_search_max": None,
+            "actual_training_controller": {
+                "enabled_at_every_nonempty_optimizer_step": True,
+                "selection_time": "before_the_real_release_of_the_same_batch_and_direction",
+                "selected_threshold": "exact_realized_batch_C_MSE",
+                "empty_poisson_batch_rule": "retain_previous_threshold_and_log_fallback",
+                "private_status": "NON_PRIVATE",
+            },
+            "every_step_shadow": {
+                "state_steps": "all_integer_states_0_through_999",
+                "state_count": EVERY_STEP_COUNT,
+                "noise_pairs_per_state": 2,
+                "probe_batches_per_state": 1,
+                "probe_selection": "deterministic_rotation_over_four_cached_public_probes",
+                "persistence": "owner_only_compact_and_full_JSONL",
+            },
+            "strong_validation_state_steps": SHADOW_STEPS,
+            "strong_noise_pairs_per_state": 16,
             "noise_design": (
-                "common-random-number Gaussian draws with 8 antithetic +/- pairs"
+                "common-random-number antithetic +/- Gaussian pairs, independent "
+                "from the real mechanism noise stream"
             ),
-            "fixed_public_probe_batches": 4,
+            "strong_fixed_public_probe_batches": 4,
             "public_probe_eval_batch_size": 32,
-            "independent_population_unit": "trajectory seed",
+            "independent_population_unit": "randomized training trajectory",
+            "trajectory_reduction_rule": (
+                "average all dependent step summaries equally within "
+                "each trajectory; only the resulting one-row-per-trajectory values "
+                "enter population-level summaries and inference"
+            ),
             "nested_non_independent_units": [
-                "five checkpoints within trajectory",
-                "eight antithetic noise pairs within checkpoint",
-                "four fixed public-probe batches",
+                "one thousand optimizer states within trajectory",
+                "antithetic noise pairs within state",
+                "public-probe batches within state",
             ],
             "primary_estimands": [
+                "trajectory-level expected-loss Spearman between theory MSE and one-step loss",
+                "trajectory-level expected-loss lower-MSE/lower-loss concordance",
+                "trajectory-level fractional winner share for C_MSE and every relative candidate",
+                "trajectory-level expected-loss regret of C_MSE to the best candidate",
                 "trajectory-level equal-state mean loss delta: C_MSE minus each other arm",
                 "trajectory-level actual-draw probability C_MSE is the lowest-loss arm",
                 "trajectory-level actual-draw probability each arm decreases loss versus decay-only",
                 "actual-draw mean absolute and squared loss distance to non-DP MeZO",
             ],
+            "degenerate_rank_state_rule": (
+                "If a frozen state has no rank variation needed to define Spearman "
+                "or concordance, record that state's affected rank statistic as NA "
+                "and continue the trajectory and experiment. Never manufacture a "
+                "zero correlation, and never treat nested states as replacement "
+                "independent observations."
+            ),
+            "preregistered_evidence_criteria": {
+                "primary_positive_order_association": (
+                    "Use one equal-state summary per trajectory. Positive alignment "
+                    "requires the trajectory-level mean expected-loss Spearman to be "
+                    "> 0 and the trajectory-level mean lower-MSE/lower-loss "
+                    "concordance to be > 0.5. Call the association statistically "
+                    "resolved only when the corresponding 95% confidence intervals "
+                    "also exclude 0 and 0.5 in the favorable direction. NA states do "
+                    "not enter their affected rank summary."
+                ),
+                "c_mse_winner_frequency": (
+                    "Report the trajectory-level equal-state frequency with which "
+                    "C_MSE is a pair-average expected-loss winner or tied winner, "
+                    "the fractional winner share for C_MSE and every relative "
+                    "candidate, and C_MSE expected-loss regret to the best candidate; "
+                    "also report its actual-draw best-or-tied probability. Zero "
+                    "regret is favorable. Do not count states, probes, draws, or "
+                    "antithetic pairs as independent population replicates."
+                ),
+                "relative_candidates_and_regret": (
+                    "For each preregistered relative threshold 0.25C_MSE, 0.5C_MSE, "
+                    "1.5C_MSE, and 2C_MSE, report the trajectory-level pair-average "
+                    "expected-loss delta C_MSE minus comparator and the corresponding "
+                    "loss regret and actual-draw win probabilities. Negative expected-"
+                    "loss delta/regret and positive net win probability favor C_MSE."
+                ),
+                "decision_rule": (
+                    "Treat coefficient MSE as an empirically useful local utility "
+                    "surrogate only when the two primary order metrics are favorable "
+                    "and the winner-frequency and relative-candidate regret results "
+                    "are directionally coherent. Mixed results are reported as mixed, "
+                    "not converted into a universal theorem."
+                ),
+            },
             "probability_estimation_rule": (
                 "compute each event separately on the +/- Gaussian draws, average "
                 "the two indicators within each antithetic pair, then use the "
@@ -200,7 +306,7 @@ def build_payload(repo: Path, opt_model: Path, squad: Path) -> dict[str, Any]:
                 "claim for this setup; it cannot prove a universal loss theorem."
             ),
             "snapshot_mode": (
-                "analysis-only states omit model weights; the standard final "
+                "seventeen strong analysis-only states omit model weights; the standard final "
                 "Trainer checkpoint set preserves the selected best/last model"
             ),
         },
@@ -211,7 +317,7 @@ def build_payload(repo: Path, opt_model: Path, squad: Path) -> dict[str, Any]:
             "tasks": lane_count,
             "gpus": lane_count,
             "gpu_type": "H200",
-            "partitions": ["quad_h200", "dual_h200"],
+            "partitions": ["quad_h200"],
             "cpus_per_task": 8,
             "memory": memory,
             "time_limit": time_limit,
@@ -275,13 +381,35 @@ def _get(payload: Mapping[str, Any], dotted_name: str) -> Any:
     return value
 
 
+def _validate_every_step_stream(path: Path) -> list[int]:
+    """Validate an owner-only JSONL stream without loading raw payloads at once."""
+
+    steps = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                step = int(record["state_step"])
+            except Exception as exc:
+                raise ValueError(f"invalid JSONL record {path}:{line_number}") from exc
+            steps.append(step)
+    if steps != list(range(EVERY_STEP_COUNT)):
+        raise ValueError(
+            f"{path} does not contain exactly optimizer states 0..{EVERY_STEP_COUNT - 1}"
+        )
+    return steps
+
+
 def finalize(
     repo: Path,
     output_root: Path,
     *,
     smoke_exit_code: int,
     lanes_exit_code: int,
-    analysis_exit_code: int,
+    every_analysis_exit_code: int,
+    strong_analysis_exit_code: int,
 ) -> int:
     payload = _load(output_root)
     if str(repo) not in sys.path:
@@ -292,7 +420,8 @@ def finalize(
     for name, code in (
         ("preflight", smoke_exit_code),
         ("trajectory lanes", lanes_exit_code),
-        ("aggregate analysis", analysis_exit_code),
+        ("every-step aggregate analysis", every_analysis_exit_code),
+        ("strong-state aggregate analysis", strong_analysis_exit_code),
     ):
         if code != 0:
             failures.append(f"{name} exited with code {code}")
@@ -303,7 +432,10 @@ def finalize(
         run_root = output_root / f"trajectory-{trajectory_id:02d}"
         required = [
             run_root / "final_metrics.json",
-            run_root / "oracle_loss_alignment_summary.json",
+            run_root / "oracle_loss_alignment_strong_summary.json",
+            run_root / "oracle_mse_every_step_summary.json",
+            run_root / "model_output" / "oracle_mse_every_step.jsonl",
+            run_root / "model_output" / "oracle_mse_every_step_owner_full.jsonl",
         ]
         missing = [str(path) for path in required if not path.is_file()]
         checkpoint_weights = [
@@ -323,6 +455,34 @@ def finalize(
             )
             continue
         trajectory_ok = True
+        compact_stream = run_root / "model_output" / "oracle_mse_every_step.jsonl"
+        full_stream = (
+            run_root / "model_output" / "oracle_mse_every_step_owner_full.jsonl"
+        )
+        try:
+            compact_steps = _validate_every_step_stream(compact_stream)
+            full_steps = _validate_every_step_stream(full_stream)
+            if compact_steps != full_steps:
+                raise ValueError("compact and full every-step state indexes differ")
+            every_summary = json.loads(
+                (run_root / "oracle_mse_every_step_summary.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            audit = every_summary["oracle_controller_audit"]
+            if (
+                int(every_summary["state_count"]) != EVERY_STEP_COUNT
+                or int(audit["enabled_state_count"]) != EVERY_STEP_COUNT
+                or int(audit["target_matched_state_count"]) != EVERY_STEP_COUNT
+                or not bool(audit["all_enabled_states_matched"])
+            ):
+                raise ValueError("every-step same-release oracle-controller audit failed")
+        except Exception as exc:
+            failures.append(
+                f"trajectory {trajectory_id} every-step stream: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            trajectory_ok = False
         for snapshot_name in EXPECTED_SNAPSHOTS:
             snapshot = run_root / "model_output" / "oracle_checkpoints" / snapshot_name
             try:
@@ -338,9 +498,12 @@ def finalize(
         if trajectory_ok:
             completed_trajectories += 1
 
-    aggregate = output_root / "aggregate_loss_alignment.json"
-    if not aggregate.is_file():
-        failures.append("missing aggregate_loss_alignment.json")
+    for aggregate_name in (
+        "aggregate_oracle_mse_every_step.json",
+        "aggregate_strong_loss_alignment.json",
+    ):
+        if not (output_root / aggregate_name).is_file():
+            failures.append(f"missing {aggregate_name}")
     completion = {
         "schema_version": 1,
         "profile": PROFILE,
@@ -350,11 +513,13 @@ def finalize(
         "source_tree_sha256": payload["repository"]["checkout_tree_sha256"],
         "preflight_exit_code": smoke_exit_code,
         "trajectory_lanes_exit_code": lanes_exit_code,
-        "aggregate_analysis_exit_code": analysis_exit_code,
+        "every_step_aggregate_analysis_exit_code": every_analysis_exit_code,
+        "strong_state_aggregate_analysis_exit_code": strong_analysis_exit_code,
         "expected_trajectory_count": TRAJECTORY_COUNT,
         "completed_trajectory_count": completed_trajectories,
         "expected_shadow_snapshot_count": TRAJECTORY_COUNT * len(EXPECTED_SNAPSHOTS),
         "verified_shadow_snapshot_count": verified_snapshots,
+        "expected_every_step_record_count": TRAJECTORY_COUNT * EVERY_STEP_COUNT,
         "failures": failures,
         "overall_success": not failures,
     }
@@ -375,7 +540,8 @@ def main() -> int:
     parser.add_argument("--get-seed", nargs=2, metavar=("TRAJECTORY_ID", "DOMAIN"))
     parser.add_argument("--smoke-exit-code", type=int, default=0)
     parser.add_argument("--lanes-exit-code", type=int, default=0)
-    parser.add_argument("--analysis-exit-code", type=int, default=0)
+    parser.add_argument("--every-analysis-exit-code", type=int, default=0)
+    parser.add_argument("--strong-analysis-exit-code", type=int, default=0)
     args = parser.parse_args()
 
     output_root = args.output_root.resolve()
@@ -405,7 +571,8 @@ def main() -> int:
             output_root,
             smoke_exit_code=args.smoke_exit_code,
             lanes_exit_code=args.lanes_exit_code,
-            analysis_exit_code=args.analysis_exit_code,
+            every_analysis_exit_code=args.every_analysis_exit_code,
+            strong_analysis_exit_code=args.strong_analysis_exit_code,
         )
     if args.opt_model is None or args.squad is None:
         parser.error("--opt-model and --squad are required when creating")

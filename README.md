@@ -91,6 +91,23 @@ using one arm's epsilon and delta. Basic sequential composition gives the
 conservative sum of arm epsilons and deltas, while a joint RDP analysis may give
 a tighter bound.
 
+### Signed SlaClip and MSE-based threshold control
+
+Scalar DP-ZO (`n = 1`) also supports an explicit signed-SlaClip variant inside
+the existing `slaclip` arm. It jointly releases the original model-update
+coordinate and two mutually exclusive signed slack blocks, reconstructs a
+private signed bin-averaged CDF, and can select the next threshold with a
+tail-bound robust MSE controller. The per-example extended vector retains the
+same L2 bound, so this remains one joint Gaussian release and one accountant
+step; only the original scalar coordinate updates the model.
+
+The release cannot determine mean excess beyond the current clipping window.
+Adaptive runs must supply explicit positive and negative tail mean-excess
+bounds, normally calibrated from public data. The full construction,
+normalization, privacy argument, controller semantics, limitations, runnable
+commands, and oracle boundary are documented in
+[`docs/SIGNED_SLACLIP_MSE_CONTROLLER.md`](docs/SIGNED_SLACLIP_MSE_CONTROLLER.md).
+
 ## Installation
 
 The pinned environment targets Python 3.9.18, PyTorch 2.4.0 with CUDA 12.1,

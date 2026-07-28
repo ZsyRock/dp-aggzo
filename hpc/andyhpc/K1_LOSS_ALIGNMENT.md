@@ -1,58 +1,88 @@
-# K=1 coefficient-MSE versus loss experiment
+# K=1 same-step oracle-MSE/loss experiment (v3)
 
-This owner-only experiment tests a narrower claim than final training utility:
-at frozen states from independent DP-ZO trajectories, does the exact
-coefficient-MSE threshold also make a one-step public-probe loss decrease more
-likely or larger than `0.25C*`, `0.5C*`, `1.5C*`, and `2C*`?
+This owner-only experiment follows twelve independent K=1 DP-ZO trajectories.
+At every non-empty optimizer step it computes the exact realized-batch
+coefficient-MSE minimizer from the current raw per-example scales and uses that
+threshold for the real noisy update of the same batch and public direction.
+This is the requested “God's-eye” controller, not a private training method.
 
-The primary non-DP target is ordinary MeZO's `sum(a_i)/B`, where `B` is the
-realized Poisson batch size. The report separately retains the DP mechanism's
-`sum(a_i)/B0` reference. These two objectives must not be described as the
-same threshold.
+The nominal RDP counter still advances once per mechanism step for audit
+continuity, but it is **not a privacy guarantee**: the current private batch is
+used to choose the current release threshold without an additional private
+mechanism.
 
-## What is and is not implied by coefficient MSE
+## Per-step comparison
 
-Let `u` be the selected non-DP coefficient, `u_C_tilde` the clipped/noisy
-release, `e_C = u_C_tilde-u`, and `z` the one public direction. For `K=1`,
+Before committing each of the 1,000 updates, the frozen state compares
 
-`E ||Delta_C-Delta_nonDP||^2 = learning_rate^2 * ||z||^2 * E[e_C^2]`.
+`0.25 C_MSE, 0.5 C_MSE, C_MSE, 1.5 C_MSE, 2 C_MSE`.
 
-Thus the exact `C_MSE` also exactly minimizes expected squared parameter-update
-distance. If the public-probe loss is locally `G`-Lipschitz and the non-DP step
-has positive decrease margin `m`, Markov's inequality gives
+The lightweight tier uses two antithetic Gaussian-noise pairs and one public
+probe batch per step. The probe deterministically rotates over four cached
+public probes. Compact and full owner-only JSONL streams retain all steps
+`0..999`, including the exact coefficient MSE decomposition, pair-mean losses,
+winner, Spearman rank association, lower-MSE/lower-loss concordance, regret,
+and an audit that the same-step mechanism really used `C_MSE`.
 
-`P(loss_C >= loss_before) <= G^2 * E||Delta_C-Delta_nonDP||^2 / m^2`.
+Seventeen preregistered states receive a stronger check:
 
-Therefore `C_MSE` maximizes this distribution-free *lower bound* on the
-probability that a decrease survives. It does not generally maximize the
-actual probability or amount of loss decrease: loss also depends on the
-orientation of the error, local gradient/curvature, and effective step size.
-The experiment below directly measures that missing empirical link rather than
-assuming it.
+`0,1,2,5,10,20,50,100,200,300,400,500,600,700,800,900,999`.
 
-The preregistered design uses 12 independent RNG trajectories, five states per
-trajectory, eight antithetic Gaussian-noise pairs per state, and four fixed
-public probe batches with evaluation batch size 32. The trajectory is the
-population-level independent unit; states and noise pairs are nested repeated
-measurements. All 12 trajectories run in one H200 Slurm allocation, after a
-one-update real-GPU preflight in that same allocation. One H200 is the default
-because it currently has an earlier scheduler reservation and the preregistered
-work fits the twelve-hour limit; `--gpus 2` enables two parallel lanes when that
-request has a better queue estimate.
+Those states use 16 antithetic pairs and all four fixed public probes and keep
+the existing verified analysis-only snapshot format. Counterfactual noise is
+domain-separated from the real mechanism noise.
 
-The official artifact gives `C=200`, `LR=2e-6` for its K=1 RoBERTa/MNLI
-baseline but does not disclose OPT/SQuAD K=1 hyperparameters. Those values are
-used here to control the K=1 update scale; this is an OPT loss-alignment study,
-not a claimed reproduction of an undocumented paper configuration.
+## Statistical interpretation
+
+The 1,000 steps in one trajectory are dependent repeated observations, not
+1,000 independent samples. Each trajectory is first reduced to one row. Only
+the resulting 12 rows enter population-level confidence intervals.
+
+Support for coefficient MSE as a local loss surrogate requires directionally
+coherent evidence:
+
+- positive within-step Spearman correlation between theoretical MSE and mean
+  one-step loss;
+- lower-MSE/lower-loss concordance above `0.5`;
+- frequent `C_MSE` wins or ties, low loss regret, and favorable comparisons to
+  each of the other four arms.
+
+The strong-state analysis independently checks the same quantities with much
+lower Monte Carlo noise. A mixed or negative result remains a mixed or
+negative result. Even a positive result is local evidence for this setup, not
+a theorem that coefficient MSE monotonically determines final F1 or accuracy.
+
+## Fixed execution profile
+
+One `quad_h200` allocation requests one node, two H200 GPUs, two Slurm tasks,
+eight CPUs per task, 192 GB host memory, and 12 hours. A real five-update
+oracle-controller/every-step preflight runs inside that allocation. If it
+passes, two lanes each run six trajectories, avoiding a second queue wait.
+
+Every submitted run creates an immutable Scratch source snapshot and manifest
+containing the complete Git-visible dirty tree hash, asset hashes, seed table,
+analysis contract, and resource contract. The finalizer requires:
+
+- 1,000 synchronized compact/full every-step records per trajectory;
+- all same-step controller target/use audits to match;
+- all 17 strong snapshots to verify;
+- a normal final Trainer checkpoint;
+- per-trajectory and 12-trajectory aggregate reports.
+
+Exact commands are:
 
 ```bash
 bash hpc/andyhpc/submit_k1_loss_alignment.sh --test-only
 bash hpc/andyhpc/submit_k1_loss_alignment.sh
-bash hpc/andyhpc/submit_k1_loss_alignment.sh --gpus 2
 ```
 
-The immutable Scratch run contains `submission_manifest.json`, a source
-snapshot, per-trajectory final metrics and light oracle reports,
-`aggregate_loss_alignment.json`, and `completion_status.json`. The light
-intermediate snapshots intentionally omit model weights; each trajectory's
-normal best/last Trainer checkpoint set is retained.
+The first command asks Slurm only for a placement estimate. The second creates
+the immutable snapshot and submits the single formal allocation.
+
+## Configuration provenance
+
+The official artifact identifies K=1 as DP-ZO and publishes `C=200` and
+`LR=2e-6` for its K=1 RoBERTa/MNLI baseline, but does not publish an OPT/SQuAD
+K=1 configuration. This controlled OPT-1.3B/SQuAD experiment uses those K=1
+update-scale values as the initial condition; it is a loss-alignment study, not
+a claimed reproduction of an undocumented paper configuration.
