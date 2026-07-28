@@ -28,6 +28,26 @@ COMPARISON_MULTIPLIERS: Tuple[float, ...] = (0.25, 0.5, 1.0, 1.5, 2.0)
 
 
 @dataclass(frozen=True)
+class ComparisonArm:
+    """One counterfactual clipping-threshold arm around ``C_MSE``.
+
+    ``source`` is either ``c_mse_multiplier`` or ``absolute_threshold``.
+    ``configured_value`` is respectively the configured multiplier or the
+    configured absolute threshold.  ``threshold_ratio`` is always the actual
+    numerical ratio to ``C_MSE`` and therefore varies by step for absolute
+    anchors.  Exactly one multiplier arm must equal one and is marked
+    ``is_c_mse``.
+    """
+
+    label: str
+    source: str
+    configured_value: float
+    threshold: float
+    threshold_ratio: float
+    is_c_mse: bool
+
+
+@dataclass(frozen=True)
 class MSEBreakdown:
     """Conditional coefficient-space MSE at one clipping threshold.
 
@@ -424,11 +444,107 @@ def realized_batch_oracle_step(
     )
 
 
-def comparison_thresholds(c_star: Real) -> Tuple[float, ...]:
-    """Return exactly ``(0.25, 0.5, 1, 1.5, 2) * c_star`` in that order."""
+def _comparison_multipliers(values: Sequence[Real]) -> Tuple[float, ...]:
+    if isinstance(values, (str, bytes)):
+        raise TypeError("comparison_multipliers must be a sequence of numbers")
+    result = tuple(
+        _finite_real("comparison multiplier", value) for value in values
+    )
+    if not result:
+        raise ValueError("comparison_multipliers must not be empty")
+    if any(value <= 0.0 for value in result):
+        raise ValueError("comparison multipliers must be positive")
+    if len(set(result)) != len(result):
+        raise ValueError("comparison multipliers must be unique")
+    if (
+        sum(
+            math.isclose(value, 1.0, rel_tol=0.0, abs_tol=1e-12)
+            for value in result
+        )
+        != 1
+    ):
+        raise ValueError("comparison multipliers must contain exactly one 1.0 arm")
+    return result
+
+
+def _absolute_comparison_thresholds(values: Sequence[Real]) -> Tuple[float, ...]:
+    if isinstance(values, (str, bytes)):
+        raise TypeError("absolute_thresholds must be a sequence of numbers")
+    result = tuple(
+        _threshold(value, name="absolute comparison threshold") for value in values
+    )
+    if any(value <= 0.0 for value in result):
+        raise ValueError("absolute comparison thresholds must be positive")
+    if len(set(result)) != len(result):
+        raise ValueError("absolute comparison thresholds must be unique")
+    return result
+
+
+def comparison_arms(
+    c_star: Real,
+    comparison_multipliers: Sequence[Real] = COMPARISON_MULTIPLIERS,
+    absolute_thresholds: Sequence[Real] = (),
+) -> Tuple[ComparisonArm, ...]:
+    """Build configurable relative arms plus optional absolute-C anchors.
+
+    Relative arms retain their configured order, followed by absolute anchors.
+    Arms deliberately are not clamped to the oracle search interval: callers
+    retain out-of-domain arms as explicitly censored diagnostics.  An exact
+    duplicate between a relative and absolute arm is retained and labelled so
+    the preregistered absolute training threshold is never silently removed.
+    """
 
     oracle = _threshold(c_star, name="c_star")
-    return tuple(multiplier * oracle for multiplier in COMPARISON_MULTIPLIERS)
+    multipliers = _comparison_multipliers(comparison_multipliers)
+    absolutes = _absolute_comparison_thresholds(absolute_thresholds)
+    if oracle == 0.0 and absolutes:
+        raise ValueError("absolute comparison anchors require positive c_star")
+    arms = [
+        ComparisonArm(
+            label=f"ratio:{multiplier:.17g}",
+            source="c_mse_multiplier",
+            configured_value=multiplier,
+            threshold=multiplier * oracle,
+            threshold_ratio=multiplier,
+            is_c_mse=math.isclose(
+                multiplier, 1.0, rel_tol=0.0, abs_tol=1e-12
+            ),
+        )
+        for multiplier in multipliers
+    ]
+    arms.extend(
+        ComparisonArm(
+            label=f"absolute:{threshold:.17g}",
+            source="absolute_threshold",
+            configured_value=threshold,
+            threshold=threshold,
+            threshold_ratio=threshold / oracle,
+            is_c_mse=False,
+        )
+        for threshold in absolutes
+    )
+    return tuple(arms)
+
+
+def comparison_thresholds(
+    c_star: Real,
+    comparison_multipliers: Sequence[Real] = COMPARISON_MULTIPLIERS,
+    absolute_thresholds: Sequence[Real] = (),
+) -> Tuple[float, ...]:
+    """Return configurable thresholds around ``c_star``.
+
+    With omitted optional arguments this is exactly the historical
+    ``(0.25, 0.5, 1, 1.5, 2) * c_star`` five-arm design.
+    """
+
+    return tuple(
+        arm.threshold
+        for arm in comparison_arms(
+            c_star,
+            comparison_multipliers=comparison_multipliers,
+            absolute_thresholds=absolute_thresholds,
+        )
+    )
 
 
 def antithetic_standard_noises(
@@ -544,12 +660,14 @@ def released_updates(
 
 __all__ = [
     "COMPARISON_MULTIPLIERS",
+    "ComparisonArm",
     "CommonRandomReleases",
     "MSEBreakdown",
     "MSEOracleResult",
     "antithetic_standard_noises",
     "clipped_aggregate",
     "coefficient_aggregate",
+    "comparison_arms",
     "comparison_thresholds",
     "exact_mse_threshold",
     "mse_breakdown",

@@ -334,22 +334,7 @@ class OurTrainer(Trainer):
             raise ValueError("oracle-MSE training coefficients must be finite")
 
         threshold_before = float(self.dp_mechanism.clip_threshold)
-        lower = max(
-            float(self.args.oracle_mse_c_min),
-            float(self.dp_mechanism.c_min),
-        )
-        observed_upper = float(
-            coefficients.detach().to(dtype=torch.float64).abs().max().item()
-        )
-        configured_upper = (
-            float(self.dp_mechanism.c_max)
-            if self.args.oracle_mse_c_max is None
-            else min(
-                float(self.args.oracle_mse_c_max),
-                float(self.dp_mechanism.c_max),
-            )
-        )
-        upper = max(lower, min(observed_upper, configured_upper))
+        lower, upper = self._oracle_mse_search_bounds(coefficients)
         step_result = realized_batch_oracle_step(
             coefficients,
             expected_batch_size=float(self.dp_mechanism.expected_batch_size),
@@ -409,6 +394,46 @@ class OurTrainer(Trainer):
                 self.dp_mechanism.non_private_oracle_override_count
             ),
         }
+
+    def _oracle_mse_search_bounds(
+        self, coefficients: torch.Tensor
+    ) -> Tuple[float, float]:
+        """Return the mechanism-compatible exact-oracle search interval.
+
+        This helper is side-effect free.  Both the same-step NON-PRIVATE
+        controller and a decoupled fixed-C every-step shadow use it, ensuring
+        that diagnostic ``C_MSE`` values have identical search semantics.  In
+        particular, invoking it never installs a threshold in the real
+        mechanism.
+        """
+
+        if self.dp_mechanism is None:
+            raise RuntimeError("oracle-MSE search requires a mechanism")
+        if coefficients.ndim != 2 or coefficients.shape[0] != 1:
+            raise ValueError(
+                "oracle-MSE search requires coefficients with shape [1, B]"
+            )
+        if coefficients.shape[1] <= 0:
+            raise ValueError("oracle-MSE search requires a nonempty batch")
+        if not bool(torch.isfinite(coefficients).all().item()):
+            raise ValueError("oracle-MSE search coefficients must be finite")
+
+        lower = max(
+            float(self.args.oracle_mse_c_min),
+            float(self.dp_mechanism.c_min),
+        )
+        observed_upper = float(
+            coefficients.detach().to(dtype=torch.float64).abs().max().item()
+        )
+        configured_upper = (
+            float(self.dp_mechanism.c_max)
+            if self.args.oracle_mse_c_max is None
+            else min(
+                float(self.args.oracle_mse_c_max),
+                float(self.dp_mechanism.c_max),
+            )
+        )
+        return lower, max(lower, min(observed_upper, configured_upper))
 
     @staticmethod
     def _oracle_stage_label(state_step: int, max_steps: int) -> str:
@@ -510,7 +535,14 @@ class OurTrainer(Trainer):
     def _oracle_every_step_probe_subset(
         self, state_step: int
     ) -> Tuple[List[Dict[str, Any]], List[int]]:
-        """Select a deterministic rotating subset of the cached probe pool."""
+        """Select a deterministic subset of the cached public-probe pool.
+
+        ``rotating`` preserves the original design.  ``fixed_prefix`` evaluates
+        the same leading probe batches at every state, so absolute loss values
+        form a directly comparable time series rather than interleaved curves.
+        All threshold arms and non-DP references within one state always share
+        exactly the same selected probe subset.
+        """
 
         pool = self._oracle_probe_batches()
         requested = int(self.args.oracle_mse_every_step_probe_batches)
@@ -519,8 +551,18 @@ class OurTrainer(Trainer):
                 "every-step probe subset must be nonempty and no larger than "
                 "the cached oracle_mse_probe_batches pool"
             )
-        start = int(state_step) % len(pool)
-        indices = [(start + offset) % len(pool) for offset in range(requested)]
+        policy = str(
+            getattr(self.args, "oracle_mse_every_step_probe_policy", "rotating")
+        )
+        if policy == "fixed_prefix":
+            indices = list(range(requested))
+        elif policy == "rotating":
+            start = int(state_step) % len(pool)
+            indices = [(start + offset) % len(pool) for offset in range(requested)]
+        else:
+            raise RuntimeError(
+                "oracle_mse_every_step_probe_policy must be rotating or fixed_prefix"
+            )
         return [pool[index] for index in indices], indices
 
     def _oracle_every_step_writer_instance(self) -> EveryStepShadowWriter:
@@ -529,6 +571,40 @@ class OurTrainer(Trainer):
             writer = EveryStepShadowWriter(Path(self.args.output_dir))
             self._oracle_every_step_writer = writer
         return writer
+
+    def _oracle_mse_comparison_grid(
+        self, *, every_step: bool = False
+    ) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+        """Return validated relative arms and absolute-C anchors."""
+
+        def values(name: str) -> Tuple[float, ...]:
+            default = (
+                "0.25,0.5,1,1.5,2"
+                if name == "oracle_mse_comparison_multipliers"
+                else ""
+            )
+            raw = str(getattr(self.args, name, default))
+            return tuple(
+                float(token.strip())
+                for token in raw.split(",")
+                if token.strip()
+            )
+
+        shared = (
+            values("oracle_mse_comparison_multipliers"),
+            values("oracle_mse_absolute_thresholds"),
+        )
+        if not every_step:
+            return shared
+        every_multipliers = values(
+            "oracle_mse_every_step_comparison_multipliers"
+        )
+        if not every_multipliers:
+            return shared
+        return (
+            every_multipliers,
+            values("oracle_mse_every_step_absolute_thresholds"),
+        )
 
     @staticmethod
     def _oracle_capture_global_rng() -> Dict[str, Any]:
@@ -674,18 +750,20 @@ class OurTrainer(Trainer):
         model: nn.Module,
         coefficients: torch.Tensor,
         random_seeds: Sequence[int],
-        controller_step: Mapping[str, Any],
+        controller_step: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Run the lightweight five-arm shadow at one pre-release state.
+        """Run the configurable multi-arm shadow at one pre-release state.
 
-        The real NON-PRIVATE controller has already installed its same-step
-        threshold when this method is called.  This method independently
-        recomputes the exact realized-batch oracle through
+        If the real NON-PRIVATE controller is enabled, it has already installed
+        its same-step threshold when this method is called.  Otherwise the
+        actual mechanism threshold is left untouched and ``C_MSE`` is a pure
+        diagnostic.  This method independently recomputes the exact
+        realized-batch oracle through
         :func:`run_shadow_loss_experiment`, uses a domain-separated local
-        antithetic-noise stream, and evaluates only a rotating subset of the
-        cached public probes.  Model parameters, global RNG streams, the real
-        mechanism, the accountant, and ``TrainerState.global_step`` are
-        restored exactly before returning.
+        antithetic-noise stream, and evaluates the configured deterministic
+        subset of cached public probes.  Model parameters, global RNG streams,
+        the real mechanism, the accountant, and ``TrainerState.global_step``
+        are restored exactly before returning.
         """
 
         state_step = int(self.state.global_step)
@@ -708,6 +786,9 @@ class OurTrainer(Trainer):
         ]
         probe_batches, probe_indices = self._oracle_every_step_probe_subset(state_step)
         probe_batches_sha256 = self._oracle_object_sha256(probe_batches)
+        probe_policy = str(
+            getattr(self.args, "oracle_mse_every_step_probe_policy", "rotating")
+        )
         learning_rate = float(self._get_learning_rate())
         seed_domain = "oracle-mse-every-step-antithetic-v1"
         seed_digest = hashlib.blake2b(
@@ -769,6 +850,18 @@ class OurTrainer(Trainer):
                 apply_weight_decay=True,
             )
 
+        search_lower, search_upper = (
+            self._oracle_mse_search_bounds(coefficients)
+            if controller_step is None
+            else (
+                float(controller_step["search_lower"]),
+                float(controller_step["search_upper"]),
+            )
+        )
+        comparison_multipliers, absolute_thresholds = (
+            self._oracle_mse_comparison_grid(every_step=True)
+        )
+
         try:
             shadow = run_shadow_loss_experiment(
                 coefficients,
@@ -780,8 +873,10 @@ class OurTrainer(Trainer):
                 reference_loss_callback=reference_loss,
                 decay_only_loss_callback=decay_only_loss,
                 primary_reference="realized_batch_size",
-                c_min=float(controller_step["search_lower"]),
-                c_max=float(controller_step["search_upper"]),
+                c_min=search_lower,
+                c_max=search_upper,
+                comparison_multipliers=comparison_multipliers,
+                absolute_thresholds=absolute_thresholds,
             )
             if reference_call_index != 3:
                 raise RuntimeError(
@@ -800,6 +895,7 @@ class OurTrainer(Trainer):
                 "weight_decay": float(self.args.weight_decay),
                 "probe_pool_batch_count": int(self.args.oracle_mse_probe_batches),
                 "probe_subset_indices": probe_indices,
+                "probe_selection_policy": probe_policy,
                 "probe_batches_sha256": probe_batches_sha256,
                 "noise_seed_domain": seed_domain,
                 "noise_seed": noise_seed,
@@ -812,8 +908,12 @@ class OurTrainer(Trainer):
             independent_c_mse = float(
                 report["oracle"]["comparison_primary"]["threshold"]
             )
-            controller_c_mse = float(controller_step["selected_threshold"])
-            if not math.isclose(
+            controller_c_mse = (
+                None
+                if controller_step is None
+                else float(controller_step["selected_threshold"])
+            )
+            if controller_c_mse is not None and not math.isclose(
                 independent_c_mse,
                 controller_c_mse,
                 rel_tol=1e-11,
@@ -829,6 +929,7 @@ class OurTrainer(Trainer):
                 "probe_batch_count": len(probe_batches),
                 "probe_batches_sha256": probe_batches_sha256,
                 "controller_c_mse": controller_c_mse,
+                "diagnostic_c_mse": independent_c_mse,
                 "noise_seed": noise_seed,
                 # Owner-only full JSONL stores these exact raw coefficients so
                 # every C/MSE curve can be independently reconstructed later.
@@ -1105,6 +1206,9 @@ class OurTrainer(Trainer):
                 random_seeds,
             )
 
+        comparison_multipliers, absolute_thresholds = (
+            self._oracle_mse_comparison_grid()
+        )
         try:
             shadow = run_shadow_loss_experiment(
                 coefficients,
@@ -1129,6 +1233,8 @@ class OurTrainer(Trainer):
                     if self.args.oracle_mse_c_max is None
                     else float(self.args.oracle_mse_c_max)
                 ),
+                comparison_multipliers=comparison_multipliers,
+                absolute_thresholds=absolute_thresholds,
             )
             if reference_call_index != 3:
                 raise RuntimeError("oracle shadow reference callback contract changed")
@@ -1223,7 +1329,8 @@ class OurTrainer(Trainer):
                             "Does the exact coefficient-MSE oracle also minimize "
                             "conditional one-step public-probe loss?"
                         ),
-                        "five_threshold_ratios": [0.25, 0.5, 1.0, 1.5, 2.0],
+                        "threshold_multipliers": list(comparison_multipliers),
+                        "absolute_thresholds": list(absolute_thresholds),
                         "primary_mse_reference": str(
                             getattr(
                                 self.args,
@@ -1583,8 +1690,16 @@ class OurTrainer(Trainer):
                 "probe_batches_per_state": int(
                     self.args.oracle_mse_every_step_probe_batches
                 ),
+                "probe_selection_policy": str(
+                    self.args.oracle_mse_every_step_probe_policy
+                ),
                 "cached_probe_pool_batches": int(self.args.oracle_mse_probe_batches),
-                "five_threshold_ratios": [0.25, 0.5, 1.0, 1.5, 2.0],
+                "threshold_multipliers": list(
+                    self._oracle_mse_comparison_grid(every_step=True)[0]
+                ),
+                "absolute_thresholds": list(
+                    self._oracle_mse_comparison_grid(every_step=True)[1]
+                ),
                 "compact_jsonl": "oracle_mse_every_step.jsonl",
                 "owner_full_jsonl": "oracle_mse_every_step_owner_full.jsonl",
                 "raw_coefficients_only_in_owner_full": True,
@@ -1701,6 +1816,9 @@ class OurTrainer(Trainer):
             "oracle_mse_every_step_probe_batches": int(
                 self.args.oracle_mse_every_step_probe_batches
             ),
+            "oracle_mse_every_step_probe_policy": str(
+                self.args.oracle_mse_every_step_probe_policy
+            ),
             "privacy_claim_invalid_reason": (
                 "threshold_selected_from_unreleased_current_batch_coefficients"
                 if self.args.oracle_mse_training_controller
@@ -1777,7 +1895,7 @@ class OurTrainer(Trainer):
         if self.args.oracle_mse_every_step_enabled:
             logger.warning(
                 "OWNER-ONLY NON-PRIVATE EVERY-STEP SHADOW is enabled: each "
-                "nonempty pre-release state evaluates five C values and the "
+                "nonempty pre-release state evaluates the configured C grid and the "
                 "0600 full JSONL retains exact raw scalar coefficients."
             )
 
@@ -2308,10 +2426,6 @@ class OurTrainer(Trainer):
                         )
 
                 if bool(self.args.oracle_mse_every_step_enabled) and not empty_batch:
-                    if oracle_mse_training_step is None:
-                        raise RuntimeError(
-                            "every-step shadow requires the same-step oracle controller"
-                        )
                     oracle_mse_every_step_pending = (
                         self._run_oracle_mse_every_step_shadow(
                             model,
@@ -2403,7 +2517,7 @@ class OurTrainer(Trainer):
 
                     oracle_mse_every_step_summary = None
                     if oracle_mse_every_step_pending is not None:
-                        if release is None or oracle_mse_training_step is None:
+                        if release is None:
                             raise RuntimeError(
                                 "every-step shadow cannot be committed without the "
                                 "real same-step mechanism release"
@@ -2425,13 +2539,15 @@ class OurTrainer(Trainer):
                                     oracle_mse_every_step_pending["probe_batch_count"]
                                 ),
                                 detail_tier="every_step_minimal",
-                                controller_c_mse=float(
+                                controller_c_mse=(
                                     oracle_mse_every_step_pending["controller_c_mse"]
                                 ),
                                 training_threshold_used=float(
                                     release.threshold_used
                                 ),
-                                oracle_controller_enabled=True,
+                                oracle_controller_enabled=bool(
+                                    self.args.oracle_mse_training_controller
+                                ),
                                 probe_batches_sha256=str(
                                     oracle_mse_every_step_pending[
                                         "probe_batches_sha256"

@@ -127,6 +127,56 @@ def test_compact_record_contains_every_step_five_c_alignment_contract():
     json.dumps(compact, allow_nan=False)
 
 
+def test_variable_grid_absolute_anchor_and_fixed_training_threshold_contract():
+    pairs = 1
+    calls = 0
+
+    def branch(_update):
+        nonlocal calls
+        arm = calls // (2 * pairs)
+        calls += 1
+        return float((5.0, 4.0, 1.0, 2.0, 3.0, 4.5)[arm])
+
+    report = run_shadow_loss_experiment(
+        torch.tensor([[2.0, 2.0]], dtype=torch.float64),
+        expected_batch_size=4.0,
+        noise_multiplier=6**0.5,
+        num_noise_pairs=pairs,
+        noise_seed=117,
+        branch_loss_callback=branch,
+        reference_loss_callback=lambda update: float(update.square().sum().item()),
+        primary_reference="realized_batch_size",
+        comparison_multipliers=(0.125, 0.5, 1.0, 2.0, 4.0),
+        absolute_thresholds=(10.0,),
+    ).report
+    compact = summarize_shadow_report(
+        report,
+        state_step=0,
+        probe_batch_count=1,
+        training_threshold_used=10.0,
+        oracle_controller_enabled=False,
+    )
+
+    assert compact["schema_version"] == 3
+    assert compact["arm_count"] == 6
+    assert compact["c_mse_arm_index"] == 2
+    assert compact["training_threshold_used"] == 10.0
+    assert compact["arm_labels"][-1] == "absolute:10"
+    assert compact["arms"][-1]["threshold"] == 10.0
+    assert compact["arms"][-1]["threshold_source"] == "absolute_threshold"
+    assert compact["oracle_training_controller"]["enabled"] is False
+    assert compact["oracle_training_controller"][
+        "threshold_used_by_same_mechanism_step"
+    ] == 10.0
+    summary = analyze_compact_records([compact])
+    assert summary["arm_design"]["arm_count"] == 6
+    assert summary["oracle_controller_audit"]["disabled_state_count"] == 1
+    assert summary["oracle_controller_audit"]["training_threshold_constant"] is True
+    assert summary["oracle_controller_audit"]["training_threshold_used"][
+        "mean"
+    ] == 10.0
+
+
 def test_compact_record_requires_realized_batch_oracle_and_controller_agreement():
     expected_reference = run_shadow_loss_experiment(
         torch.tensor([[2.0]], dtype=torch.float64),

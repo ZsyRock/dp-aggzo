@@ -48,6 +48,7 @@ def test_oracle_arguments_and_analysis_only_guards_are_exposed() -> None:
         "oracle_mse_every_step_enabled",
         "oracle_mse_every_step_noise_pairs",
         "oracle_mse_every_step_probe_batches",
+        "oracle_mse_every_step_probe_policy",
     } <= fields
     assert "oracle-MSE analysis exposes exact coefficients" in source
     assert "requires reproducible_non_private RNG mode" in source
@@ -417,6 +418,128 @@ def test_every_step_shadow_is_state_neutral_and_matches_controller() -> None:
         np.array_equal(a, b) if isinstance(a, np.ndarray) else a == b
         for a, b in zip(numpy_before, numpy_after)
     )
+
+
+def test_every_step_probe_policy_supports_fixed_prefix_and_preserves_rotating_default() -> None:
+    sys.path.insert(0, str(ROOT / "opt"))
+    from src.dp_trainer_aggzo import OurTrainer  # noqa: E402
+
+    trainer = OurTrainer.__new__(OurTrainer)
+    trainer.args = SimpleNamespace(
+        oracle_mse_every_step_probe_batches=2,
+        oracle_mse_every_step_probe_policy="fixed_prefix",
+    )
+    trainer._oracle_probe_batches_cache = [
+        {"probe": torch.tensor([float(index)])} for index in range(4)
+    ]
+
+    _batches, fixed_indices_0 = trainer._oracle_every_step_probe_subset(0)
+    _batches, fixed_indices_7 = trainer._oracle_every_step_probe_subset(7)
+    assert fixed_indices_0 == [0, 1]
+    assert fixed_indices_7 == [0, 1]
+
+    trainer.args.oracle_mse_every_step_probe_policy = "rotating"
+    _batches, rotating_indices = trainer._oracle_every_step_probe_subset(3)
+    assert rotating_indices == [3, 0]
+
+    # Old checkpoints/tests that predate the argument retain rotating behavior.
+    del trainer.args.oracle_mse_every_step_probe_policy
+    _batches, default_indices = trainer._oracle_every_step_probe_subset(2)
+    assert default_indices == [2, 3]
+
+
+def test_every_step_shadow_without_controller_keeps_fixed_training_threshold() -> None:
+    sys.path.insert(0, str(ROOT / "opt"))
+    from src.dp_trainer_aggzo import OurTrainer  # noqa: E402
+    from dp_aggzo.oracle_every_step import summarize_shadow_report  # noqa: E402
+
+    class FakeMechanism:
+        expected_batch_size = 2.0
+        noise_multiplier = 0.5
+        c_min = 1e-6
+        c_max = 100.0
+        clip_threshold = 10.0
+        non_private_oracle_override_count = 0
+
+        def state_dict(self):
+            return {
+                "clip_threshold": self.clip_threshold,
+                "override_count": self.non_private_oracle_override_count,
+            }
+
+    model = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        model.weight.fill_(0.25)
+    trainer = OurTrainer.__new__(OurTrainer)
+    trainer.args = SimpleNamespace(
+        oracle_mse_training_controller=False,
+        oracle_mse_c_min=1e-6,
+        oracle_mse_c_max=None,
+        oracle_mse_every_step_noise_pairs=1,
+        oracle_mse_every_step_probe_batches=1,
+        oracle_mse_every_step_probe_policy="fixed_prefix",
+        oracle_mse_probe_batches=2,
+        oracle_mse_seed=713,
+        weight_decay=0.0,
+        device=torch.device("cpu"),
+    )
+    trainer.state = SimpleNamespace(global_step=3)
+    trainer.dp_mechanism = FakeMechanism()
+    trainer.privacy_tracker = SimpleNamespace(steps=3)
+    trainer.named_parameters_to_optim = list(model.named_parameters())
+    trainer._oracle_probe_batches_cache = [
+        {"probe": torch.tensor([1.0])},
+        {"probe": torch.tensor([2.0])},
+    ]
+    trainer._get_learning_rate = MethodType(lambda self: 0.05, trainer)
+    trainer._oracle_probe_loss_for_batches = MethodType(
+        lambda self, active_model, batches: float(
+            (
+                active_model.weight.detach().float().reshape(())
+                - 0.1 * float(batches[0]["probe"].reshape(()).item())
+            )
+            .square()
+            .item()
+        ),
+        trainer,
+    )
+
+    coefficients = torch.tensor([[2.0, -0.5]], dtype=torch.float32)
+    mechanism_before = deepcopy(trainer.dp_mechanism.state_dict())
+    weight_before = model.weight.detach().clone()
+
+    pending = trainer._run_oracle_mse_every_step_shadow(
+        model,
+        coefficients,
+        random_seeds=[123],
+        controller_step=None,
+    )
+
+    assert pending["controller_c_mse"] is None
+    assert pending["diagnostic_c_mse"] > 0.0
+    assert pending["report"]["every_step_context"]["probe_selection_policy"] == (
+        "fixed_prefix"
+    )
+    assert pending["report"]["every_step_context"]["probe_subset_indices"] == [0]
+    assert trainer.dp_mechanism.state_dict() == mechanism_before
+    assert trainer.dp_mechanism.clip_threshold == 10.0
+    assert torch.equal(model.weight.detach(), weight_before)
+    assert trainer.privacy_tracker.steps == 3
+
+    compact = summarize_shadow_report(
+        pending["report"],
+        state_step=3,
+        probe_batch_count=1,
+        controller_c_mse=None,
+        training_threshold_used=trainer.dp_mechanism.clip_threshold,
+        oracle_controller_enabled=False,
+        probe_batches_sha256=pending["probe_batches_sha256"],
+    )
+    controller = compact["oracle_training_controller"]
+    assert controller["enabled"] is False
+    assert controller["target_exact_realized_batch_c_mse"] is None
+    assert controller["threshold_used_by_same_mechanism_step"] == 10.0
+    assert controller["threshold_matches_target"] is False
 
 
 def test_direction_weighted_error_replays_actual_fixed_directions_without_rng_side_effect() -> None:

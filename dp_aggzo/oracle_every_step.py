@@ -3,7 +3,7 @@
 This module is deliberately independent of a particular trainer.  A caller
 first runs :func:`dp_aggzo.oracle_shadow.run_shadow_loss_experiment` at a
 frozen training state, then passes its JSON-safe report here.  The compact
-record retains the five candidate thresholds, their exact coefficient risks,
+record retains all configured candidate thresholds, their exact coefficient risks,
 the antithetic-pair probe losses, and the within-step ranking diagnostics
 needed to answer whether the exact realized-batch ``C_MSE`` also tends to
 minimize one-step loss.
@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 EXPECTED_MULTIPLIERS = (0.25, 0.5, 1.0, 1.5, 2.0)
 REALIZED_BATCH_REFERENCE = "realized_batch_size"
 PRIVACY_CLASSIFICATION = (
@@ -208,23 +208,75 @@ def _validated_arms(report: Mapping[str, Any]) -> List[Mapping[str, Any]]:
             "every-step study requires exact realized-batch C_MSE; set "
             "oracle_mse_primary_reference=realized_batch_size"
         )
+    configured_multipliers = design.get("threshold_multipliers")
+    configured_absolutes = design.get("absolute_thresholds", [])
+    if not isinstance(configured_multipliers, list) or not configured_multipliers:
+        raise ValueError("shadow_report.design requires threshold multipliers")
+    if not isinstance(configured_absolutes, list):
+        raise ValueError("shadow_report.design absolute_thresholds must be a list")
+    expected_count = len(configured_multipliers) + len(configured_absolutes)
     arms = report.get("threshold_arms")
-    if not isinstance(arms, list) or len(arms) != len(EXPECTED_MULTIPLIERS):
-        raise ValueError("shadow_report must contain exactly five threshold arms")
-    ordered = sorted(arms, key=lambda arm: int(arm["arm_index"]))
-    for index, (arm, expected_ratio) in enumerate(zip(ordered, EXPECTED_MULTIPLIERS)):
-        if int(arm.get("arm_index", -1)) != index:
-            raise ValueError("threshold arm indexes must be exactly 0..4")
+    if not isinstance(arms, list) or len(arms) != expected_count:
+        raise ValueError("shadow_report threshold-arm count does not match its design")
+    ordered_raw = sorted(arms, key=lambda arm: int(arm["arm_index"]))
+    ordered: List[Mapping[str, Any]] = []
+    multiplier_count = len(configured_multipliers)
+    for index, raw_arm in enumerate(ordered_raw):
+        arm = dict(raw_arm)
         ratio = _finite("threshold_ratio", arm.get("threshold_ratio"))
-        if not math.isclose(ratio, expected_ratio, rel_tol=0.0, abs_tol=1e-12):
-            raise ValueError("threshold arms do not use the preregistered five ratios")
-        if bool(arm.get("is_c_mse")) != (index == 2):
-            raise ValueError("only the ratio-1 arm may be marked C_MSE")
+        if "threshold_source" not in arm:
+            arm["threshold_source"] = (
+                "c_mse_multiplier"
+                if index < multiplier_count
+                else "absolute_threshold"
+            )
+        if "configured_value" not in arm:
+            arm["configured_value"] = (
+                ratio
+                if arm["threshold_source"] == "c_mse_multiplier"
+                else _finite("threshold", arm.get("threshold"))
+            )
+        if "arm_label" not in arm:
+            prefix = (
+                "ratio"
+                if arm["threshold_source"] == "c_mse_multiplier"
+                else "absolute"
+            )
+            arm["arm_label"] = f"{prefix}:{float(arm['configured_value']):.17g}"
+        ordered.append(arm)
+    c_mse_indexes: List[int] = []
+    labels = set()
+    for index, arm in enumerate(ordered):
+        if int(arm.get("arm_index", -1)) != index:
+            raise ValueError("threshold arm indexes must be contiguous from zero")
+        label = arm.get("arm_label")
+        source = arm.get("threshold_source")
+        if not isinstance(label, str) or not label or label in labels:
+            raise ValueError("threshold arms require unique non-empty labels")
+        labels.add(label)
+        if source not in {"c_mse_multiplier", "absolute_threshold"}:
+            raise ValueError("threshold arm has an invalid source")
+        ratio = _finite("threshold_ratio", arm.get("threshold_ratio"))
+        configured = _finite("configured_value", arm.get("configured_value"))
+        if ratio <= 0 or configured <= 0:
+            raise ValueError("threshold arm ratios and configured values must be positive")
+        if source == "c_mse_multiplier" and not math.isclose(
+            ratio, configured, rel_tol=0.0, abs_tol=1e-12
+        ):
+            raise ValueError("relative arm ratio does not match configured multiplier")
+        if bool(arm.get("is_c_mse")):
+            if source != "c_mse_multiplier" or not math.isclose(
+                configured, 1.0, rel_tol=0.0, abs_tol=1e-12
+            ):
+                raise ValueError("only the ratio-1 arm may be marked C_MSE")
+            c_mse_indexes.append(index)
+    if len(c_mse_indexes) != 1:
+        raise ValueError("threshold arms require exactly one C_MSE arm")
     return ordered
 
 
 def _pair_losses(
-    report: Mapping[str, Any], num_pairs: int
+    report: Mapping[str, Any], num_pairs: int, arm_count: int
 ) -> Tuple[List[List[float]], List[List[Dict[str, float]]]]:
     rows = report.get("draw_rows")
     if not isinstance(rows, list):
@@ -236,7 +288,7 @@ def _pair_losses(
         arm = int(row.get("arm_index", -1))
         pair = int(row.get("antithetic_pair_index", -1))
         sign = int(row.get("antithetic_sign", 0))
-        if arm not in range(5) or pair not in range(num_pairs) or sign not in {-1, 1}:
+        if arm not in range(arm_count) or pair not in range(num_pairs) or sign not in {-1, 1}:
             raise ValueError("draw row has an invalid arm, pair, or antithetic sign")
         key = (arm, pair)
         signed = grouped.setdefault(key, {})
@@ -244,9 +296,9 @@ def _pair_losses(
             raise ValueError("duplicate antithetic sign in a threshold/pair cell")
         signed[sign] = _finite("probe_loss", row.get("probe_loss"))
 
-    result: List[List[float]] = [[] for _ in range(5)]
-    draws: List[List[Dict[str, float]]] = [[] for _ in range(5)]
-    for arm in range(5):
+    result: List[List[float]] = [[] for _ in range(arm_count)]
+    draws: List[List[Dict[str, float]]] = [[] for _ in range(arm_count)]
+    for arm in range(arm_count):
         for pair in range(num_pairs):
             signed = grouped.get((arm, pair))
             if signed is None or set(signed) != {-1, 1}:
@@ -261,7 +313,7 @@ def _pair_losses(
                     "pair_mean_probe_loss": pair_mean,
                 }
             )
-    if len(grouped) != 5 * num_pairs:
+    if len(grouped) != arm_count * num_pairs:
         raise ValueError("draw rows contain unexpected threshold/pair cells")
     return result, draws
 
@@ -304,7 +356,10 @@ def summarize_shadow_report(
     if not isinstance(inputs, Mapping):
         raise ValueError("shadow_report.inputs must be a mapping")
     num_pairs = _positive_int("num_noise_pairs", inputs.get("num_noise_pairs"))
-    pair_losses_by_arm, draws_by_arm = _pair_losses(shadow_report, num_pairs)
+    arm_count = len(arms)
+    pair_losses_by_arm, draws_by_arm = _pair_losses(
+        shadow_report, num_pairs, arm_count
+    )
     raw_values: Optional[List[float]] = None
     raw_values_sha256: Optional[str] = None
     if raw_scalar_coefficients is not None:
@@ -343,30 +398,37 @@ def summarize_shadow_report(
     if not _in_closed_interval(c_mse, search_lower, search_upper):
         raise ValueError("C_MSE lies outside its recorded oracle search domain")
 
+    c_mse_arm_index = next(
+        index for index, arm in enumerate(arms) if bool(arm.get("is_c_mse"))
+    )
     thresholds = [_finite("threshold", arm.get("threshold")) for arm in arms]
-    if not math.isclose(thresholds[2], c_mse, rel_tol=1e-12, abs_tol=1e-12):
+    if not math.isclose(
+        thresholds[c_mse_arm_index], c_mse, rel_tol=1e-12, abs_tol=1e-12
+    ):
         raise ValueError("ratio-1 threshold does not equal comparison-primary C_MSE")
-    for threshold, ratio in zip(thresholds, EXPECTED_MULTIPLIERS):
-        if not math.isclose(threshold, ratio * c_mse, rel_tol=1e-11, abs_tol=1e-12):
-            raise ValueError("candidate threshold is not its declared C_MSE multiple")
+    for threshold, arm in zip(thresholds, arms):
+        ratio = _finite("threshold_ratio", arm.get("threshold_ratio"))
+        source = str(arm.get("threshold_source"))
+        configured = _finite("configured_value", arm.get("configured_value"))
+        expected = ratio * c_mse
+        if source == "absolute_threshold":
+            expected = configured
+        if not math.isclose(threshold, expected, rel_tol=1e-11, abs_tol=1e-12):
+            raise ValueError("candidate threshold does not match its declared arm")
     arm_in_controller_domain = [
         _in_closed_interval(threshold, search_lower, search_upper)
         for threshold in thresholds
     ]
-    if not arm_in_controller_domain[2]:
+    if not arm_in_controller_domain[c_mse_arm_index]:
         raise ValueError("the ratio-1 C_MSE arm must be in the controller domain")
 
     theory_mses: List[float] = []
     arm_records: List[Dict[str, Any]] = []
     mean_losses: List[float] = []
-    for index, (ratio, threshold, arm, pair_losses) in enumerate(
-        zip(
-            EXPECTED_MULTIPLIERS,
-            thresholds,
-            arms,
-            pair_losses_by_arm,
-        )
+    for index, (threshold, arm, pair_losses) in enumerate(
+        zip(thresholds, arms, pair_losses_by_arm)
     ):
+        ratio = _finite("threshold_ratio", arm.get("threshold_ratio"))
         breakdown = arm.get("theory_primary_reference")
         if not isinstance(breakdown, Mapping):
             raise ValueError("each threshold arm requires a primary MSE breakdown")
@@ -377,9 +439,20 @@ def summarize_shadow_report(
         arm_records.append(
             {
                 "arm_index": index,
+                "arm_label": str(arm.get("arm_label")),
+                "threshold_source": str(arm.get("threshold_source")),
+                "configured_value": _finite(
+                    "configured_value", arm.get("configured_value")
+                ),
                 "threshold_ratio": ratio,
-                "is_c_mse": index == 2,
+                "is_c_mse": index == c_mse_arm_index,
                 "threshold": threshold,
+                "clipped_example_count": _nonnegative_int(
+                    "clipped example count", arm.get("clipped_example_count", 0)
+                ),
+                "clipping_fraction": _finite(
+                    "clipping fraction", arm.get("clipping_fraction", 0.0)
+                ),
                 "in_controller_search_domain": arm_in_controller_domain[index],
                 "theory_primary_mse": mse,
                 "theory_clipping_bias_squared": _finite(
@@ -401,7 +474,7 @@ def summarize_shadow_report(
     feasible_theory_minimum_indices = _minimum_indices(
         theory_mses, feasible_arm_indices
     )
-    if 2 not in feasible_theory_minimum_indices:
+    if c_mse_arm_index not in feasible_theory_minimum_indices:
         raise ValueError(
             "the exact C_MSE arm is not MSE-minimal within the controller domain"
         )
@@ -415,11 +488,12 @@ def summarize_shadow_report(
     )
     boundary_censored = False
     boundary_censored_side: Optional[str] = None
-    if 2 not in all_theory_minimum_indices:
+    if c_mse_arm_index not in all_theory_minimum_indices:
         strictly_better = [
             index
             for index, value in enumerate(theory_mses)
-            if value < theory_mses[2] and not _mse_is_tied(value, theory_mses[2])
+            if value < theory_mses[c_mse_arm_index]
+            and not _mse_is_tied(value, theory_mses[c_mse_arm_index])
         ]
         if not strictly_better:
             raise ValueError("inconsistent all-arm theory minimum classification")
@@ -455,7 +529,7 @@ def summarize_shadow_report(
 
     def loss_scope(indices: Sequence[int], scope: str) -> Dict[str, Any]:
         eligible = list(indices)
-        if 2 not in eligible:
+        if c_mse_arm_index not in eligible:
             raise ValueError("every loss-comparison scope must include C_MSE")
         best_loss = min(mean_losses[index] for index in eligible)
         best_arm_indices = [
@@ -497,27 +571,31 @@ def summarize_shadow_report(
             ),
             "best_mean_probe_loss_arm_indices": best_arm_indices,
             "best_mean_probe_loss_threshold_ratios": [
-                EXPECTED_MULTIPLIERS[index] for index in best_arm_indices
+                arm_records[index]["threshold_ratio"] for index in best_arm_indices
             ],
             "mechanical_c_mse_is_best_or_tied_mean_probe_loss": (
-                2 in best_arm_indices
+                c_mse_arm_index in best_arm_indices
             ),
             "mechanical_c_mse_is_unique_best_mean_probe_loss": (
-                best_arm_indices == [2]
+                best_arm_indices == [c_mse_arm_index]
             ),
             "mechanical_c_mse_mean_probe_loss_regret": max(
-                0.0, mean_losses[2] - best_loss
+                0.0, mean_losses[c_mse_arm_index] - best_loss
             ),
             "c_mse_is_best_or_tied_mean_probe_loss": (
-                None if not selection_informative else 2 in best_arm_indices
+                None
+                if not selection_informative
+                else c_mse_arm_index in best_arm_indices
             ),
             "c_mse_is_unique_best_mean_probe_loss": (
-                None if not selection_informative else best_arm_indices == [2]
+                None
+                if not selection_informative
+                else best_arm_indices == [c_mse_arm_index]
             ),
             "c_mse_mean_probe_loss_regret": (
                 None
                 if not selection_informative
-                else max(0.0, mean_losses[2] - best_loss)
+                else max(0.0, mean_losses[c_mse_arm_index] - best_loss)
             ),
             "spearman_theory_mse_vs_mean_probe_loss": _spearman(
                 scoped_mses, scoped_losses
@@ -527,11 +605,16 @@ def summarize_shadow_report(
             "c_mse_best_or_tied_antithetic_pair_count": (
                 None
                 if not selection_informative
-                else sum(2 in winners for winners in pair_best_arm_indices)
+                else sum(
+                    c_mse_arm_index in winners
+                    for winners in pair_best_arm_indices
+                )
             ),
         }
 
-    all_arm_loss_scope = loss_scope(range(5), "all_five_diagnostic_arms")
+    all_arm_loss_scope = loss_scope(
+        range(arm_count), "all_configured_diagnostic_arms"
+    )
     feasible_loss_scope = loss_scope(
         feasible_arm_indices,
         "controller_search_domain_feasible_arms",
@@ -604,6 +687,9 @@ def summarize_shadow_report(
         "noise_multiplier": _finite(
             "noise_multiplier", inputs.get("noise_multiplier")
         ),
+        "coefficient_norm_quantiles": dict(
+            inputs.get("coefficient_norm_quantiles", {})
+        ),
         "num_noise_pairs": num_pairs,
         "probe_batch_count": probes,
         "probe_batches_sha256": probe_batches_sha256,
@@ -621,7 +707,7 @@ def summarize_shadow_report(
             ),
         },
         "counterfactual_noise_design": {
-            "common_random_numbers_across_five_thresholds": True,
+            "common_random_numbers_across_all_thresholds": True,
             "antithetic_plus_minus_standard_gaussian_pairs": True,
             "independent_of_actual_training_release_noise": True,
             "semantics": (
@@ -644,6 +730,10 @@ def summarize_shadow_report(
             ),
         },
         "c_mse": c_mse,
+        "c_mse_arm_index": c_mse_arm_index,
+        "arm_count": arm_count,
+        "arm_labels": [record["arm_label"] for record in arm_records],
+        "training_threshold_used": applied_threshold,
         "oracle_search_domain": {
             "lower": search_lower,
             "upper": search_upper,
@@ -651,16 +741,24 @@ def summarize_shadow_report(
             "controller_boundary_side": controller_boundary_side,
             "arm_indices_in_controller_domain": feasible_arm_indices,
             "arm_indices_outside_controller_domain": [
-                index for index in range(5) if index not in feasible_arm_indices
+                index
+                for index in range(arm_count)
+                if index not in feasible_arm_indices
             ],
+            "theory_mse_minimum_arm_indices_all_configured": (
+                all_theory_minimum_indices
+            ),
             "theory_mse_minimum_arm_indices_all_five": (
                 all_theory_minimum_indices
             ),
             "theory_mse_minimum_arm_indices_controller_domain": (
                 feasible_theory_minimum_indices
             ),
+            "c_mse_is_theory_minimum_all_configured": (
+                c_mse_arm_index in all_theory_minimum_indices
+            ),
             "c_mse_is_theory_minimum_all_five": (
-                2 in all_theory_minimum_indices
+                c_mse_arm_index in all_theory_minimum_indices
             ),
             "c_mse_is_theory_minimum_controller_domain": True,
             "boundary_censored_comparison": boundary_censored,
@@ -677,6 +775,8 @@ def summarize_shadow_report(
         "arms": arm_records,
         "within_step": dict(
             all_arm_loss_scope,
+            all_configured_arms=all_arm_loss_scope,
+            # Compatibility alias for the historical default five-arm schema.
             all_five_arms=all_arm_loss_scope,
             controller_domain_feasible_arms=feasible_loss_scope,
             boundary_censored_comparison=boundary_censored,
@@ -887,12 +987,36 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
     censored_rows: List[Mapping[str, Any]] = []
     non_censored_rows: List[Mapping[str, Any]] = []
     boundary_side_counts = {"lower": 0, "upper": 0, "both": 0}
+    first_arms = rows[0].get("arms")
+    if not isinstance(first_arms, list) or not first_arms:
+        raise ValueError("each compact record must contain threshold arms")
+    arm_count = len(first_arms)
+    def arm_label(arm: Mapping[str, Any]) -> str:
+        label = arm.get("arm_label")
+        if isinstance(label, str) and label:
+            return label
+        ratio = _finite("threshold_ratio", arm.get("threshold_ratio"))
+        return f"ratio:{ratio:.17g}"
+
+    arm_labels = [arm_label(arm) for arm in first_arms]
+    if len(set(arm_labels)) != arm_count:
+        raise ValueError("compact arm labels must be unique")
+    c_mse_indexes = [
+        index for index, arm in enumerate(first_arms) if bool(arm.get("is_c_mse"))
+    ]
+    if len(c_mse_indexes) != 1:
+        raise ValueError("compact records require exactly one C_MSE arm")
+    c_mse_arm_index = c_mse_indexes[0]
     for row in rows:
         if row.get("primary_mse_reference") != REALIZED_BATCH_REFERENCE:
             raise ValueError("all records must use exact realized-batch C_MSE")
         arms = row.get("arms")
-        if not isinstance(arms, list) or len(arms) != 5:
-            raise ValueError("each compact record must contain five arms")
+        if not isinstance(arms, list) or len(arms) != arm_count:
+            raise ValueError("compact arm count changed within a trajectory")
+        if [arm_label(arm) for arm in arms] != arm_labels:
+            raise ValueError("compact arm labels changed within a trajectory")
+        if int(row.get("c_mse_arm_index", c_mse_arm_index)) != c_mse_arm_index:
+            raise ValueError("C_MSE arm index changed within a trajectory")
         domain = row.get("oracle_search_domain")
         if not isinstance(domain, Mapping):
             raise ValueError("each compact record must contain oracle search-domain data")
@@ -912,10 +1036,10 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
         within_key: str,
         scope_label: str,
     ) -> Dict[str, Any]:
-        best_counts = [0] * 5
-        eligible_counts = [0] * 5
-        observed_eligible_counts = [0] * 5
-        fractional_winner_shares = [0.0] * 5
+        best_counts = [0] * arm_count
+        eligible_counts = [0] * arm_count
+        observed_eligible_counts = [0] * arm_count
+        fractional_winner_shares = [0.0] * arm_count
         c_mse_best = 0
         c_mse_unique = 0
         regrets: List[float] = []
@@ -928,10 +1052,16 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
             if not isinstance(within_container, Mapping):
                 raise ValueError("record lacks within-step metrics")
             within = within_container.get(within_key)
+            if within is None and within_key == "all_configured_arms":
+                within = within_container.get("all_five_arms")
             if not isinstance(within, Mapping):
                 raise ValueError(f"record lacks within-step scope {within_key}")
             eligible = [int(index) for index in within.get("eligible_arm_indices", [])]
-            if not eligible or 2 not in eligible or any(index not in range(5) for index in eligible):
+            if (
+                not eligible
+                or c_mse_arm_index not in eligible
+                or any(index not in range(arm_count) for index in eligible)
+            ):
                 raise ValueError("invalid eligible arm set")
             for index in eligible:
                 observed_eligible_counts[index] += 1
@@ -948,8 +1078,8 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
             for index in winners:
                 best_counts[index] += 1
                 fractional_winner_shares[index] += 1.0 / len(winners)
-            c_mse_best += int(2 in winners)
-            c_mse_unique += int(winners == [2])
+            c_mse_best += int(c_mse_arm_index in winners)
+            c_mse_unique += int(winners == [c_mse_arm_index])
             regrets.append(
                 _finite("c_mse regret", within["c_mse_mean_probe_loss_regret"])
             )
@@ -995,7 +1125,15 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
             },
             "winner_by_threshold_ratio": [
                 {
-                    "threshold_ratio": ratio,
+                    "arm_label": arm_labels[index],
+                    "threshold_source": first_arms[index].get(
+                        "threshold_source", "c_mse_multiplier"
+                    ),
+                    "configured_value": first_arms[index].get(
+                        "configured_value",
+                        first_arms[index].get("threshold_ratio"),
+                    ),
+                    "threshold_ratio": first_arms[index].get("threshold_ratio"),
                     "observed_eligible_state_count": observed_eligible_counts[index],
                     "eligible_state_count": eligible_counts[index],
                     "best_or_tied_step_count": best_counts[index],
@@ -1036,7 +1174,7 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
                         / selection_informative_count
                     ),
                 }
-                for index, ratio in enumerate(EXPECTED_MULTIPLIERS)
+                for index in range(arm_count)
             ],
             "c_mse_mean_probe_loss_regret": _sample_summary(regrets),
             "within_step_spearman": _sample_summary(spearmans),
@@ -1047,8 +1185,8 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
 
     all_states_all_arms = aggregate_scope(
         rows,
-        within_key="all_five_arms",
-        scope_label="all_states_all_five_diagnostic_arms",
+        within_key="all_configured_arms",
+        scope_label="all_states_all_configured_diagnostic_arms",
     )
     all_states_feasible = aggregate_scope(
         rows,
@@ -1057,17 +1195,25 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
     )
     non_censored_all_arms = aggregate_scope(
         non_censored_rows,
-        within_key="all_five_arms",
-        scope_label="non_censored_states_all_five_diagnostic_arms",
+        within_key="all_configured_arms",
+        scope_label="non_censored_states_all_configured_diagnostic_arms",
     )
 
     controller_enabled = 0
     controller_matched = 0
+    training_thresholds: List[float] = []
     for row in rows:
         controller = row.get("oracle_training_controller", {})
         if bool(controller.get("enabled")):
             controller_enabled += 1
             controller_matched += int(bool(controller.get("threshold_matches_target")))
+        threshold_used = row.get("training_threshold_used")
+        if threshold_used is None:
+            threshold_used = controller.get("threshold_used_by_same_mechanism_step")
+        if threshold_used is not None:
+            training_thresholds.append(
+                _finite("training threshold used", threshold_used)
+            )
 
     missing_steps = [
         step
@@ -1096,27 +1242,33 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
             "non_censored_state_count": len(non_censored_rows),
             "side_counts": boundary_side_counts,
             "interpretation": (
-                "At censored states, some five-arm diagnostic thresholds lie "
+                "At censored states, some configured diagnostic thresholds lie "
                 "outside the controller search domain and may have lower theory "
                 "MSE. Use feasible-arm or non-censored summaries for claims "
                 "about the constrained controller optimum."
             ),
         },
         "comparison_scopes": {
-            "all_states_all_five_arms": all_states_all_arms,
+            "all_states_all_configured_arms": all_states_all_arms,
             "all_states_controller_domain_feasible_arms": all_states_feasible,
+            "non_censored_states_all_configured_arms": non_censored_all_arms,
+            # Compatibility aliases retained for consumers of schema v2.
+            "all_states_all_five_arms": all_states_all_arms,
             "non_censored_states_all_five_arms": non_censored_all_arms,
         },
         "primary_controller_domain_evidence_scope": (
             "comparison_scopes.all_states_controller_domain_feasible_arms"
         ),
+        "all_configured_arm_sensitivity_scope": (
+            "comparison_scopes.non_censored_states_all_configured_arms"
+        ),
         "all_five_arm_sensitivity_scope": (
-            "comparison_scopes.non_censored_states_all_five_arms"
+            "comparison_scopes.non_censored_states_all_configured_arms"
         ),
         # Backward-compatible top-level aliases are explicitly the all-state,
         # all-five diagnostic scope and must not be read as constrained-domain
         # controller evidence when boundary_censoring.censored_state_count > 0.
-        "legacy_top_level_metric_scope": "all_states_all_five_diagnostic_arms",
+        "legacy_top_level_metric_scope": "all_states_all_configured_diagnostic_arms",
         "c_mse_best_or_tied_mean_probe_loss": {
             "count": all_states_all_arms[
                 "c_mse_best_or_tied_mean_probe_loss"
@@ -1145,8 +1297,37 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
         ],
         "oracle_controller_audit": {
             "enabled_state_count": controller_enabled,
+            "disabled_state_count": len(rows) - controller_enabled,
             "target_matched_state_count": controller_matched,
             "all_enabled_states_matched": controller_enabled == controller_matched,
+            "training_threshold_used": _sample_summary(training_thresholds),
+            "training_threshold_constant": (
+                bool(training_thresholds)
+                and all(
+                    _is_tied(value, training_thresholds[0])
+                    for value in training_thresholds[1:]
+                )
+            ),
+        },
+        "arm_design": {
+            "arm_count": arm_count,
+            "c_mse_arm_index": c_mse_arm_index,
+            "arm_labels": arm_labels,
+            "arms": [
+                {
+                    "arm_index": index,
+                    "arm_label": arm_labels[index],
+                    "threshold_source": first_arms[index].get(
+                        "threshold_source", "c_mse_multiplier"
+                    ),
+                    "configured_value": first_arms[index].get(
+                        "configured_value",
+                        first_arms[index].get("threshold_ratio"),
+                    ),
+                    "is_c_mse": bool(first_arms[index].get("is_c_mse")),
+                }
+                for index in range(arm_count)
+            ],
         },
         "statistical_unit_warning": (
             "Use independent training trajectories, not steps, for confidence "

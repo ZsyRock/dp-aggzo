@@ -96,6 +96,11 @@ ORACLE_MSE_TRAINING_CONTROLLER=${ORACLE_MSE_TRAINING_CONTROLLER:-false}
 ORACLE_MSE_EVERY_STEP_ENABLED=${ORACLE_MSE_EVERY_STEP_ENABLED:-false}
 ORACLE_MSE_EVERY_STEP_NOISE_PAIRS=${ORACLE_MSE_EVERY_STEP_NOISE_PAIRS:-1}
 ORACLE_MSE_EVERY_STEP_PROBE_BATCHES=${ORACLE_MSE_EVERY_STEP_PROBE_BATCHES:-1}
+ORACLE_MSE_EVERY_STEP_PROBE_POLICY=${ORACLE_MSE_EVERY_STEP_PROBE_POLICY:-rotating}
+ORACLE_MSE_COMPARISON_MULTIPLIERS=${ORACLE_MSE_COMPARISON_MULTIPLIERS:-0.25,0.5,1,1.5,2}
+ORACLE_MSE_ABSOLUTE_THRESHOLDS=${ORACLE_MSE_ABSOLUTE_THRESHOLDS:-}
+ORACLE_MSE_EVERY_STEP_COMPARISON_MULTIPLIERS=${ORACLE_MSE_EVERY_STEP_COMPARISON_MULTIPLIERS:-}
+ORACLE_MSE_EVERY_STEP_ABSOLUTE_THRESHOLDS=${ORACLE_MSE_EVERY_STEP_ABSOLUTE_THRESHOLDS:-}
 
 if [[ "$METHOD" != "baseline" && "$METHOD" != "slaclip" ]]; then
     echo "METHOD must be exactly baseline or slaclip" >&2
@@ -216,10 +221,14 @@ fi
 if [[ -n "$DP_NOISE_SEED" ]]; then
     PRIVACY_ARGS+=(--dp_noise_seed "$DP_NOISE_SEED")
 fi
-if [[ -n "$ORACLE_MSE_STEPS" || "$ORACLE_MSE_TRAINING_CONTROLLER" == "true" ]]; then
+if [[ -n "$ORACLE_MSE_STEPS" || "$ORACLE_MSE_TRAINING_CONTROLLER" == "true" || "$ORACLE_MSE_EVERY_STEP_ENABLED" == "true" ]]; then
     PRIVACY_ARGS+=(
         --oracle_mse_c_min "$ORACLE_MSE_C_MIN"
         --oracle_mse_primary_reference "$ORACLE_MSE_PRIMARY_REFERENCE"
+        --oracle_mse_comparison_multipliers "$ORACLE_MSE_COMPARISON_MULTIPLIERS"
+        --oracle_mse_absolute_thresholds "$ORACLE_MSE_ABSOLUTE_THRESHOLDS"
+        --oracle_mse_every_step_comparison_multipliers "$ORACLE_MSE_EVERY_STEP_COMPARISON_MULTIPLIERS"
+        --oracle_mse_every_step_absolute_thresholds "$ORACLE_MSE_EVERY_STEP_ABSOLUTE_THRESHOLDS"
     )
     if [[ -n "$ORACLE_MSE_C_MAX" ]]; then
         PRIVACY_ARGS+=(--oracle_mse_c_max "$ORACLE_MSE_C_MAX")
@@ -243,6 +252,7 @@ if [[ "$ORACLE_MSE_EVERY_STEP_ENABLED" == "true" ]]; then
         --oracle_mse_every_step_enabled
         --oracle_mse_every_step_noise_pairs "$ORACLE_MSE_EVERY_STEP_NOISE_PAIRS"
         --oracle_mse_every_step_probe_batches "$ORACLE_MSE_EVERY_STEP_PROBE_BATCHES"
+        --oracle_mse_every_step_probe_policy "$ORACLE_MSE_EVERY_STEP_PROBE_POLICY"
     )
 fi
 

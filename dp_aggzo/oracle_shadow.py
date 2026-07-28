@@ -24,7 +24,7 @@ from .oracle_mse import (
     COMPARISON_MULTIPLIERS,
     MSEBreakdown,
     antithetic_standard_noises,
-    comparison_thresholds,
+    comparison_arms,
     exact_mse_threshold,
     mse_breakdown,
     released_updates,
@@ -54,8 +54,9 @@ class ShadowLossExperimentResult:
     ``report`` contains only JSON-safe Python values.  ``standard_noises`` has
     shape ``[2 * num_noise_pairs, K]``: the first half contains independent
     standard-normal draws and the second half their exact negatives.
-    ``thresholds`` has shape ``[5]`` and follows
-    ``(0.25, 0.5, 1, 1.5, 2) * C_MSE``.
+    ``thresholds`` has shape ``[T]``.  By default it follows the historical
+    five-arm ``(0.25, 0.5, 1, 1.5, 2) * C_MSE`` design; callers may configure
+    a wider multiplier grid and absolute-C anchors.
     """
 
     report: Mapping[str, Any]
@@ -195,22 +196,24 @@ def run_shadow_loss_experiment(
     primary_reference: str = PRIMARY_REFERENCE_EXPECTED_BATCH,
     c_min: float = 0.0,
     c_max: Optional[float] = None,
+    comparison_multipliers: Sequence[Real] = COMPARISON_MULTIPLIERS,
+    absolute_thresholds: Sequence[Real] = (),
 ) -> ShadowLossExperimentResult:
-    """Run the fixed five-threshold, frozen-state counterfactual experiment.
+    """Run a configurable frozen-state clipping-threshold experiment.
 
     ``primary_reference`` selects which non-private update defines ``C_MSE``
-    and the five comparison arms.  ``expected_batch_size`` targets the
+    and the comparison arms.  ``expected_batch_size`` targets the
     mechanism-normalized aggregate ``sum(a_i) / B_0``; ``realized_batch_size``
     targets ordinary non-private MeZO's realized-batch aggregate
     ``sum(a_i) / B``.  Both oracle objectives remain in the report so a Poisson
     batch-size mismatch is visible rather than silently folded into clipping
     bias.
 
-    The five arms use identical standard-normal draws at their respective
+    All arms use identical standard-normal draws at their respective
     marginal noise scales.  Draws are antithetic; summaries first average the
     positive and negative member of each pair, then treat those pair averages
     as the independent Monte Carlo units.  This reduces linear noise variance
-    while keeping comparisons paired across all five thresholds.
+    while keeping comparisons paired across all thresholds.
 
     ``branch_loss_callback`` is called once per noisy candidate update.  The
     optional ``reference_loss_callback`` is called once each for no update,
@@ -233,8 +236,8 @@ def run_shadow_loss_experiment(
     ``Z^T Z`` is not proportional to the identity.
 
     ``c_min`` and ``c_max`` constrain both exact oracle searches.  They define
-    ``C_MSE`` but do not clamp the five comparison arms: those remain the exact
-    requested multiples of the selected oracle threshold.
+    ``C_MSE`` but do not clamp comparison arms. Relative arms remain exact
+    requested multiples and absolute anchors remain exact configured values.
     """
 
     pairs = _positive_int("num_noise_pairs", num_noise_pairs)
@@ -277,6 +280,12 @@ def run_shadow_loss_experiment(
     if realized_batch_size <= 0:
         raise ValueError("coefficients must contain at least one example")
     realized_reference = work.sum(dim=1) / realized_batch_size
+    coefficient_norms = torch.linalg.vector_norm(work, ord=2, dim=0)
+    quantile_levels = (0.0, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0)
+    norm_quantiles = torch.quantile(
+        coefficient_norms,
+        coefficient_norms.new_tensor(quantile_levels),
+    )
     expected_reference = expected_oracle.breakdown.reference_aggregate
     realized_oracle = exact_mse_threshold(
         work,
@@ -296,7 +305,12 @@ def run_shadow_loss_experiment(
         comparison_reference = realized_reference
         comparison_reference_report_key = "unclipped_realized_batch_size"
 
-    threshold_values = comparison_thresholds(comparison_oracle.threshold)
+    arm_specs = comparison_arms(
+        comparison_oracle.threshold,
+        comparison_multipliers=comparison_multipliers,
+        absolute_thresholds=absolute_thresholds,
+    )
+    threshold_values = tuple(spec.threshold for spec in arm_specs)
     noises = antithetic_standard_noises(
         num_directions,
         pairs,
@@ -392,9 +406,9 @@ def run_shadow_loss_experiment(
     pair_downcast_realized_errors_by_arm: List[List[float]] = []
     pair_direction_weighted_errors_by_arm: List[Optional[List[float]]] = []
 
-    for arm_index, (ratio, threshold, breakdown, realized_breakdown) in enumerate(
+    for arm_index, (spec, threshold, breakdown, realized_breakdown) in enumerate(
         zip(
-            COMPARISON_MULTIPLIERS,
+            arm_specs,
             threshold_values,
             expected_breakdowns,
             realized_breakdowns,
@@ -471,8 +485,11 @@ def run_shadow_loss_experiment(
             rows.append(
                 {
                     "arm_index": arm_index,
-                    "threshold_ratio": float(ratio),
-                    "is_c_mse": bool(arm_index == 2),
+                    "arm_label": spec.label,
+                    "threshold_source": spec.source,
+                    "configured_value": float(spec.configured_value),
+                    "threshold_ratio": float(spec.threshold_ratio),
+                    "is_c_mse": bool(spec.is_c_mse),
                     "threshold": float(threshold),
                     "noise_draw_index": draw_index,
                     "antithetic_pair_index": pair_index,
@@ -523,7 +540,9 @@ def run_shadow_loss_experiment(
                 }
             )
 
-    c_mse_arm_index = 2
+    c_mse_arm_index = next(
+        index for index, spec in enumerate(arm_specs) if spec.is_c_mse
+    )
     c_mse_pair_losses = pair_losses_by_arm[c_mse_arm_index]
     tolerance_relative = 1e-9
     tolerance_absolute = 1e-12
@@ -557,9 +576,9 @@ def run_shadow_loss_experiment(
     mean_primary_loss_regrets: List[float] = []
     theory_mses: List[float] = []
     mean_direction_weighted_errors: List[float] = []
-    for arm_index, (ratio, threshold, breakdown, realized_breakdown) in enumerate(
+    for arm_index, (spec, threshold, breakdown, realized_breakdown) in enumerate(
         zip(
-            COMPARISON_MULTIPLIERS,
+            arm_specs,
             threshold_values,
             expected_breakdowns,
             realized_breakdowns,
@@ -608,9 +627,21 @@ def run_shadow_loss_experiment(
         threshold_arms.append(
             {
                 "arm_index": arm_index,
-                "threshold_ratio": float(ratio),
+                "arm_label": spec.label,
+                "threshold_source": spec.source,
+                "configured_value": float(spec.configured_value),
+                "threshold_ratio": float(spec.threshold_ratio),
                 "is_c_mse": bool(arm_index == c_mse_arm_index),
                 "threshold": float(threshold),
+                "clipped_example_count": int(
+                    (coefficient_norms > float(threshold)).sum().item()
+                ),
+                "clipping_fraction": float(
+                    (coefficient_norms > float(threshold))
+                    .to(torch.float64)
+                    .mean()
+                    .item()
+                ),
                 "theory_expected_batch_reference": _breakdown_json(breakdown),
                 "theory_realized_mezo_reference": _breakdown_json(
                     realized_breakdown
@@ -705,13 +736,25 @@ def run_shadow_loss_experiment(
             "coefficients_must_include_inverse_k_scaling": True,
             "oracle_c_min": float(c_min),
             "oracle_c_max": None if c_max is None else float(c_max),
+            "comparison_arm_count": len(arm_specs),
+            "coefficient_norm_quantiles": {
+                f"p{int(round(level * 100)):02d}": float(value)
+                for level, value in zip(
+                    quantile_levels, norm_quantiles.detach().cpu().tolist()
+                )
+            },
         },
         "design": {
             "comparison_primary_reference": primary_reference,
             "comparison_primary_reference_report_key": comparison_reference_report_key,
             "threshold_multipliers": [
-                float(value) for value in COMPARISON_MULTIPLIERS
+                float(value) for value in comparison_multipliers
             ],
+            "absolute_thresholds": [
+                float(value) for value in absolute_thresholds
+            ],
+            "c_mse_arm_index": c_mse_arm_index,
+            "arm_labels": [spec.label for spec in arm_specs],
             "common_random_numbers_across_thresholds": True,
             "antithetic_layout": (
                 "rows[0:P] are independent standard normals; rows[P:2P] "
@@ -748,7 +791,9 @@ def run_shadow_loss_experiment(
                 ),
             },
             "oracle_search_bounds_apply_to_c_mse_only": True,
-            "comparison_thresholds_are_unclamped_exact_multiples": True,
+            "comparison_thresholds_are_unclamped": True,
+            "relative_thresholds_are_exact_c_mse_multiples": True,
+            "absolute_thresholds_are_exact_configured_values": True,
         },
         "oracle": {
             "comparison_primary": {

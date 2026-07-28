@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 import argparse
+import math
 import time
 import src.tasks
 from transformers import AutoConfig, AutoTokenizer, AutoModelForCausalLM, Trainer, HfArgumentParser, Trainer, TrainingArguments, DataCollatorWithPadding, DataCollatorForTokenClassification
@@ -203,13 +204,38 @@ class OurArguments(TrainingArguments):
     # This is a research "God's-eye" trajectory and has no DP claim.
     oracle_mse_training_controller: bool = False
 
-    # Lightweight five-arm counterfactual loss study at every nonempty state
-    # of the NON-PRIVATE oracle-controlled K=1 trajectory.  It reuses a
-    # rotating subset of the cached oracle probe pool and writes owner-only
-    # compact/full JSONL streams after each corresponding real model update.
+    # Lightweight configurable-arm counterfactual study at every nonempty state
+    # of a K=1 trajectory.  It may accompany either the NON-PRIVATE oracle
+    # controller or an otherwise fixed-C training mechanism.  In both cases
+    # the shadow itself is owner-only/NON-PRIVATE because it examines exact
+    # per-example coefficients.  Probe selection is rotating by default for
+    # backward compatibility; ``fixed_prefix`` gives a directly comparable
+    # absolute loss series over optimizer steps.
     oracle_mse_every_step_enabled: bool = False
     oracle_mse_every_step_noise_pairs: int = 1
     oracle_mse_every_step_probe_batches: int = 1
+    oracle_mse_every_step_probe_policy: str = "rotating"
+    oracle_mse_comparison_multipliers: str = "0.25,0.5,1,1.5,2"
+    oracle_mse_absolute_thresholds: str = ""
+    oracle_mse_every_step_comparison_multipliers: str = ""
+    oracle_mse_every_step_absolute_thresholds: str = ""
+
+
+def _oracle_grid_values(name: str, value: str, *, allow_empty: bool) -> tuple:
+    if not isinstance(value, str):
+        raise TypeError(f"--{name} must be a comma-separated string")
+    tokens = [token.strip() for token in value.split(",") if token.strip()]
+    if not tokens and not allow_empty:
+        raise ValueError(f"--{name} must not be empty")
+    try:
+        values = tuple(float(token) for token in tokens)
+    except ValueError as exc:
+        raise ValueError(f"--{name} contains a non-numeric value") from exc
+    if any(not math.isfinite(item) or item <= 0.0 for item in values):
+        raise ValueError(f"--{name} values must be finite and positive")
+    if len(set(values)) != len(values):
+        raise ValueError(f"--{name} values must be unique")
+    return values
 
 
 def validate_dp_aggzo_args(args: OurArguments) -> None:
@@ -452,25 +478,82 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
             "--oracle_mse_every_step_probe_batches cannot exceed the cached "
             "--oracle_mse_probe_batches pool"
         )
+    if args.oracle_mse_every_step_probe_policy not in {"rotating", "fixed_prefix"}:
+        raise ValueError(
+            "--oracle_mse_every_step_probe_policy must be rotating or fixed_prefix"
+        )
+    comparison_multipliers = _oracle_grid_values(
+        "oracle_mse_comparison_multipliers",
+        args.oracle_mse_comparison_multipliers,
+        allow_empty=False,
+    )
+    if sum(
+        math.isclose(value, 1.0, rel_tol=0.0, abs_tol=1e-12)
+        for value in comparison_multipliers
+    ) != 1:
+        raise ValueError(
+            "--oracle_mse_comparison_multipliers must contain exactly one 1.0"
+        )
+    _oracle_grid_values(
+        "oracle_mse_absolute_thresholds",
+        args.oracle_mse_absolute_thresholds,
+        allow_empty=True,
+    )
+    every_step_multipliers = (
+        args.oracle_mse_every_step_comparison_multipliers
+        or args.oracle_mse_comparison_multipliers
+    )
+    parsed_every_step = _oracle_grid_values(
+        "oracle_mse_every_step_comparison_multipliers",
+        every_step_multipliers,
+        allow_empty=False,
+    )
+    if sum(
+        math.isclose(value, 1.0, rel_tol=0.0, abs_tol=1e-12)
+        for value in parsed_every_step
+    ) != 1:
+        raise ValueError(
+            "--oracle_mse_every_step_comparison_multipliers must contain "
+            "exactly one 1.0"
+        )
+    _oracle_grid_values(
+        "oracle_mse_every_step_absolute_thresholds",
+        args.oracle_mse_every_step_absolute_thresholds,
+        allow_empty=True,
+    )
     if args.oracle_mse_every_step_enabled:
-        if not args.oracle_mse_training_controller:
-            raise ValueError(
-                "every-step oracle-MSE shadow requires "
-                "--oracle_mse_training_controller"
-            )
-        # These constraints are intentionally repeated here so future changes
-        # cannot accidentally make the every-step owner-only path look private.
+        # These constraints are intentionally explicit here: the shadow may be
+        # decoupled from the oracle training controller, but it still consumes
+        # exact current-batch coefficients and is never a private output.
         if (
-            args.method != "baseline"
+            not args.dpzero
+            or args.dp_epsilon <= 0
+            or args.trainer != "zo"
+            or args.method != "baseline"
             or args.n != 1
             or args.oracle_mse_primary_reference != "realized_batch_size"
             or args.logging_mode != "diagnostic_non_private"
             or args.privacy_rng_mode != "reproducible_non_private"
+            or args.random_direction_seed < 0
         ):
             raise ValueError(
-                "every-step oracle-MSE shadow requires baseline K=1, the "
-                "realized-batch reference, diagnostic_non_private logging, "
-                "and reproducible_non_private RNG"
+                "every-step oracle-MSE shadow requires private-mechanism "
+                "baseline K=1 ZO, the realized-batch reference, a persisted "
+                "direction seed, diagnostic_non_private logging, and "
+                "reproducible_non_private RNG"
+            )
+        effective_c_min = max(args.oracle_mse_c_min, args.slaclip_c_min)
+        if effective_c_min <= 0:
+            raise ValueError(
+                "every-step oracle-MSE shadow requires a strictly positive "
+                "effective C minimum"
+            )
+        if (
+            args.oracle_mse_c_max is not None
+            and args.oracle_mse_c_max < effective_c_min
+        ):
+            raise ValueError(
+                "--oracle_mse_c_max is below the mechanism-compatible oracle C minimum"
             )
 
 

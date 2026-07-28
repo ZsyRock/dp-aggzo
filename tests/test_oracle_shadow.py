@@ -117,6 +117,61 @@ def test_realized_mezo_reference_can_define_the_five_comparison_arms() -> None:
     )
 
 
+def test_wide_grid_and_absolute_anchor_share_noise_and_record_arm_provenance():
+    coefficients = torch.tensor([[2.0, 2.0]], dtype=torch.float64)
+    callback_updates = []
+
+    def branch(update: torch.Tensor) -> float:
+        callback_updates.append(update.clone())
+        return float(update.square().sum().item())
+
+    result = run_shadow_loss_experiment(
+        coefficients,
+        expected_batch_size=4,
+        noise_multiplier=6**0.5,
+        num_noise_pairs=2,
+        noise_seed=44,
+        branch_loss_callback=branch,
+        reference_loss_callback=lambda update: float(update.square().sum().item()),
+        primary_reference="realized_batch_size",
+        comparison_multipliers=(0.125, 0.5, 1.0, 2.0, 4.0),
+        absolute_thresholds=(10.0,),
+    )
+
+    c_mse = result.report["oracle"]["comparison_primary"]["threshold"]
+    assert c_mse == pytest.approx(1.6)
+    assert result.thresholds.tolist() == pytest.approx(
+        [0.2, 0.8, 1.6, 3.2, 6.4, 10.0]
+    )
+    arms = result.report["threshold_arms"]
+    assert [arm["arm_label"] for arm in arms] == [
+        "ratio:0.125",
+        "ratio:0.5",
+        "ratio:1",
+        "ratio:2",
+        "ratio:4",
+        "absolute:10",
+    ]
+    assert [arm["is_c_mse"] for arm in arms] == [
+        False,
+        False,
+        True,
+        False,
+        False,
+        False,
+    ]
+    assert arms[-1]["threshold_source"] == "absolute_threshold"
+    assert arms[-1]["threshold_ratio"] == pytest.approx(6.25)
+    assert arms[0]["clipped_example_count"] == 2
+    assert arms[0]["clipping_fraction"] == 1.0
+    assert arms[-1]["clipped_example_count"] == 0
+    assert arms[-1]["clipping_fraction"] == 0.0
+    assert result.report["inputs"]["coefficient_norm_quantiles"]["p50"] == 2.0
+    assert len(callback_updates) == 6 * 4
+    assert len(result.report["draw_rows"]) == 6 * 4
+    assert result.report["design"]["absolute_thresholds"] == [10.0]
+
+
 def test_primary_reference_rejects_unknown_value() -> None:
     with pytest.raises(ValueError, match="primary_reference"):
         run_shadow_loss_experiment(

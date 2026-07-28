@@ -8,6 +8,7 @@ from dp_aggzo.oracle_mse import (
     antithetic_standard_noises,
     clipped_aggregate,
     coefficient_aggregate,
+    comparison_arms,
     comparison_thresholds,
     exact_mse_threshold,
     mse_breakdown,
@@ -237,6 +238,49 @@ def test_comparison_thresholds_use_the_strict_five_multipliers():
     assert COMPARISON_MULTIPLIERS == (0.25, 0.5, 1.0, 1.5, 2.0)
     assert comparison_thresholds(4.0) == (1.0, 2.0, 4.0, 6.0, 8.0)
     assert comparison_thresholds(0.0) == (0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+def test_configurable_comparison_grid_keeps_relative_and_absolute_provenance():
+    arms = comparison_arms(
+        80.0,
+        comparison_multipliers=(0.125, 0.5, 1.0, 2.0, 4.0),
+        absolute_thresholds=(10.0,),
+    )
+
+    assert [arm.threshold for arm in arms] == pytest.approx(
+        [10.0, 40.0, 80.0, 160.0, 320.0, 10.0]
+    )
+    assert [arm.label for arm in arms] == [
+        "ratio:0.125",
+        "ratio:0.5",
+        "ratio:1",
+        "ratio:2",
+        "ratio:4",
+        "absolute:10",
+    ]
+    assert [arm.source for arm in arms][-1] == "absolute_threshold"
+    assert [index for index, arm in enumerate(arms) if arm.is_c_mse] == [2]
+    assert arms[-1].threshold_ratio == pytest.approx(0.125)
+
+
+@pytest.mark.parametrize(
+    "multipliers, absolutes, message",
+    [
+        ((0.5, 2.0), (), "exactly one 1.0"),
+        ((0.5, 1.0, 1.0), (), "unique"),
+        ((0.5, 1.0), (0.0,), "positive"),
+        ((0.5, 1.0), (10.0, 10.0), "unique"),
+    ],
+)
+def test_configurable_comparison_grid_rejects_ambiguous_designs(
+    multipliers, absolutes, message
+):
+    with pytest.raises(ValueError, match=message):
+        comparison_arms(
+            10.0,
+            comparison_multipliers=multipliers,
+            absolute_thresholds=absolutes,
+        )
 
 
 def test_antithetic_noise_is_local_float64_and_exactly_paired():
