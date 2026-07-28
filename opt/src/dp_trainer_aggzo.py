@@ -22,6 +22,7 @@ import glob
 import hashlib
 import io
 import inspect
+import json
 import math
 import os
 import random
@@ -31,6 +32,7 @@ import shutil
 import sys
 import time
 import warnings
+import dataclasses
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -159,12 +161,35 @@ from opacus.accountants.utils import get_noise_multiplier
 from dp_aggzo.mechanism import DPAggZOMechanism
 from dp_aggzo.oracle_every_step import EveryStepShadowWriter
 from dp_aggzo.oracle_mse import realized_batch_oracle_step
+from dp_aggzo.signed_oracle_feasibility import (
+    apply_raw_linear_moment_operator,
+    direction_reliability,
+    empirical_eta_optimized_loss_right_censoring_summary,
+    noiseless_bin_empirical_b,
+    objectives_from_fixed_b0_release_moments,
+    objectives_from_moments,
+    raw_exact_empirical_b,
+    raw_linear_operator_for_simulation,
+    right_censoring_summary,
+    sign_consistency,
+    simulate_joint_signed_release,
+    squared_mean_estimates,
+    summarize_candidate_optimum,
+)
 from dp_aggzo.signed_slaclip import (
+    reconstruct_signed_cdf,
     signed_oracle_diagnostics,
     signed_slaclip_config_from_namespace,
 )
 from dp_aggzo.oracle_artifacts import save_oracle_snapshot, verify_snapshot
-from dp_aggzo.oracle_shadow import run_shadow_loss_experiment
+from dp_aggzo.oracle_shadow import (
+    directional_finite_differences,
+    eta_quad_from_geometry,
+    fit_directional_quadratic,
+    run_c_eta_loss_surface,
+    run_selected_c_eta_pairs,
+    run_shadow_loss_experiment,
+)
 from dp_aggzo.runtime import (
     PrivacyTracker,
     RunArtifacts,
@@ -290,6 +315,7 @@ class OurTrainer(Trainer):
         self.dp_privacy_contract = None
         self._oracle_probe_batches_cache = None
         self._oracle_every_step_writer = None
+        self._signed_oracle_probe_batches_cache = None
 
     @staticmethod
     def _oracle_steps(args) -> Tuple[int, ...]:
@@ -297,6 +323,73 @@ class OurTrainer(Trainer):
         if not value:
             return ()
         return tuple(int(item.strip()) for item in value.split(",") if item.strip())
+
+    @staticmethod
+    def _signed_oracle_csv_floats(args, name: str) -> Tuple[float, ...]:
+        value = str(getattr(args, name, "")).strip()
+        if not value:
+            return ()
+        return tuple(
+            float(item.strip()) for item in value.split(",") if item.strip()
+        )
+
+    @classmethod
+    def _signed_oracle_steps(cls, args, max_steps: int) -> Tuple[int, ...]:
+        """Resolve explicit completed-step states and fractional checkpoints."""
+
+        if not bool(getattr(args, "signed_oracle_enabled", False)):
+            return ()
+        explicit = {
+            int(item.strip())
+            for item in str(getattr(args, "signed_oracle_steps", "")).split(",")
+            if item.strip()
+        }
+        fractions = cls._signed_oracle_csv_floats(
+            args, "signed_oracle_checkpoint_fractions"
+        )
+        resolved = explicit | {
+            min(int(max_steps) - 1, int(math.floor(value * int(max_steps))))
+            for value in fractions
+        }
+        return tuple(sorted(step for step in resolved if 0 <= step < int(max_steps)))
+
+    @classmethod
+    def _signed_oracle_should_run(cls, args, state_step: int, max_steps: int) -> bool:
+        return int(state_step) in cls._signed_oracle_steps(args, max_steps)
+
+    def _signed_oracle_record_skipped_state(
+        self, *, state_step: int, reason: str
+    ) -> None:
+        """Append an owner-only record when a scheduled Poisson batch is empty."""
+
+        output_dir = Path(
+            self.args.output_dir
+            if self.args.signed_oracle_output_dir is None
+            else self.args.signed_oracle_output_dir
+        )
+        output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        output_dir.chmod(0o700)
+        path = output_dir / "signed_oracle_skipped.jsonl"
+        payload = json.dumps(
+            {
+                "schema_version": 1,
+                "privacy_classification": "NON_PRIVATE_ORACLE_DIAGNOSTIC",
+                "state_step": int(state_step),
+                "mechanism_step_evaluated": int(state_step) + 1,
+                "reason": str(reason),
+            },
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ) + "\n"
+        descriptor = os.open(
+            str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600
+        )
+        try:
+            os.write(descriptor, payload.encode("utf-8"))
+        finally:
+            os.close(descriptor)
+        path.chmod(0o600)
 
     def _select_oracle_mse_training_threshold(
         self, coefficients: torch.Tensor
@@ -469,9 +562,109 @@ class OurTrainer(Trainer):
         return hashlib.sha256(buffer.getvalue()).hexdigest()
 
     @classmethod
+    def _signed_oracle_jsonable(cls, value: Any) -> Any:
+        """Convert diagnostic dataclasses/tensors to strict finite JSON values."""
+
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return {
+                field.name: cls._signed_oracle_jsonable(getattr(value, field.name))
+                for field in dataclasses.fields(value)
+            }
+        if isinstance(value, torch.Tensor):
+            detached = value.detach().cpu()
+            if detached.ndim == 0:
+                return cls._signed_oracle_jsonable(detached.item())
+            return cls._signed_oracle_jsonable(detached.tolist())
+        if isinstance(value, np.ndarray):
+            return cls._signed_oracle_jsonable(value.tolist())
+        if isinstance(value, np.generic):
+            return cls._signed_oracle_jsonable(value.item())
+        if isinstance(value, Mapping):
+            return {
+                str(key): cls._signed_oracle_jsonable(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, (tuple, list)):
+            return [cls._signed_oracle_jsonable(item) for item in value]
+        if isinstance(value, float):
+            return value if math.isfinite(value) else None
+        if isinstance(value, (str, int, bool)) or value is None:
+            return value
+        raise TypeError(
+            f"unsupported Signed-oracle JSON value: {type(value).__name__}"
+        )
+
+    @classmethod
+    def _signed_oracle_jsonl(cls, rows: Sequence[Mapping[str, Any]]) -> str:
+        rendered = [
+            json.dumps(
+                cls._signed_oracle_jsonable(dict(row)),
+                allow_nan=False,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            for row in rows
+        ]
+        return "".join(line + "\n" for line in rendered)
+
+    @staticmethod
+    def _signed_oracle_spearman(
+        left: Sequence[float], right: Sequence[float]
+    ) -> Optional[float]:
+        """Small dependency-free Spearman correlation with average tie ranks."""
+
+        if len(left) != len(right) or len(left) < 2:
+            return None
+
+        def ranks(values):
+            order = sorted(range(len(values)), key=lambda index: values[index])
+            result = [0.0] * len(values)
+            start = 0
+            while start < len(order):
+                end = start + 1
+                while end < len(order) and values[order[end]] == values[order[start]]:
+                    end += 1
+                rank = ((start + 1) + end) / 2.0
+                for position in range(start, end):
+                    result[order[position]] = rank
+                start = end
+            return result
+
+        left_rank = ranks(left)
+        right_rank = ranks(right)
+        left_mean = math.fsum(left_rank) / len(left_rank)
+        right_mean = math.fsum(right_rank) / len(right_rank)
+        left_centered = [value - left_mean for value in left_rank]
+        right_centered = [value - right_mean for value in right_rank]
+        denominator = math.sqrt(
+            math.fsum(value * value for value in left_centered)
+            * math.fsum(value * value for value in right_centered)
+        )
+        if denominator == 0.0:
+            return None
+        return float(
+            math.fsum(
+                x * y for x, y in zip(left_centered, right_centered)
+            )
+            / denominator
+        )
+
+    @classmethod
     def _oracle_states_equal(cls, left: Any, right: Any) -> bool:
         if isinstance(left, torch.Tensor) and isinstance(right, torch.Tensor):
             return bool(torch.equal(left.detach().cpu(), right.detach().cpu()))
+        if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
+            return bool(np.array_equal(left, right, equal_nan=True))
+        if isinstance(left, np.generic) and isinstance(right, np.generic):
+            if bool(left == right):
+                return True
+            return bool(
+                np.issubdtype(type(left), np.inexact)
+                and np.issubdtype(type(right), np.inexact)
+                and np.isnan(left)
+                and np.isnan(right)
+            )
         if isinstance(left, Mapping) and isinstance(right, Mapping):
             return set(left) == set(right) and all(
                 cls._oracle_states_equal(left[key], right[key]) for key in left
@@ -501,6 +694,31 @@ class OurTrainer(Trainer):
                 f"oracle-MSE requested {requested} probe batches but found {len(batches)}"
             )
         self._oracle_probe_batches_cache = batches
+        return batches
+
+    def _signed_oracle_probe_batches(self) -> List[Dict[str, Any]]:
+        """Return the fixed-prefix public probe used by every signed snapshot."""
+
+        if self._signed_oracle_probe_batches_cache is not None:
+            return self._signed_oracle_probe_batches_cache
+        if self.eval_dataset is None:
+            raise RuntimeError(
+                "signed oracle feasibility analysis requires a public probe dataset"
+            )
+        requested = int(self.args.signed_oracle_eval_num_batches)
+        batches: List[Dict[str, Any]] = []
+        for batch in self.get_eval_dataloader():
+            if not batch:
+                continue
+            batches.append(self._oracle_cpu_clone(batch))
+            if len(batches) == requested:
+                break
+        if len(batches) != requested:
+            raise RuntimeError(
+                f"signed oracle requested {requested} probe batches but found "
+                f"{len(batches)}"
+            )
+        self._signed_oracle_probe_batches_cache = batches
         return batches
 
     def _oracle_probe_loss_for_batches(
@@ -626,6 +844,533 @@ class OurTrainer(Trainer):
         torch.random.set_rng_state(state["torch_cpu"])
         if state["torch_cuda"] is not None:
             torch.cuda.set_rng_state_all(state["torch_cuda"])
+
+    def _signed_oracle_capture_guard_state(self, model: nn.Module) -> Dict[str, Any]:
+        """Capture every mutable state surface relevant to an oracle branch.
+
+        The Signed-SlaClip feasibility experiment is an analysis-only fork of
+        the current step.  It is not allowed to advance the live model,
+        optimizer, scheduler, scaler, trainer, mechanism, accountant, or RNG
+        streams.  Direction tensors remain seed-generated; only ordinary model
+        state and the small optimizer metadata are cloned here.
+        """
+
+        named_parameters = list(self.named_parameters_to_optim)
+        return {
+            "named_parameters": named_parameters,
+            "parameters": [
+                parameter.detach().clone(memory_format=torch.preserve_format)
+                for _name, parameter in named_parameters
+            ],
+            "gradients": [
+                None
+                if parameter.grad is None
+                else parameter.grad.detach().clone(
+                    memory_format=torch.preserve_format
+                )
+                for _name, parameter in named_parameters
+            ],
+            "named_buffers": list(model.named_buffers()),
+            "buffers": [
+                buffer.detach().clone(memory_format=torch.preserve_format)
+                for _name, buffer in model.named_buffers()
+            ],
+            "optimizer": (
+                None
+                if self.optimizer is None
+                else copy.deepcopy(self.optimizer.state_dict())
+            ),
+            "scheduler": (
+                None
+                if self.lr_scheduler is None
+                else copy.deepcopy(self.lr_scheduler.state_dict())
+            ),
+            "scaler": (
+                None
+                if getattr(self, "scaler", None) is None
+                else copy.deepcopy(self.scaler.state_dict())
+            ),
+            "trainer_state": copy.deepcopy(self.state.__dict__),
+            "trainer_control": copy.deepcopy(self.control.__dict__),
+            "model_training": bool(model.training),
+            "module_training_modes": [
+                (module, bool(module.training)) for module in model.modules()
+            ],
+            "global_rng": self._oracle_capture_global_rng(),
+            "mechanism": (
+                None
+                if self.dp_mechanism is None
+                else copy.deepcopy(self.dp_mechanism.state_dict())
+            ),
+            "privacy": (
+                None
+                if self.privacy_tracker is None
+                else copy.deepcopy(self.privacy_tracker.state_dict())
+            ),
+        }
+
+    def _signed_oracle_restore_guard_state(
+        self, model: nn.Module, frozen: Mapping[str, Any]
+    ) -> None:
+        """Restore a state captured by `_signed_oracle_capture_guard_state`."""
+
+        self._oracle_restore_parameters(
+            frozen["named_parameters"], frozen["parameters"]
+        )
+        with torch.no_grad():
+            for (_name, parameter), gradient in zip(
+                frozen["named_parameters"], frozen["gradients"]
+            ):
+                if gradient is None:
+                    parameter.grad = None
+                elif parameter.grad is None:
+                    parameter.grad = gradient.detach().clone()
+                else:
+                    parameter.grad.copy_(gradient)
+            for (_name, buffer), saved in zip(
+                frozen["named_buffers"], frozen["buffers"]
+            ):
+                buffer.copy_(saved)
+        if self.optimizer is not None and frozen["optimizer"] is not None:
+            self.optimizer.load_state_dict(copy.deepcopy(frozen["optimizer"]))
+        if self.lr_scheduler is not None and frozen["scheduler"] is not None:
+            self.lr_scheduler.load_state_dict(copy.deepcopy(frozen["scheduler"]))
+        if getattr(self, "scaler", None) is not None and frozen["scaler"] is not None:
+            self.scaler.load_state_dict(copy.deepcopy(frozen["scaler"]))
+        self.state.__dict__.clear()
+        self.state.__dict__.update(copy.deepcopy(frozen["trainer_state"]))
+        self.control.__dict__.clear()
+        self.control.__dict__.update(copy.deepcopy(frozen["trainer_control"]))
+        for module, training in frozen["module_training_modes"]:
+            module.training = bool(training)
+        if self.dp_mechanism is not None and frozen["mechanism"] is not None:
+            self.dp_mechanism.load_state_dict(copy.deepcopy(frozen["mechanism"]))
+        if self.privacy_tracker is not None and frozen["privacy"] is not None:
+            # Loading is normally a no-op in this diagnostic.  Keeping the
+            # restore explicit makes exception paths safe if a future callback
+            # accidentally touches the accountant.
+            if not self._oracle_states_equal(
+                self.privacy_tracker.state_dict(), frozen["privacy"]
+            ):
+                self.privacy_tracker.load_state_dict(
+                    copy.deepcopy(frozen["privacy"])
+                )
+        self._oracle_restore_global_rng(frozen["global_rng"])
+
+    def _signed_oracle_guard_audit(
+        self, model: nn.Module, frozen: Mapping[str, Any]
+    ) -> Dict[str, bool]:
+        """Return a strict post-restore equality audit for the live trajectory."""
+
+        checks = {
+            "parameters_unchanged": all(
+                torch.equal(parameter.detach(), saved)
+                for (_name, parameter), saved in zip(
+                    frozen["named_parameters"], frozen["parameters"]
+                )
+            ),
+            "buffers_unchanged": all(
+                torch.equal(buffer.detach(), saved)
+                for (_name, buffer), saved in zip(
+                    frozen["named_buffers"], frozen["buffers"]
+                )
+            ),
+            "gradients_unchanged": all(
+                (parameter.grad is None and saved is None)
+                or (
+                    parameter.grad is not None
+                    and saved is not None
+                    and torch.equal(parameter.grad.detach(), saved)
+                )
+                for (_name, parameter), saved in zip(
+                    frozen["named_parameters"], frozen["gradients"]
+                )
+            ),
+            "optimizer_unchanged": (
+                frozen["optimizer"] is None
+                or self._oracle_states_equal(
+                    self.optimizer.state_dict(), frozen["optimizer"]
+                )
+            ),
+            "scheduler_unchanged": (
+                frozen["scheduler"] is None
+                or self._oracle_states_equal(
+                    self.lr_scheduler.state_dict(), frozen["scheduler"]
+                )
+            ),
+            "scaler_unchanged": (
+                frozen["scaler"] is None
+                or self._oracle_states_equal(
+                    self.scaler.state_dict(), frozen["scaler"]
+                )
+            ),
+            "trainer_state_unchanged": self._oracle_states_equal(
+                self.state.__dict__, frozen["trainer_state"]
+            ),
+            "trainer_control_unchanged": self._oracle_states_equal(
+                self.control.__dict__, frozen["trainer_control"]
+            ),
+            "model_mode_unchanged": all(
+                bool(module.training) == bool(training)
+                for module, training in frozen["module_training_modes"]
+            ),
+            "mechanism_unchanged": (
+                frozen["mechanism"] is None
+                or self._oracle_states_equal(
+                    self.dp_mechanism.state_dict(), frozen["mechanism"]
+                )
+            ),
+            "accountant_unchanged": (
+                frozen["privacy"] is None
+                or self._oracle_states_equal(
+                    self.privacy_tracker.state_dict(), frozen["privacy"]
+                )
+            ),
+            "global_rng_unchanged": self._oracle_states_equal(
+                self._oracle_capture_global_rng(), frozen["global_rng"]
+            ),
+        }
+        return checks
+
+    def _signed_oracle_threshold_grids(
+        self, observation_threshold: float
+    ) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+        """Return the full oracle/loss grid and reconstructible bin grid."""
+
+        clip = float(observation_threshold)
+        bins = int(self.args.signed_oracle_num_bins)
+        multipliers = self._signed_oracle_csv_floats(
+            self.args, "signed_oracle_c_multipliers"
+        )
+        boundaries = tuple(clip * index / bins for index in range(1, bins + 1))
+        # The loss surface includes every bin boundary as requested.  Exact
+        # float de-duplication is stabilized by a scale-aware decimal key.
+        values = [clip * multiplier for multiplier in multipliers] + list(boundaries)
+        scale = max(1.0, abs(clip))
+        unique: Dict[int, float] = {}
+        for value in values:
+            key = int(round(value / scale * 10**14))
+            unique[key] = float(value)
+        full = tuple(sorted(unique.values()))
+        return full, boundaries
+
+    def _signed_oracle_learning_rates(self, anchor_learning_rate: float) -> Tuple[float, ...]:
+        multipliers = self._signed_oracle_csv_floats(
+            self.args, "signed_oracle_eta_multipliers"
+        )
+        return tuple(float(anchor_learning_rate) * value for value in multipliers)
+
+    def _signed_oracle_restore_branch_state(
+        self, model: nn.Module, frozen: Mapping[str, Any]
+    ) -> None:
+        """Cheap per-branch restore; full optimizer/runtime restore occurs outside."""
+
+        self._oracle_restore_parameters(
+            frozen["named_parameters"], frozen["parameters"]
+        )
+        with torch.no_grad():
+            for (_name, buffer), saved in zip(
+                frozen["named_buffers"], frozen["buffers"]
+            ):
+                buffer.copy_(saved)
+            for (_name, parameter), gradient in zip(
+                frozen["named_parameters"], frozen["gradients"]
+            ):
+                if gradient is None:
+                    parameter.grad = None
+                elif parameter.grad is None:
+                    parameter.grad = gradient.detach().clone()
+                else:
+                    parameter.grad.copy_(gradient)
+        for module, training in frozen["module_training_modes"]:
+            module.training = bool(training)
+        self._oracle_restore_global_rng(frozen["global_rng"])
+
+    def _signed_oracle_projected_moments(
+        self,
+        releases: torch.Tensor,
+        *,
+        observation_threshold: float,
+        num_bins: int,
+        total_mass: float,
+        project: bool,
+    ) -> Dict[str, Any]:
+        """PAVA/plugin moment curves for fixed-B0 joint releases.
+
+        This loop is over diagnostic Gaussian repeats, never over examples.
+        Raw affine moments and their analytic covariance are computed by
+        :mod:`signed_oracle_feasibility`; values returned here are explicitly
+        nonlinear plugin estimates and carry no unbiasedness claim.
+        """
+
+        if releases.ndim != 2 or releases.shape[1] != 1 + 2 * num_bins:
+            raise ValueError("signed joint releases must have shape [R, 1+2K]")
+        lambda_t = float(observation_threshold) / math.sqrt(num_bins)
+        width = float(observation_threshold) / num_bins
+        dtype = releases.dtype
+        device = releases.device
+        midpoint = (
+            torch.arange(num_bins, dtype=dtype, device=device) + 0.5
+        ) * width
+        lower = torch.arange(num_bins, dtype=dtype, device=device) * width
+        upper = lower + width
+        means = []
+        second_mid = []
+        second_lower = []
+        second_upper = []
+        cdf_logs = []
+        for release in releases:
+            reconstruction = reconstruct_signed_cdf(
+                release[0],
+                release[1 : 1 + num_bins] / lambda_t,
+                release[1 + num_bins :] / lambda_t,
+                float(observation_threshold),
+                project=bool(project),
+                total_mass=float(total_mass),
+            )
+            means.append(torch.cumsum(reconstruction.signed_survival_imbalance * width, 0))
+            second_mid.append(
+                torch.cumsum(2.0 * width * midpoint * reconstruction.s_abs, 0)
+            )
+            second_lower.append(
+                torch.cumsum(2.0 * width * lower * reconstruction.s_abs, 0)
+            )
+            second_upper.append(
+                torch.cumsum(2.0 * width * upper * reconstruction.s_abs, 0)
+            )
+            cdf_logs.append(reconstruction.as_log_dict())
+        return {
+            "clipped_first_moment": torch.stack(means, dim=0),
+            "clipped_second_moment_midpoint": torch.stack(second_mid, dim=0),
+            "clipped_second_moment_bin_endpoint_lower": torch.stack(
+                second_lower, dim=0
+            ),
+            "clipped_second_moment_bin_endpoint_upper": torch.stack(
+                second_upper, dim=0
+            ),
+            "cdf_repeats": cdf_logs,
+            "projection_applied": bool(project),
+            "statistical_claim": (
+                "nonlinear PAVA/plugin estimator; no analytic unbiasedness or "
+                "raw-linear covariance claim"
+            ),
+        }
+
+    def _signed_oracle_loss_surface_reports(
+        self,
+        model: nn.Module,
+        *,
+        coefficients: torch.Tensor,
+        random_seeds: Sequence[int],
+        frozen: Mapping[str, Any],
+        frozen_train_batches: Sequence[Mapping[str, Any]],
+        probe_batches: Sequence[Mapping[str, Any]],
+        thresholds: Sequence[float],
+        learning_rates: Sequence[float],
+        noise_seed: int,
+    ) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor]]:
+        """Run train/probe C-by-eta surfaces from one immutable state."""
+
+        configured_mode = str(self.args.signed_oracle_step_mode)
+        step_modes = (
+            ("plain_directional_step", "native_optimizer_step")
+            if configured_mode == "both"
+            else (configured_mode,)
+        )
+        objectives = {
+            "frozen_train_minibatch": frozen_train_batches,
+            "fixed_public_probe": probe_batches,
+        }
+        total_draws = int(self.args.signed_oracle_num_noise_repeats)
+        antithetic = bool(self.args.signed_oracle_use_antithetic_noise)
+        paired = bool(self.args.signed_oracle_use_paired_noise)
+        reports: Dict[str, Any] = {}
+        tensors: Dict[str, torch.Tensor] = {}
+
+        for objective_name, batches in objectives.items():
+            reports[objective_name] = {}
+            self._signed_oracle_restore_branch_state(model, frozen)
+            loss_before = self._oracle_probe_loss_for_batches(model, batches)
+            self._signed_oracle_restore_branch_state(model, frozen)
+
+            for step_mode in step_modes:
+                apply_decay = step_mode == "native_optimizer_step"
+
+                def branch_loss(update, learning_rate, _context):
+                    self._signed_oracle_restore_branch_state(model, frozen)
+                    try:
+                        self._oracle_apply_update(
+                            update,
+                            random_seeds,
+                            float(learning_rate),
+                            apply_weight_decay=apply_decay,
+                        )
+                        return self._oracle_probe_loss_for_batches(model, batches)
+                    finally:
+                        self._signed_oracle_restore_branch_state(model, frozen)
+
+                surface = run_c_eta_loss_surface(
+                    coefficients,
+                    thresholds,
+                    learning_rates,
+                    expected_batch_size=float(
+                        self.dp_mechanism.expected_batch_size
+                    ),
+                    noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+                    num_noise_repeats=total_draws,
+                    noise_seed=int(noise_seed),
+                    loss_callback=branch_loss,
+                    antithetic=antithetic,
+                    use_paired_noise=paired,
+                    emulate_mechanism_dtype=True,
+                    step_mode=step_mode,
+                    objective_name=objective_name,
+                    objective_context={
+                        "state_step": int(self.state.global_step),
+                        "probe_batches_sha256": self._oracle_object_sha256(batches),
+                    },
+                    loss_before=loss_before,
+                    nonprivate_reference="realized_batch_size",
+                )
+                reports[objective_name][step_mode] = dict(surface.report)
+                tensors[
+                    f"analysis/surface_noises_{objective_name}_{step_mode}.pt"
+                ] = surface.standard_noises.detach().cpu()
+        self._signed_oracle_restore_branch_state(model, frozen)
+        return reports, tensors
+
+    def _signed_oracle_selected_pair_report(
+        self,
+        model: nn.Module,
+        *,
+        coefficients: torch.Tensor,
+        random_seeds: Sequence[int],
+        frozen: Mapping[str, Any],
+        probe_batches: Sequence[Mapping[str, Any]],
+        named_pairs: Mapping[str, Tuple[float, float]],
+        noise_seed: int,
+        step_mode: str,
+    ) -> Tuple[Dict[str, Any], torch.Tensor]:
+        """Evaluate exact off-grid policy pairs with the surface CRN stream."""
+
+        self._signed_oracle_restore_branch_state(model, frozen)
+        loss_before = self._oracle_probe_loss_for_batches(model, probe_batches)
+        self._signed_oracle_restore_branch_state(model, frozen)
+        apply_decay = step_mode == "native_optimizer_step"
+
+        def branch_loss(update, learning_rate, _context):
+            self._signed_oracle_restore_branch_state(model, frozen)
+            try:
+                self._oracle_apply_update(
+                    update,
+                    random_seeds,
+                    float(learning_rate),
+                    apply_weight_decay=apply_decay,
+                )
+                return self._oracle_probe_loss_for_batches(model, probe_batches)
+            finally:
+                self._signed_oracle_restore_branch_state(model, frozen)
+
+        result = run_selected_c_eta_pairs(
+            coefficients,
+            named_pairs,
+            expected_batch_size=float(self.dp_mechanism.expected_batch_size),
+            noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+            num_noise_repeats=int(self.args.signed_oracle_num_noise_repeats),
+            noise_seed=int(noise_seed),
+            loss_callback=branch_loss,
+            use_paired_noise=bool(self.args.signed_oracle_use_paired_noise),
+            antithetic=bool(self.args.signed_oracle_use_antithetic_noise),
+            emulate_mechanism_dtype=True,
+            step_mode=step_mode,
+            objective_name="fixed_public_probe",
+            objective_context={
+                "state_step": int(self.state.global_step),
+                "purpose": "exact_selected_policy_pair_evaluation",
+                "probe_batches_sha256": self._oracle_object_sha256(probe_batches),
+            },
+            loss_before=loss_before,
+            nonprivate_reference="realized_batch_size",
+        )
+        self._signed_oracle_restore_branch_state(model, frozen)
+        return dict(result.report), result.standard_noises.detach().cpu()
+
+    def _signed_oracle_direction_geometry(
+        self,
+        model: nn.Module,
+        *,
+        random_seeds: Sequence[int],
+        frozen: Mapping[str, Any],
+        frozen_train_batches: Sequence[Mapping[str, Any]],
+        probe_batches: Sequence[Mapping[str, Any]],
+        plain_surface_reports: Mapping[str, Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        """Estimate directional derivatives/curvature and fit observed paths."""
+
+        radii = self._signed_oracle_csv_floats(
+            self.args, "signed_oracle_finite_difference_radii"
+        )
+        objectives = {
+            "frozen_train_minibatch": frozen_train_batches,
+            "fixed_public_probe": probe_batches,
+        }
+        reports: Dict[str, Any] = {}
+        for objective_name, batches in objectives.items():
+            self._signed_oracle_restore_branch_state(model, frozen)
+            center_loss = self._oracle_probe_loss_for_batches(model, batches)
+
+            def directional_loss(displacement, _context):
+                self._signed_oracle_restore_branch_state(model, frozen)
+                try:
+                    self._oracle_apply_update(
+                        torch.ones(1, dtype=torch.float64, device=self.args.device),
+                        random_seeds,
+                        float(displacement),
+                        apply_weight_decay=False,
+                    )
+                    return self._oracle_probe_loss_for_batches(model, batches)
+                finally:
+                    self._signed_oracle_restore_branch_state(model, frozen)
+
+            finite_difference = directional_finite_differences(
+                directional_loss,
+                radii,
+                step_mode="plain_directional_step",
+                objective_name=objective_name,
+                objective_context={
+                    "state_step": int(self.state.global_step),
+                    "path": "psi(a)=L(theta-a*z)",
+                },
+                center_loss=center_loss,
+            )
+            surface_report = plain_surface_reports[objective_name][
+                "plain_directional_step"
+            ]
+            valid_rows = [
+                row
+                for row in surface_report["draw_rows"]
+                if row.get("valid") and row.get("loss_after") is not None
+            ]
+            displacements = [
+                float(row["learning_rate"]) * float(row["noisy_scale"])
+                for row in valid_rows
+            ]
+            observed_losses = [float(row["loss_after"]) for row in valid_rows]
+            # Include the exact centre once; repeated noisy displacements remain
+            # legitimate weighted observations of the same directional path.
+            displacements.append(0.0)
+            observed_losses.append(float(center_loss))
+            fit = fit_directional_quadratic(displacements, observed_losses)
+            reports[objective_name] = {
+                "finite_difference": dict(finite_difference.report),
+                "quadratic_fit": fit.as_report(),
+                "fit_source": (
+                    "valid plain-directional Cxeta noisy branches plus frozen centre"
+                ),
+                "fit_displacement_count": len(displacements),
+            }
+        self._signed_oracle_restore_branch_state(model, frozen)
+        return reports
 
     @staticmethod
     def _oracle_restore_parameters(
@@ -1111,6 +1856,2124 @@ class OurTrainer(Trainer):
             "evaluation_data_assumption": "public_probe_required_not_verified",
             "exact_resume_certified": False,
         }
+
+    def _run_signed_oracle_snapshot(
+        self,
+        model: nn.Module,
+        inputs: Mapping[str, Any],
+        coefficients: torch.Tensor,
+        random_seeds: Sequence[int],
+        batch_sampler: Any,
+    ) -> Path:
+        """Run the NON-PRIVATE Signed-SlaClip C/LR feasibility study.
+
+        The hook is called after the scalar finite-difference coefficients have
+        been measured and before the real mechanism release.  Every branch is
+        restored to this exact implementation state; no branch calls the real
+        mechanism or privacy accountant.
+        """
+
+        if coefficients.ndim != 2 or coefficients.shape[0] != 1:
+            raise ValueError("signed oracle requires scalar coefficients [1, B]")
+        if coefficients.shape[1] <= 0:
+            raise ValueError("signed oracle requires a nonempty realized batch")
+        if self.dp_mechanism is None or self.privacy_tracker is None:
+            raise RuntimeError("signed oracle requires an initialized DP runtime")
+        if int(self.args.world_size) != 1:
+            raise RuntimeError(
+                "signed oracle feasibility snapshots currently require one process; "
+                "distributed shards would need an explicit coefficient gather"
+            )
+
+        state_step = int(self.state.global_step)
+        frozen = self._signed_oracle_capture_guard_state(model)
+        owner_inputs = self._oracle_cpu_clone(inputs)
+        frozen_train_batches = [owner_inputs]
+        tensors: Dict[str, Any] = {
+            "analysis/current_training_minibatch.pt": owner_inputs,
+            "analysis/direction_seeds.pt": torch.tensor(
+                [int(seed) for seed in random_seeds], dtype=torch.int64
+            ),
+        }
+        try:
+            probe_batches = self._signed_oracle_probe_batches()
+            observation_threshold = float(self.dp_mechanism.clip_threshold)
+            anchor_learning_rate = float(self._get_learning_rate())
+            expected_batch_size = float(self.dp_mechanism.expected_batch_size)
+            noise_multiplier = float(self.dp_mechanism.noise_multiplier)
+            realized_batch_size = int(coefficients.shape[1])
+            num_bins = int(self.args.signed_oracle_num_bins)
+            iid_proxy_enabled = bool(self.args.signed_oracle_compute_iid_proxy)
+            scales = coefficients[0].detach()
+            full_thresholds, visible_thresholds = (
+                self._signed_oracle_threshold_grids(observation_threshold)
+            )
+            learning_rates = self._signed_oracle_learning_rates(
+                anchor_learning_rate
+            )
+            full_c = torch.tensor(
+                full_thresholds,
+                dtype=torch.float64,
+                device=scales.device,
+            )
+            visible_c = torch.tensor(
+                visible_thresholds,
+                dtype=torch.float64,
+                device=scales.device,
+            )
+            tensors["analysis/full_threshold_grid.pt"] = full_c.detach().cpu()
+            tensors["analysis/visible_bin_threshold_grid.pt"] = (
+                visible_c.detach().cpu()
+            )
+
+            seed_digest = hashlib.blake2b(
+                f"signed-oracle-v1:{int(self.args.signed_oracle_seed)}:{state_step}".encode(
+                    "utf-8"
+                ),
+                digest_size=8,
+            ).digest()
+            diagnostic_seed = int.from_bytes(seed_digest, "big") & ((1 << 63) - 1)
+
+            raw = raw_exact_empirical_b(
+                scales,
+                full_c,
+                expected_batch_size=expected_batch_size,
+                noise_multiplier=noise_multiplier,
+            )
+            raw_visible = raw_exact_empirical_b(
+                scales,
+                visible_c,
+                expected_batch_size=expected_batch_size,
+                noise_multiplier=noise_multiplier,
+            )
+            reliability = direction_reliability(
+                raw.objectives.aggregate_mean_b0,
+                raw.objectives.noise_variance,
+                raw.objectives.q_iid_fixed_b_proxy,
+            )
+            full_rho_optimum = summarize_candidate_optimum(
+                full_c,
+                raw.objectives.rho_fixed,
+                mode="max",
+                objective_name="raw_exact_rho_fixed",
+            )
+            full_rho_iid_optimum = (
+                summarize_candidate_optimum(
+                    full_c,
+                    raw.objectives.rho_iid_fixed_b_proxy,
+                    mode="max",
+                    objective_name="raw_exact_rho_iid_fixed_B_proxy",
+                )
+                if iid_proxy_enabled
+                else None
+            )
+            raw_visible_rho_optimum = summarize_candidate_optimum(
+                visible_c,
+                raw_visible.objectives.rho_fixed,
+                mode="max",
+                objective_name="raw_exact_bin_aligned_visible_rho_fixed",
+            )
+            full_rho_selected_c = float(
+                full_thresholds[int(full_rho_optimum.indices.item())]
+            )
+            full_rho_iid_selected_c = (
+                None
+                if full_rho_iid_optimum is None
+                else float(
+                    full_thresholds[
+                        int(full_rho_iid_optimum.indices.item())
+                    ]
+                )
+            )
+            raw_visible_rho_selected_c = float(
+                visible_thresholds[int(raw_visible_rho_optimum.indices.item())]
+            )
+            raw_bin_aligned_rho_censoring = {
+                "restriction": (
+                    "positive Signed-SlaClip bin boundaries at or below C_obs"
+                ),
+                "full_grid_optimum_threshold": full_rho_selected_c,
+                "full_grid_optimum_rho": float(full_rho_optimum.values.item()),
+                "restricted_optimum_threshold": raw_visible_rho_selected_c,
+                "restricted_optimum_rho": float(
+                    raw_visible_rho_optimum.values.item()
+                ),
+                "rho_regret_from_bin_aligned_restriction": float(
+                    full_rho_optimum.values.item()
+                    - raw_visible_rho_optimum.values.item()
+                ),
+                "restricted_optimum_at_C_obs": bool(
+                    raw_visible_rho_optimum.at_right_boundary.item()
+                ),
+            }
+            censoring = right_censoring_summary(
+                scales,
+                full_c,
+                raw.objectives.rho_fixed,
+                observation_threshold=observation_threshold,
+                mode="max",
+                objective_name="raw_exact_rho_fixed",
+            )
+
+            noiseless_report: Optional[Dict[str, Any]] = None
+            noiseless_objectives = None
+            noiseless_optimum = None
+            if bool(self.args.signed_oracle_simulate_noiseless_bins):
+                noiseless = noiseless_bin_empirical_b(
+                    scales,
+                    observation_threshold=observation_threshold,
+                    num_bins=num_bins,
+                    candidates=visible_c,
+                )
+                noiseless_objectives = objectives_from_moments(
+                    noiseless.reconstruction.clipped_mean.to(torch.float64),
+                    noiseless.reconstruction.clipped_second_moment_midpoint.to(
+                        torch.float64
+                    ),
+                    visible_c,
+                    batch_size=realized_batch_size,
+                    expected_batch_size=expected_batch_size,
+                    noise_multiplier=noise_multiplier,
+                )
+                noiseless_rows = []
+                for index, threshold in enumerate(visible_thresholds):
+                    exact_mu = float(
+                        raw_visible.clipped_mean_empirical_b[index].item()
+                    )
+                    exact_nu = float(
+                        raw_visible.clipped_second_moment_empirical_b[index].item()
+                    )
+                    estimate_mu = float(
+                        noiseless.reconstruction.clipped_mean[index].item()
+                    )
+                    estimate_nu = float(
+                        noiseless.reconstruction.clipped_second_moment_midpoint[
+                            index
+                        ].item()
+                    )
+                    noiseless_rows.append(
+                        {
+                            "reconstruction_level": "noiseless_bin_empirical_B",
+                            "threshold_index": index,
+                            "threshold": float(threshold),
+                            "threshold_ratio_to_C_obs": float(
+                                threshold / observation_threshold
+                            ),
+                            "exact_clipped_mean": exact_mu,
+                            "estimated_clipped_mean": estimate_mu,
+                            "clipped_mean_error": estimate_mu - exact_mu,
+                            "clipped_mean_absolute_error": abs(
+                                estimate_mu - exact_mu
+                            ),
+                            "clipped_mean_relative_error": (
+                                None
+                                if abs(exact_mu) <= 1e-15
+                                else abs(estimate_mu - exact_mu) / abs(exact_mu)
+                            ),
+                            "exact_clipped_second_moment": exact_nu,
+                            "estimated_clipped_second_moment_midpoint": estimate_nu,
+                            "clipped_second_moment_error": estimate_nu - exact_nu,
+                            "clipped_second_moment_absolute_error": abs(
+                                estimate_nu - exact_nu
+                            ),
+                            "clipped_second_moment_relative_error": (
+                                None
+                                if abs(exact_nu) <= 1e-15
+                                else abs(estimate_nu - exact_nu) / abs(exact_nu)
+                            ),
+                            "finite_bin_lower": float(
+                                noiseless.reconstruction.clipped_second_moment_bin_endpoint_lower[
+                                    index
+                                ].item()
+                            ),
+                            "finite_bin_upper": float(
+                                noiseless.reconstruction.clipped_second_moment_bin_endpoint_upper[
+                                    index
+                                ].item()
+                            ),
+                            "rho_fixed": float(
+                                noiseless_objectives.rho_fixed[index].item()
+                            ),
+                            "exact_Q_fixed_actual": float(
+                                raw_visible.objectives.q_fixed[index].item()
+                            ),
+                            "estimated_Q_fixed_actual": float(
+                                noiseless_objectives.q_fixed[index].item()
+                            ),
+                            "Q_fixed_error": float(
+                                (
+                                    noiseless_objectives.q_fixed[index]
+                                    - raw_visible.objectives.q_fixed[index]
+                                ).item()
+                            ),
+                            "exact_rho_fixed_actual": float(
+                                raw_visible.objectives.rho_fixed[index].item()
+                            ),
+                            "rho_fixed_error": float(
+                                (
+                                    noiseless_objectives.rho_fixed[index]
+                                    - raw_visible.objectives.rho_fixed[index]
+                                ).item()
+                            ),
+                            "lr_factor_fixed_standard": float(
+                                noiseless_objectives.lr_factor_fixed_standard[
+                                    index
+                                ].item()
+                            ),
+                            "exact_lr_factor_fixed_standard": float(
+                                raw_visible.objectives.lr_factor_fixed_standard[
+                                    index
+                                ].item()
+                            ),
+                            "rho_iid_fixed_B_proxy": float(
+                                noiseless_objectives.rho_iid_fixed_b_proxy[
+                                    index
+                                ].item()
+                            ) if iid_proxy_enabled else None,
+                        }
+                    )
+                noiseless_optimum = summarize_candidate_optimum(
+                    visible_c,
+                    noiseless_objectives.rho_fixed,
+                    mode="max",
+                    objective_name="noiseless_bin_rho_fixed",
+                )
+                noiseless_report = {
+                    "reconstruction_level": "noiseless_bin_empirical_B",
+                    "normalization": "empirical realized B; isolates finite-K error",
+                    "rows": noiseless_rows,
+                    "selected_threshold": float(
+                        visible_thresholds[
+                            int(noiseless_optimum.indices.item())
+                        ]
+                    ),
+                    "selected_at_C_obs": bool(
+                        noiseless_optimum.at_right_boundary.item()
+                    ),
+                    "max_extended_vector_norm": float(
+                        noiseless.per_example_extended_norms.max().item()
+                    ),
+                    "norm_bound_C_obs": observation_threshold,
+                    "first_moment_boundary_identity": (
+                        "exact from noiseless bin averages at aligned boundaries"
+                    ),
+                    "second_moment_quadrature": (
+                        "midpoint estimate with bin-endpoint lower/upper values"
+                    ),
+                }
+
+            noisy_report: Optional[Dict[str, Any]] = None
+            noisy_reconstruction_rows: List[Dict[str, Any]] = []
+            noisy_optimum_objects: Dict[str, Any] = {}
+            noisy_objective_curves: Dict[str, Any] = {}
+            if bool(self.args.signed_oracle_simulate_noisy_release):
+                simulation = simulate_joint_signed_release(
+                    scales,
+                    observation_threshold=observation_threshold,
+                    num_bins=num_bins,
+                    expected_batch_size=expected_batch_size,
+                    noise_multiplier=noise_multiplier,
+                    num_repeats=int(
+                        self.args.signed_oracle_signed_release_repeats
+                    ),
+                    seed=diagnostic_seed ^ 0x534C41434C4950,
+                    sampling_mode="fixed_realized_batch",
+                    antithetic=bool(
+                        self.args.signed_oracle_use_antithetic_noise
+                    ),
+                )
+                operator = raw_linear_operator_for_simulation(
+                    simulation, visible_c
+                )
+                raw_reconstruction = apply_raw_linear_moment_operator(
+                    simulation.releases,
+                    operator,
+                    reconstruction_level=simulation.reconstruction_level,
+                )
+                mean_variance = torch.diagonal(
+                    operator.clipped_mean_covariance
+                )
+                squared = squared_mean_estimates(
+                    raw_reconstruction.clipped_mean,
+                    mean_variance,
+                )
+                noisy_objectives_raw = objectives_from_fixed_b0_release_moments(
+                    raw_reconstruction.clipped_mean,
+                    raw_reconstruction.clipped_second_moment_midpoint,
+                    operator.candidates,
+                    expected_batch_size=expected_batch_size,
+                    noise_multiplier=noise_multiplier,
+                    mean_square=squared.raw_square,
+                )
+                noisy_objectives_debiased = (
+                    objectives_from_fixed_b0_release_moments(
+                        raw_reconstruction.clipped_mean,
+                        raw_reconstruction.clipped_second_moment_midpoint,
+                        operator.candidates,
+                        expected_batch_size=expected_batch_size,
+                        noise_multiplier=noise_multiplier,
+                        mean_square=squared.analytically_debiased_square,
+                    )
+                )
+                noisy_objectives_lcb = objectives_from_fixed_b0_release_moments(
+                    raw_reconstruction.clipped_mean,
+                    raw_reconstruction.clipped_second_moment_midpoint,
+                    operator.candidates,
+                    expected_batch_size=expected_batch_size,
+                    noise_multiplier=noise_multiplier,
+                    mean_square=squared.confidence_lower_square,
+                )
+                projected = self._signed_oracle_projected_moments(
+                    simulation.releases,
+                    observation_threshold=observation_threshold,
+                    num_bins=num_bins,
+                    total_mass=realized_batch_size / expected_batch_size,
+                    project=bool(self.args.signed_oracle_cdf_projection),
+                )
+                projected_objectives = objectives_from_fixed_b0_release_moments(
+                    projected["clipped_first_moment"],
+                    projected["clipped_second_moment_midpoint"],
+                    operator.candidates,
+                    expected_batch_size=expected_batch_size,
+                    noise_multiplier=noise_multiplier,
+                )
+                raw_optima = summarize_candidate_optimum(
+                    operator.candidates,
+                    noisy_objectives_raw.rho_fixed,
+                    mode="max",
+                    objective_name="noisy_raw_square_rho_fixed",
+                )
+                debiased_optima = summarize_candidate_optimum(
+                    operator.candidates,
+                    noisy_objectives_debiased.rho_fixed,
+                    mode="max",
+                    objective_name="noisy_debiased_rho_fixed",
+                )
+                lcb_optima = summarize_candidate_optimum(
+                    operator.candidates,
+                    noisy_objectives_lcb.rho_fixed,
+                    mode="max",
+                    objective_name="noisy_confidence_lower_rho_fixed",
+                )
+                projected_optima = summarize_candidate_optimum(
+                    operator.candidates,
+                    projected_objectives.rho_fixed,
+                    mode="max",
+                    objective_name="noisy_projected_plugin_rho_fixed",
+                )
+                exact_visible_optimum = raw_visible_rho_optimum
+                noisy_optimum_objects = {
+                    "raw_square": raw_optima,
+                    "analytically_debiased": debiased_optima,
+                    "confidence_lower": lcb_optima,
+                    "projected_plugin": projected_optima,
+                }
+                noisy_objective_curves = {
+                    "raw_square": noisy_objectives_raw,
+                    "analytically_debiased": noisy_objectives_debiased,
+                    "confidence_lower": noisy_objectives_lcb,
+                    "projected_plugin": projected_objectives,
+                }
+
+                exact_first_b0 = raw_visible.objectives.aggregate_mean_b0
+                exact_second_b0 = (
+                    raw_visible.clipped_second_moment_empirical_b
+                    * (realized_batch_size / expected_batch_size)
+                )
+                exact_q_fixed = raw_visible.objectives.q_fixed
+                exact_rho_fixed = raw_visible.objectives.rho_fixed
+                visible_anchor_index = min(
+                    range(len(visible_thresholds)),
+                    key=lambda candidate_index: abs(
+                        visible_thresholds[candidate_index]
+                        - observation_threshold
+                    ),
+                )
+
+                def finite_or_none(value):
+                    result = float(value)
+                    return result if math.isfinite(result) else None
+
+                def noisy_anchor_eta(objectives, repeat, index):
+                    numerator = float(
+                        objectives.lr_factor_fixed_standard[repeat, index].item()
+                    )
+                    denominator = float(
+                        objectives.lr_factor_fixed_standard[
+                            repeat, visible_anchor_index
+                        ].item()
+                    )
+                    if (
+                        not math.isfinite(numerator)
+                        or not math.isfinite(denominator)
+                        or abs(denominator) <= 1e-15
+                        or numerator * denominator <= 0.0
+                    ):
+                        return None
+                    prediction = anchor_learning_rate * numerator / denominator
+                    return prediction if prediction > 0.0 and math.isfinite(prediction) else None
+
+                def noisy_selection_metrics(selected):
+                    target = raw_visible_rho_selected_c
+                    indices = selected.indices.detach().to(torch.long)
+                    valid = selected.valid.detach().to(torch.bool)
+                    values = torch.tensor(
+                        [
+                            float(visible_thresholds[int(index)])
+                            for index in indices.cpu().tolist()
+                        ],
+                        dtype=torch.float64,
+                        device=indices.device,
+                    )
+                    equality = valid & torch.isclose(
+                        values,
+                        values.new_tensor(target),
+                        rtol=1e-9,
+                        atol=1e-12,
+                    )
+                    log_errors = torch.abs(
+                        torch.log(values[valid] / target)
+                    ) if bool(valid.any().item()) else values.new_empty((0,))
+                    return {
+                        "target_raw_exact_visible_threshold": target,
+                        "valid_repeat_count": int(valid.sum().item()),
+                        "exact_grid_match_rate": (
+                            None
+                            if not bool(valid.any().item())
+                            else float(equality[valid].to(torch.float64).mean().item())
+                        ),
+                        "median_absolute_log_C_error": (
+                            None
+                            if log_errors.numel() == 0
+                            else float(torch.median(log_errors).item())
+                        ),
+                    }
+                repeat_count = int(simulation.releases.shape[0])
+                noisy_selected_pairs: List[Dict[str, Any]] = []
+                for repeat in range(repeat_count):
+                    for method_name, optimum in noisy_optimum_objects.items():
+                        optimum_index = int(optimum.indices[repeat].item())
+                        objective_for_method = noisy_objective_curves[method_name]
+                        noisy_selected_pairs.append(
+                            {
+                                "repeat": repeat,
+                                "method": method_name,
+                                "threshold_index": optimum_index,
+                                "selected_threshold": float(
+                                    visible_thresholds[optimum_index]
+                                ),
+                                "anchor_predicted_eta": noisy_anchor_eta(
+                                    objective_for_method, repeat, optimum_index
+                                ),
+                                "selected_at_C_obs": bool(
+                                    optimum_index == visible_anchor_index
+                                ),
+                            }
+                        )
+                    for index, threshold in enumerate(visible_thresholds):
+                        first_estimate = float(
+                            raw_reconstruction.clipped_mean[repeat, index].item()
+                        )
+                        second_estimate = float(
+                            raw_reconstruction.clipped_second_moment_midpoint[
+                                repeat, index
+                            ].item()
+                        )
+                        first_target = float(exact_first_b0[index].item())
+                        second_target = float(exact_second_b0[index].item())
+                        first_se = float(torch.sqrt(mean_variance[index]).item())
+                        z_value = float(squared.gaussian_two_sided_z)
+                        q_raw_value = float(
+                            noisy_objectives_raw.q_fixed[repeat, index].item()
+                        )
+                        q_debiased_value = float(
+                            noisy_objectives_debiased.q_fixed[repeat, index].item()
+                        )
+                        q_lcb_value = float(
+                            noisy_objectives_lcb.q_fixed[repeat, index].item()
+                        )
+                        q_projected_value = float(
+                            projected_objectives.q_fixed[repeat, index].item()
+                        )
+                        exact_q_value = float(exact_q_fixed[index].item())
+                        exact_rho_value = float(exact_rho_fixed[index].item())
+                        noisy_reconstruction_rows.append(
+                            {
+                                "reconstruction_level": simulation.reconstruction_level,
+                                "sampling_scope": "fixed_realized_batch_Gaussian_only",
+                                "repeat": repeat,
+                                "threshold_index": index,
+                                "threshold": float(threshold),
+                                "raw_affine_first_moment_sum_over_B0": float(
+                                    raw_reconstruction.clipped_mean[
+                                        repeat, index
+                                    ].item()
+                                ),
+                                "exact_first_moment_sum_over_B0": first_target,
+                                "first_moment_error": first_estimate - first_target,
+                                "first_moment_absolute_error": abs(
+                                    first_estimate - first_target
+                                ),
+                                "first_moment_relative_error": (
+                                    None
+                                    if abs(first_target) <= 1e-15
+                                    else abs(first_estimate - first_target)
+                                    / abs(first_target)
+                                ),
+                                "first_moment_pointwise_95_lower": (
+                                    first_estimate - z_value * first_se
+                                ),
+                                "first_moment_pointwise_95_upper": (
+                                    first_estimate + z_value * first_se
+                                ),
+                                "raw_affine_second_moment_sum_over_B0_midpoint": float(
+                                    raw_reconstruction.clipped_second_moment_midpoint[
+                                        repeat, index
+                                    ].item()
+                                ),
+                                "raw_affine_second_moment_sum_over_B0_endpoint_lower": float(
+                                    raw_reconstruction.clipped_second_moment_bin_endpoint_lower[
+                                        repeat, index
+                                    ].item()
+                                ),
+                                "raw_affine_second_moment_sum_over_B0_endpoint_upper": float(
+                                    raw_reconstruction.clipped_second_moment_bin_endpoint_upper[
+                                        repeat, index
+                                    ].item()
+                                ),
+                                "exact_second_moment_sum_over_B0": second_target,
+                                "second_moment_midpoint_error": (
+                                    second_estimate - second_target
+                                ),
+                                "second_moment_midpoint_absolute_error": abs(
+                                    second_estimate - second_target
+                                ),
+                                "second_moment_midpoint_relative_error": (
+                                    None
+                                    if abs(second_target) <= 1e-15
+                                    else abs(second_estimate - second_target)
+                                    / abs(second_target)
+                                ),
+                                "first_moment_variance": float(
+                                    mean_variance[index].item()
+                                ),
+                                "mean_square_raw": float(
+                                    squared.raw_square[repeat, index].item()
+                                ),
+                                "mean_square_debiased": float(
+                                    squared.analytically_debiased_square[
+                                        repeat, index
+                                    ].item()
+                                ),
+                                "mean_square_confidence_lower": float(
+                                    squared.confidence_lower_square[
+                                        repeat, index
+                                    ].item()
+                                ),
+                                "rho_raw_square": float(
+                                    noisy_objectives_raw.rho_fixed[
+                                        repeat, index
+                                    ].item()
+                                ),
+                                "rho_debiased": float(
+                                    noisy_objectives_debiased.rho_fixed[
+                                        repeat, index
+                                    ].item()
+                                ),
+                                "rho_confidence_lower": float(
+                                    noisy_objectives_lcb.rho_fixed[
+                                        repeat, index
+                                    ].item()
+                                ),
+                                "projected_plugin_first_moment_sum_over_B0": float(
+                                    projected["clipped_first_moment"][
+                                        repeat, index
+                                    ].item()
+                                ),
+                                "projected_plugin_second_moment_sum_over_B0": float(
+                                    projected[
+                                        "clipped_second_moment_midpoint"
+                                    ][repeat, index].item()
+                                ),
+                                "rho_projected_plugin": float(
+                                    projected_objectives.rho_fixed[
+                                        repeat, index
+                                    ].item()
+                                ),
+                                "exact_Q_fixed_actual": exact_q_value,
+                                "Q_fixed_raw_square": q_raw_value,
+                                "Q_fixed_debiased": q_debiased_value,
+                                "Q_fixed_confidence_lower": q_lcb_value,
+                                "Q_fixed_projected_plugin": q_projected_value,
+                                "Q_fixed_raw_error": q_raw_value - exact_q_value,
+                                "Q_fixed_debiased_error": (
+                                    q_debiased_value - exact_q_value
+                                ),
+                                "Q_fixed_confidence_lower_error": (
+                                    q_lcb_value - exact_q_value
+                                ),
+                                "Q_fixed_projected_error": (
+                                    q_projected_value - exact_q_value
+                                ),
+                                "exact_rho_fixed_actual": exact_rho_value,
+                                "rho_raw_error": finite_or_none(
+                                    noisy_objectives_raw.rho_fixed[
+                                        repeat, index
+                                    ].item()
+                                    - exact_rho_value
+                                ),
+                                "rho_debiased_error": finite_or_none(
+                                    noisy_objectives_debiased.rho_fixed[
+                                        repeat, index
+                                    ].item()
+                                    - exact_rho_value
+                                ),
+                                "rho_confidence_lower_error": finite_or_none(
+                                    noisy_objectives_lcb.rho_fixed[
+                                        repeat, index
+                                    ].item()
+                                    - exact_rho_value
+                                ),
+                                "rho_projected_error": finite_or_none(
+                                    projected_objectives.rho_fixed[
+                                        repeat, index
+                                    ].item()
+                                    - exact_rho_value
+                                ),
+                                "selected_by_raw_square": bool(
+                                    int(raw_optima.indices[repeat].item()) == index
+                                ),
+                                "selected_by_analytically_debiased": bool(
+                                    int(debiased_optima.indices[repeat].item())
+                                    == index
+                                ),
+                                "selected_by_confidence_lower": bool(
+                                    int(lcb_optima.indices[repeat].item()) == index
+                                ),
+                                "selected_by_projected_plugin": bool(
+                                    int(projected_optima.indices[repeat].item())
+                                    == index
+                                ),
+                            }
+                        )
+                tensors.update(
+                    {
+                        "analysis/signed_joint_standard_normals.pt": simulation.standard_normals.detach().cpu(),
+                        "analysis/signed_joint_releases.pt": simulation.releases.detach().cpu(),
+                    }
+                )
+                noisy_report = {
+                    "reconstruction_level": simulation.reconstruction_level,
+                    "conditional_scope": "fixed realized batch; Gaussian randomness only",
+                    "realized_mass_B_over_B0": realized_batch_size
+                    / expected_batch_size,
+                    "coordinate_noise_std": simulation.coordinate_noise_std,
+                    "joint_dimension": 1 + 2 * num_bins,
+                    "privacy_accountant_calls": simulation.privacy_accountant_calls,
+                    "analytic_covariance_scope": operator.covariance_claim,
+                    "cdf_projection": {
+                        "enabled": bool(self.args.signed_oracle_cdf_projection),
+                        "claim": projected["statistical_claim"],
+                        "repeats": projected["cdf_repeats"],
+                    },
+                    "selected_thresholds": {
+                        "raw_square": raw_optima.thresholds,
+                        "analytically_debiased": debiased_optima.thresholds,
+                        "confidence_lower": lcb_optima.thresholds,
+                        "projected_plugin": projected_optima.thresholds,
+                    },
+                    "selection_accuracy_vs_raw_exact_visible": {
+                        "raw_square": noisy_selection_metrics(raw_optima),
+                        "analytically_debiased": noisy_selection_metrics(
+                            debiased_optima
+                        ),
+                        "confidence_lower": noisy_selection_metrics(lcb_optima),
+                        "projected_plugin": noisy_selection_metrics(
+                            projected_optima
+                        ),
+                    },
+                    "selected_pairs_by_repeat": noisy_selected_pairs,
+                    "rows": noisy_reconstruction_rows,
+                }
+
+            surface_reports, surface_tensors = (
+                self._signed_oracle_loss_surface_reports(
+                    model,
+                    coefficients=coefficients,
+                    random_seeds=random_seeds,
+                    frozen=frozen,
+                    frozen_train_batches=frozen_train_batches,
+                    probe_batches=probe_batches,
+                    thresholds=full_thresholds,
+                    learning_rates=learning_rates,
+                    noise_seed=diagnostic_seed ^ 0x4C4F5353,
+                )
+            )
+            tensors.update(surface_tensors)
+
+            direction_geometry: Optional[Dict[str, Any]] = None
+            if bool(self.args.signed_oracle_compute_quadratic_fit):
+                if "plain_directional_step" not in next(
+                    iter(surface_reports.values())
+                ):
+                    direction_geometry = {
+                        "valid": False,
+                        "reason": (
+                            "plain_directional_step surface required for theory geometry"
+                        ),
+                    }
+                else:
+                    direction_geometry = self._signed_oracle_direction_geometry(
+                        model,
+                        random_seeds=random_seeds,
+                        frozen=frozen,
+                        frozen_train_batches=frozen_train_batches,
+                        probe_batches=probe_batches,
+                        plain_surface_reports=surface_reports,
+                    )
+
+            # Assemble exact per-C rows after the loss surface so empirical eta
+            # optima and regret can be placed beside the theoretical curves.
+            primary_mode = (
+                "plain_directional_step"
+                if "plain_directional_step"
+                in surface_reports["fixed_public_probe"]
+                else "native_optimizer_step"
+            )
+            primary_surface = surface_reports["fixed_public_probe"][primary_mode]
+            empirical_eta_by_c = {
+                float(row["threshold"]): row
+                for row in primary_surface[
+                    "empirical_eta_optimum_per_threshold"
+                ]
+            }
+            empirical_flip_cell_by_c = {
+                float(cell["threshold"]): cell
+                for cell in primary_surface["surface_summary"]
+                if int(cell["learning_rate_index"]) == 0
+            }
+            anchor_index = min(
+                range(len(full_thresholds)),
+                key=lambda index: abs(
+                    full_thresholds[index] - observation_threshold
+                ),
+            )
+            anchor_factor = float(
+                raw.objectives.lr_factor_fixed_standard[anchor_index].item()
+            )
+            sign_check = sign_consistency(
+                raw.objectives.aggregate_mean_b0,
+                raw.objectives.aggregate_mean_b0[anchor_index],
+            )
+            anchor_thresholds = (
+                0.5 * observation_threshold,
+                observation_threshold,
+                2.0 * observation_threshold,
+            )
+            anchor_names = ("half_C_obs", "baseline_C_obs", "double_C_obs")
+            anchor_curve = raw_exact_empirical_b(
+                scales,
+                torch.tensor(
+                    anchor_thresholds,
+                    dtype=torch.float64,
+                    device=scales.device,
+                ),
+                expected_batch_size=expected_batch_size,
+                noise_multiplier=noise_multiplier,
+            )
+            anchor_factors = anchor_curve.objectives.lr_factor_fixed_standard
+            anchor_sign_checks = [
+                sign_consistency(
+                    raw.objectives.aggregate_mean_b0,
+                    anchor_curve.objectives.aggregate_mean_b0[anchor_position],
+                )
+                for anchor_position in range(len(anchor_thresholds))
+            ]
+            fd_d = None
+            fd_h = None
+            if (
+                direction_geometry is not None
+                and direction_geometry.get("fixed_public_probe") is not None
+            ):
+                fd_report = direction_geometry["fixed_public_probe"][
+                    "finite_difference"
+                ]
+                fd_d = fd_report["directional_derivative_stability"]["mean"]
+                fd_h = fd_report["directional_curvature_stability"]["mean"]
+
+            exact_rows: List[Dict[str, Any]] = []
+            unclipped_realized_mean = float(scales.to(torch.float64).mean().item())
+            frozen_probe_loss = primary_surface["references"]["frozen_theta"][
+                "loss"
+            ]
+            for index, threshold in enumerate(full_thresholds):
+                factor = float(
+                    raw.objectives.lr_factor_fixed_standard[index].item()
+                )
+                anchor_valid = bool(
+                    sign_check.valid_for_positive_lr_transfer[index].item()
+                ) and math.isfinite(anchor_factor) and abs(anchor_factor) > 1e-15
+                eta_pred = (
+                    anchor_learning_rate * factor / anchor_factor
+                    if anchor_valid and math.isfinite(factor)
+                    else None
+                )
+                anchor_sensitivity = {}
+                for anchor_position, (anchor_name, anchor_threshold) in enumerate(
+                    zip(anchor_names, anchor_thresholds)
+                ):
+                    alternative_factor = float(
+                        anchor_factors[anchor_position].item()
+                    )
+                    sign_valid = bool(
+                        anchor_sign_checks[
+                            anchor_position
+                        ].valid_for_positive_lr_transfer[index].item()
+                    )
+                    factor_finite = math.isfinite(factor)
+                    anchor_factor_valid = math.isfinite(
+                        alternative_factor
+                    ) and abs(alternative_factor) > 1e-15
+                    alternative_valid = (
+                        sign_valid and factor_finite and anchor_factor_valid
+                    )
+                    invalid_reasons = []
+                    if not sign_valid:
+                        invalid_reasons.append("sign_inconsistent")
+                    if not factor_finite:
+                        invalid_reasons.append("candidate_lr_factor_non_finite")
+                    if not anchor_factor_valid:
+                        invalid_reasons.append("anchor_lr_factor_near_zero_or_non_finite")
+                    anchor_sensitivity[anchor_name] = {
+                        "anchor_threshold": float(anchor_threshold),
+                        "anchor_learning_rate": anchor_learning_rate,
+                        "anchor_lr_factor": alternative_factor,
+                        "valid": alternative_valid,
+                        "invalid_reasons": invalid_reasons,
+                        "predicted_eta": (
+                            anchor_learning_rate * factor / alternative_factor
+                            if alternative_valid and math.isfinite(factor)
+                            else None
+                        ),
+                    }
+                quadratic = None
+                if fd_d is not None and fd_h is not None:
+                    quadratic = eta_quad_from_geometry(
+                        fd_d,
+                        float(raw.objectives.aggregate_mean_b0[index].item()),
+                        fd_h,
+                        float(raw.objectives.q_fixed[index].item()),
+                    ).as_report()
+                empirical = empirical_eta_by_c.get(float(threshold))
+                empirical_eta = (
+                    None
+                    if empirical is None
+                    else empirical.get("learning_rate")
+                )
+                empirical_eta_at_edge = (
+                    None
+                    if empirical is None
+                    else empirical.get("learning_rate_at_grid_edge")
+                )
+                if quadratic is not None:
+                    quadratic_eta = quadratic.get("eta_quad")
+                    quadratic["ratio_to_empirical_eta_optimum"] = (
+                        None
+                        if quadratic_eta is None
+                        or empirical_eta is None
+                        or float(empirical_eta) <= 0.0
+                        else float(quadratic_eta) / float(empirical_eta)
+                    )
+                    quadratic["absolute_log_eta_error"] = (
+                        None
+                        if quadratic_eta is None
+                        or float(quadratic_eta) <= 0.0
+                        or empirical_eta is None
+                        or float(empirical_eta) <= 0.0
+                        else abs(
+                            math.log(float(quadratic_eta) / float(empirical_eta))
+                        )
+                    )
+                for anchor_result in anchor_sensitivity.values():
+                    predicted = anchor_result["predicted_eta"]
+                    anchor_result["ratio_to_empirical_eta_optimum"] = (
+                        None
+                        if predicted is None
+                        or empirical_eta is None
+                        or float(empirical_eta) <= 0.0
+                        else float(predicted) / float(empirical_eta)
+                    )
+                    anchor_result["absolute_log_eta_error"] = (
+                        None
+                        if predicted is None
+                        or float(predicted) <= 0.0
+                        or empirical_eta is None
+                        or float(empirical_eta) <= 0.0
+                        else abs(math.log(float(predicted) / float(empirical_eta)))
+                    )
+                    anchor_result["empirical_eta_optimum_at_grid_edge"] = (
+                        empirical_eta_at_edge
+                    )
+                    anchor_result["valid_for_anchor_accuracy_claim"] = bool(
+                        anchor_result["valid"]
+                        and empirical_eta_at_edge is not True
+                    )
+                    if empirical_eta_at_edge is True:
+                        anchor_result["invalid_reasons"].append(
+                            "empirical_eta_optimum_at_grid_edge"
+                        )
+                flip_cell = empirical_flip_cell_by_c.get(float(threshold))
+                empirical_flip = (
+                    None
+                    if flip_cell is None
+                    else flip_cell.get(
+                        "probability_noisy_aggregate_sign_flip"
+                    )
+                )
+                flip_count = (
+                    0 if flip_cell is None else int(flip_cell["valid_draw_count"])
+                )
+                exact_flip = float(
+                    reliability.exact_gaussian_sign_flip_probability[
+                        index
+                    ].item()
+                )
+                flip_mc_se = (
+                    None
+                    if empirical_flip is None or flip_count <= 0
+                    else math.sqrt(
+                        float(empirical_flip)
+                        * (1.0 - float(empirical_flip))
+                        / flip_count
+                    )
+                )
+                cantelli_fixed = float(
+                    reliability.cantelli_fixed_upper_bound[index].item()
+                )
+                exact_rows.append(
+                    {
+                        "reconstruction_level": "raw_exact_empirical_B",
+                        "threshold_index": index,
+                        "threshold": float(threshold),
+                        "threshold_ratio_to_C_obs": float(
+                            threshold / observation_threshold
+                        ),
+                        "inside_signed_observation_window": bool(
+                            threshold <= observation_threshold * (1.0 + 1e-12)
+                        ),
+                        "clipped_mean_empirical_B": float(
+                            raw.clipped_mean_empirical_b[index].item()
+                        ),
+                        "clipped_second_moment_empirical_B": float(
+                            raw.clipped_second_moment_empirical_b[index].item()
+                        ),
+                        "aggregate_mean_sum_over_B0": float(
+                            raw.objectives.aggregate_mean_b0[index].item()
+                        ),
+                        "noise_variance": float(
+                            raw.objectives.noise_variance[index].item()
+                        ),
+                        "Q_fixed_actual": float(
+                            raw.objectives.q_fixed[index].item()
+                        ),
+                        "rho_fixed_actual": float(
+                            raw.objectives.rho_fixed[index].item()
+                        ),
+                        "Q_iid_fixed_B_proxy": float(
+                            raw.objectives.q_iid_fixed_b_proxy[index].item()
+                        ) if iid_proxy_enabled else None,
+                        "rho_iid_fixed_B_proxy": float(
+                            raw.objectives.rho_iid_fixed_b_proxy[index].item()
+                        ) if iid_proxy_enabled else None,
+                        "lr_factor_fixed_standard": factor,
+                        "lr_factor_iid_standard": float(
+                            raw.objectives.lr_factor_iid_standard[index].item()
+                        ) if iid_proxy_enabled else None,
+                        "anchor_sign_valid": anchor_valid,
+                        "same_sign_as_unclipped_realized_batch_mean": (
+                            float(raw.clipped_mean_empirical_b[index].item())
+                            * unclipped_realized_mean
+                            > 0.0
+                        ),
+                        "descent_sign_consistent_with_directional_derivative": (
+                            None
+                            if fd_d is None
+                            else fd_d
+                            * float(raw.objectives.aggregate_mean_b0[index].item())
+                            > 0.0
+                        ),
+                        "same_sign_as_empirical_loss_decreasing_direction": (
+                            None
+                            if fd_d is None or abs(float(fd_d)) <= 1e-15
+                            else fd_d
+                            * float(raw.objectives.aggregate_mean_b0[index].item())
+                            > 0.0
+                        ),
+                        "anchor_predicted_eta": eta_pred,
+                        "anchor_sensitivity": anchor_sensitivity,
+                        "quadratic_eta_prediction": quadratic,
+                        "exact_gaussian_sign_flip_probability": exact_flip,
+                        "empirical_gaussian_sign_flip_probability": empirical_flip,
+                        "empirical_flip_valid_draw_count": flip_count,
+                        "empirical_flip_monte_carlo_standard_error": flip_mc_se,
+                        "empirical_minus_exact_flip_probability": (
+                            None
+                            if empirical_flip is None
+                            else float(empirical_flip) - exact_flip
+                        ),
+                        "exact_flip_within_empirical_normal_95_interval": (
+                            None
+                            if empirical_flip is None or flip_mc_se is None
+                            else abs(float(empirical_flip) - exact_flip)
+                            <= 1.96 * flip_mc_se + 1e-15
+                        ),
+                        "cantelli_fixed_upper_bound": cantelli_fixed,
+                        "cantelli_covers_exact_gaussian_flip": bool(
+                            exact_flip <= cantelli_fixed + 1e-12
+                        ),
+                        "cantelli_covers_empirical_flip": (
+                            None
+                            if empirical_flip is None
+                            else float(empirical_flip)
+                            <= cantelli_fixed + 1e-12
+                        ),
+                        "cantelli_iid_proxy_upper_bound": float(
+                            reliability.cantelli_iid_proxy_upper_bound[index].item()
+                        ) if iid_proxy_enabled else None,
+                        "empirical_eta_optimum": (
+                            empirical_eta
+                        ),
+                        "empirical_minimum_expected_loss": (
+                            None if empirical is None else empirical.get("mean_loss")
+                        ),
+                        "empirical_eta_optimum_at_grid_edge": empirical_eta_at_edge,
+                        "empirical_best_eta_decreases_probe_loss": (
+                            None
+                            if empirical is None
+                            or frozen_probe_loss is None
+                            or empirical.get("mean_loss") is None
+                            else float(empirical["mean_loss"])
+                            < float(frozen_probe_loss)
+                        ),
+                    }
+                )
+
+            valid_loss_by_c = {
+                float(row["threshold"]): float(row["mean_loss"])
+                for row in primary_surface[
+                    "empirical_eta_optimum_per_threshold"
+                ]
+                if row.get("valid") and row.get("mean_loss") is not None
+            }
+            empirical_loss_curve = torch.tensor(
+                [
+                    valid_loss_by_c.get(float(threshold), float("nan"))
+                    for threshold in full_thresholds
+                ],
+                dtype=torch.float64,
+                device=scales.device,
+            )
+            loss_right_censoring = (
+                empirical_eta_optimized_loss_right_censoring_summary(
+                    full_c,
+                    empirical_loss_curve,
+                    observation_threshold=observation_threshold,
+                )
+            )
+            empirical_joint = primary_surface["empirical_joint_optimum"]
+            exact_selected_c = full_rho_selected_c
+            exact_selected_loss = valid_loss_by_c.get(exact_selected_c)
+            empirical_selected_c = (
+                None
+                if empirical_joint is None
+                else float(empirical_joint["threshold"])
+            )
+            empirical_min_loss = (
+                None
+                if empirical_joint is None
+                else float(empirical_joint["mean_loss"])
+            )
+            epsilon_loss = (
+                None
+                if empirical_min_loss is None
+                else 0.01 * max(abs(empirical_min_loss), 1e-12)
+            )
+            visible_loss_rows = [
+                (float(threshold), valid_loss_by_c[float(threshold)])
+                for threshold in visible_thresholds
+                if float(threshold) in valid_loss_by_c
+            ]
+            if not visible_loss_rows or empirical_min_loss is None:
+                bin_aligned_loss_censoring = {
+                    "valid": False,
+                    "reason": "no_valid_bin_aligned_eta_optimized_loss",
+                }
+            else:
+                visible_best_c, visible_best_loss = min(
+                    visible_loss_rows, key=lambda item: (item[1], item[0])
+                )
+                right_c, right_loss = visible_loss_rows[-1]
+                still_decreasing = (
+                    len(visible_loss_rows) >= 2
+                    and right_loss < visible_loss_rows[-2][1] - 1e-12
+                )
+                bin_aligned_loss_censoring = {
+                    "valid": True,
+                    "restriction": (
+                        "positive Signed-SlaClip bin boundaries at or below C_obs"
+                    ),
+                    "full_grid_optimum_threshold": empirical_selected_c,
+                    "full_grid_optimum_loss": empirical_min_loss,
+                    "restricted_optimum_threshold": visible_best_c,
+                    "restricted_optimum_loss": visible_best_loss,
+                    "restricted_optimum_at_C_obs": math.isclose(
+                        visible_best_c,
+                        observation_threshold,
+                        rel_tol=1e-9,
+                        abs_tol=1e-12,
+                    ),
+                    "loss_still_decreasing_at_C_obs": still_decreasing,
+                    "loss_regret_from_bin_aligned_restriction": (
+                        visible_best_loss - empirical_min_loss
+                    ),
+                    "visible_right_boundary_threshold": right_c,
+                    "visible_right_boundary_loss": right_loss,
+                    "visible_candidate_count": len(visible_loss_rows),
+                }
+            loss_ranked_c = [
+                threshold
+                for threshold, _loss in sorted(
+                    valid_loss_by_c.items(), key=lambda item: (item[1], item[0])
+                )
+            ]
+            rho_ranked_c = [
+                float(full_thresholds[index])
+                for index in sorted(
+                    range(len(full_thresholds)),
+                    key=lambda candidate_index: (
+                        -float(raw.objectives.rho_fixed[candidate_index].item()),
+                        float(full_thresholds[candidate_index]),
+                    ),
+                )
+            ]
+            top_k_overlap = {}
+            for requested_k in (1, 3, 5):
+                k = min(requested_k, len(loss_ranked_c), len(rho_ranked_c))
+                top_k_overlap[str(requested_k)] = (
+                    None
+                    if k == 0
+                    else len(set(loss_ranked_c[:k]) & set(rho_ranked_c[:k])) / k
+                )
+            exact_vs_loss_selection = {
+                "exact_grid_equality": (
+                    None
+                    if empirical_selected_c is None
+                    else math.isclose(
+                        exact_selected_c,
+                        empirical_selected_c,
+                        rel_tol=1e-9,
+                        abs_tol=1e-12,
+                    )
+                ),
+                "absolute_log_C_distance": (
+                    None
+                    if empirical_selected_c is None
+                    else abs(math.log(exact_selected_c / empirical_selected_c))
+                ),
+                "top_k_overlap": top_k_overlap,
+                "best_eta_loss_regret": (
+                    None
+                    if exact_selected_loss is None or empirical_min_loss is None
+                    else exact_selected_loss - empirical_min_loss
+                ),
+                "relative_one_percent_epsilon": epsilon_loss,
+                "selected_C_in_epsilon_near_optimal_loss_set": (
+                    None
+                    if exact_selected_loss is None
+                    or empirical_min_loss is None
+                    or epsilon_loss is None
+                    else exact_selected_loss <= empirical_min_loss + epsilon_loss
+                ),
+            }
+
+            # Place every per-C reconstruction beside the empirical loss
+            # target.  These fields make moment accuracy and decision utility
+            # independently aggregatable across checkpoints.
+            for row in exact_rows:
+                threshold = float(row["threshold"])
+                selected_loss = valid_loss_by_c.get(threshold)
+                row["one_step_loss_at_empirical_best_grid_eta"] = selected_loss
+                row["one_step_loss_regret_at_empirical_best_grid_eta"] = (
+                    None
+                    if selected_loss is None or empirical_min_loss is None
+                    else selected_loss - empirical_min_loss
+                )
+            if noiseless_report is not None:
+                for row in noiseless_report["rows"]:
+                    threshold = float(row["threshold"])
+                    selected_loss = valid_loss_by_c.get(threshold)
+                    row["one_step_loss_at_empirical_best_grid_eta"] = selected_loss
+                    row["one_step_loss_regret_at_empirical_best_grid_eta"] = (
+                        None
+                        if selected_loss is None or empirical_min_loss is None
+                        else selected_loss - empirical_min_loss
+                    )
+
+            def selected_threshold_loss_metrics(values):
+                finite_values = [
+                    float(value)
+                    for value in values
+                    if math.isfinite(float(value))
+                ]
+                regrets = [
+                    valid_loss_by_c[value] - empirical_min_loss
+                    for value in finite_values
+                    if value in valid_loss_by_c and empirical_min_loss is not None
+                ]
+                ranks = {
+                    threshold: rank + 1
+                    for rank, threshold in enumerate(loss_ranked_c)
+                }
+                log_errors = (
+                    []
+                    if empirical_selected_c is None
+                    else [
+                        abs(math.log(value / empirical_selected_c))
+                        for value in finite_values
+                    ]
+                )
+                return {
+                    "repeat_count": len(finite_values),
+                    "exact_loss_grid_match_rate": (
+                        None
+                        if not finite_values or empirical_selected_c is None
+                        else sum(
+                            math.isclose(
+                                value,
+                                empirical_selected_c,
+                                rel_tol=1e-9,
+                                abs_tol=1e-12,
+                            )
+                            for value in finite_values
+                        )
+                        / len(finite_values)
+                    ),
+                    "top_k_loss_hit_rate": {
+                        str(k): (
+                            None
+                            if not finite_values
+                            else sum(ranks.get(value, math.inf) <= k for value in finite_values)
+                            / len(finite_values)
+                        )
+                        for k in (1, 3, 5)
+                    },
+                    "epsilon_near_optimal_loss_hit_rate": (
+                        None
+                        if not regrets or epsilon_loss is None
+                        else sum(regret <= epsilon_loss for regret in regrets)
+                        / len(regrets)
+                    ),
+                    "mean_best_eta_loss_regret": (
+                        None if not regrets else math.fsum(regrets) / len(regrets)
+                    ),
+                    "median_best_eta_loss_regret": (
+                        None if not regrets else float(np.median(regrets))
+                    ),
+                    "median_absolute_log_C_distance_to_loss_optimum": (
+                        None if not log_errors else float(np.median(log_errors))
+                    ),
+                }
+
+            if noisy_report is not None:
+                noisy_loss_metrics = {}
+                noisy_rho_spearman = {}
+                exact_visible_rho_values = [
+                    float(value)
+                    for value in raw_visible.objectives.rho_fixed.detach()
+                    .cpu()
+                    .tolist()
+                ]
+                for method_name, optimum in noisy_optimum_objects.items():
+                    selected_values = [
+                        float(visible_thresholds[int(index)])
+                        for index, valid in zip(
+                            optimum.indices.detach().cpu().tolist(),
+                            optimum.valid.detach().cpu().tolist(),
+                        )
+                        if bool(valid)
+                    ]
+                    noisy_loss_metrics[method_name] = (
+                        selected_threshold_loss_metrics(selected_values)
+                    )
+                    curve = noisy_objective_curves[method_name].rho_fixed
+                    per_repeat_correlation = [
+                        self._signed_oracle_spearman(
+                            [float(value) for value in curve[repeat].detach().cpu().tolist()],
+                            exact_visible_rho_values,
+                        )
+                        for repeat in range(curve.shape[0])
+                    ]
+                    valid_correlations = [
+                        value
+                        for value in per_repeat_correlation
+                        if value is not None and math.isfinite(float(value))
+                    ]
+                    noisy_rho_spearman[method_name] = {
+                        "per_repeat": per_repeat_correlation,
+                        "mean": (
+                            None
+                            if not valid_correlations
+                            else math.fsum(valid_correlations)
+                            / len(valid_correlations)
+                        ),
+                        "median": (
+                            None
+                            if not valid_correlations
+                            else float(np.median(valid_correlations))
+                        ),
+                    }
+                for row in noisy_reconstruction_rows:
+                    threshold = float(row["threshold"])
+                    selected_loss = valid_loss_by_c.get(threshold)
+                    row["one_step_loss_at_empirical_best_grid_eta"] = selected_loss
+                    row["one_step_loss_regret_at_empirical_best_grid_eta"] = (
+                        None
+                        if selected_loss is None or empirical_min_loss is None
+                        else selected_loss - empirical_min_loss
+                    )
+                for pair in noisy_report["selected_pairs_by_repeat"]:
+                    threshold = float(pair["selected_threshold"])
+                    empirical = empirical_eta_by_c.get(threshold)
+                    pair["empirical_best_grid_eta"] = (
+                        None if empirical is None else empirical.get("learning_rate")
+                    )
+                    pair["best_grid_eta_expected_loss"] = valid_loss_by_c.get(
+                        threshold
+                    )
+                    pair["best_grid_eta_loss_regret"] = (
+                        None
+                        if threshold not in valid_loss_by_c
+                        or empirical_min_loss is None
+                        else valid_loss_by_c[threshold] - empirical_min_loss
+                    )
+                noisy_report["selection_loss_metrics"] = noisy_loss_metrics
+                noisy_report[
+                    "spearman_estimated_rho_vs_raw_exact_visible_rho"
+                ] = noisy_rho_spearman
+
+            optimized_pairs = [
+                (
+                    float(row["rho_fixed_actual"]),
+                    -float(row["empirical_minimum_expected_loss"]),
+                )
+                for row in exact_rows
+                if row["empirical_minimum_expected_loss"] is not None
+            ]
+            rho_loss_spearman = self._signed_oracle_spearman(
+                [left for left, _right in optimized_pairs],
+                [right for _left, right in optimized_pairs],
+            )
+            optimized_iid_pairs = [
+                (
+                    float(row["rho_iid_fixed_B_proxy"]),
+                    -float(row["empirical_minimum_expected_loss"]),
+                )
+                for row in exact_rows
+                if row["rho_iid_fixed_B_proxy"] is not None
+                and row["empirical_minimum_expected_loss"] is not None
+            ]
+            rho_iid_loss_spearman = self._signed_oracle_spearman(
+                [left for left, _right in optimized_iid_pairs],
+                [right for _left, right in optimized_iid_pairs],
+            )
+            previous_mse = realized_batch_oracle_step(
+                coefficients,
+                expected_batch_size=expected_batch_size,
+                noise_multiplier=noise_multiplier,
+                c_min=min(full_thresholds),
+                c_max=max(full_thresholds),
+            )
+
+            def nearest_grid_threshold(value):
+                if value is None or not math.isfinite(float(value)):
+                    return None
+                return min(
+                    full_thresholds,
+                    key=lambda threshold: (
+                        abs(math.log(float(threshold) / float(value))),
+                        float(threshold),
+                    ),
+                )
+
+            surface_cells = {
+                (float(cell["threshold"]), float(cell["learning_rate"])): cell
+                for cell in primary_surface["surface_summary"]
+            }
+
+            def grid_loss_payload(threshold, learning_rate):
+                if threshold is None or learning_rate is None:
+                    return {
+                        "evaluated": False,
+                        "reason": "threshold_or_learning_rate_unavailable",
+                        "threshold": threshold,
+                        "learning_rate": learning_rate,
+                    }
+                matching = next(
+                    (
+                        cell
+                        for (cell_c, cell_eta), cell in surface_cells.items()
+                        if math.isclose(
+                            cell_c, float(threshold), rel_tol=1e-9, abs_tol=1e-12
+                        )
+                        and math.isclose(
+                            cell_eta,
+                            float(learning_rate),
+                            rel_tol=1e-9,
+                            abs_tol=1e-18,
+                        )
+                    ),
+                    None,
+                )
+                if matching is None:
+                    return {
+                        "evaluated": False,
+                        "reason": "off_grid_pair_requires_selected_pair_evaluation",
+                        "threshold": float(threshold),
+                        "learning_rate": float(learning_rate),
+                    }
+                mean_loss = matching["loss"]["mean"]
+                return {
+                    "evaluated": mean_loss is not None,
+                    "reason": None if mean_loss is not None else "all_branches_invalid",
+                    "threshold": float(threshold),
+                    "learning_rate": float(learning_rate),
+                    "mean_loss": mean_loss,
+                    "standard_error": matching["loss"]["standard_error"],
+                    "loss_regret_vs_joint_optimum": (
+                        None
+                        if mean_loss is None or empirical_min_loss is None
+                        else float(mean_loss) - empirical_min_loss
+                    ),
+                    "probability_one_step_loss_increases": matching[
+                        "probability_one_step_loss_increases"
+                    ],
+                    "probability_sign_flip": matching[
+                        "probability_noisy_aggregate_sign_flip"
+                    ],
+                }
+
+            def noisy_representative(method_name):
+                optimum = noisy_optimum_objects.get(method_name)
+                if optimum is None:
+                    return None, None
+                values = [
+                    float(visible_thresholds[int(index)])
+                    for index, valid in zip(
+                        optimum.indices.detach().cpu().tolist(),
+                        optimum.valid.detach().cpu().tolist(),
+                    )
+                    if bool(valid)
+                ]
+                if not values:
+                    return None, None
+                counts = {
+                    value: values.count(value) for value in sorted(set(values))
+                }
+                representative = min(
+                    counts,
+                    key=lambda value: (-counts[value], value),
+                )
+                distribution = [
+                    {
+                        "threshold": value,
+                        "count": counts[value],
+                        "frequency": counts[value] / len(values),
+                    }
+                    for value in sorted(counts)
+                ]
+                return representative, distribution
+
+            raw_noisy_c, raw_noisy_distribution = noisy_representative(
+                "raw_square"
+            )
+            debiased_noisy_c, debiased_noisy_distribution = noisy_representative(
+                "analytically_debiased"
+            )
+            lcb_noisy_c, lcb_noisy_distribution = noisy_representative(
+                "confidence_lower"
+            )
+            projected_noisy_c, projected_noisy_distribution = noisy_representative(
+                "projected_plugin"
+            )
+
+            def representative_noisy_eta(method_name, representative_c):
+                if noisy_report is None or representative_c is None:
+                    return None, None
+                relevant = [
+                    row
+                    for row in noisy_report["selected_pairs_by_repeat"]
+                    if row["method"] == method_name
+                    and math.isclose(
+                        float(row["selected_threshold"]),
+                        float(representative_c),
+                        rel_tol=1e-9,
+                        abs_tol=1e-12,
+                    )
+                ]
+                valid_eta = [
+                    float(row["anchor_predicted_eta"])
+                    for row in relevant
+                    if row.get("anchor_predicted_eta") is not None
+                    and math.isfinite(float(row["anchor_predicted_eta"]))
+                    and float(row["anchor_predicted_eta"]) > 0.0
+                ]
+                summary = {
+                    "rule": (
+                        "median noisy anchor-predicted eta conditional on the "
+                        "modal selected C"
+                    ),
+                    "conditional_repeat_count": len(relevant),
+                    "valid_eta_count": len(valid_eta),
+                    "invalid_eta_count": len(relevant) - len(valid_eta),
+                    "median_eta": (
+                        None if not valid_eta else float(np.median(valid_eta))
+                    ),
+                    "eta_empirical_5th_percentile": (
+                        None if not valid_eta else float(np.quantile(valid_eta, 0.05))
+                    ),
+                    "eta_empirical_95th_percentile": (
+                        None if not valid_eta else float(np.quantile(valid_eta, 0.95))
+                    ),
+                }
+                return summary["median_eta"], summary
+
+            raw_noisy_eta, raw_noisy_eta_summary = representative_noisy_eta(
+                "raw_square", raw_noisy_c
+            )
+            debiased_noisy_eta, debiased_noisy_eta_summary = (
+                representative_noisy_eta(
+                    "analytically_debiased", debiased_noisy_c
+                )
+            )
+            lcb_noisy_eta, lcb_noisy_eta_summary = representative_noisy_eta(
+                "confidence_lower", lcb_noisy_c
+            )
+            projected_noisy_eta, projected_noisy_eta_summary = (
+                representative_noisy_eta(
+                    "projected_plugin", projected_noisy_c
+                )
+            )
+            method_specs = [
+                {
+                    "method": "existing_baseline_pair",
+                    "requested_threshold": observation_threshold,
+                    "selection_distribution": None,
+                    "primary_eta_policy": "baseline_eta",
+                },
+                {
+                    "method": "previous_residual_MSE_optimum",
+                    "requested_threshold": float(
+                        previous_mse.constrained_optimum.threshold
+                    ),
+                    "selection_distribution": None,
+                    "primary_eta_policy": "empirical_best_grid_eta",
+                    "definition": (
+                        "coefficient residual MSE to unclipped realized-B MeZO; "
+                        "continuous optimum mapped to nearest evaluated C"
+                    ),
+                },
+                {
+                    "method": "raw_exact_rho_fixed_optimum",
+                    "requested_threshold": full_rho_selected_c,
+                    "selection_distribution": None,
+                    "primary_eta_policy": "anchor_predicted_eta",
+                },
+                {
+                    "method": "raw_exact_rho_iid_fixed_B_proxy_optimum",
+                    "requested_threshold": (
+                        full_rho_iid_selected_c
+                    ),
+                    "selection_distribution": None,
+                    "primary_eta_policy": "anchor_predicted_eta",
+                },
+                {
+                    "method": "noiseless_K_bin_rho_fixed_optimum",
+                    "requested_threshold": (
+                        None
+                        if noiseless_optimum is None
+                        else float(
+                            visible_thresholds[
+                                int(noiseless_optimum.indices.item())
+                            ]
+                        )
+                    ),
+                    "selection_distribution": None,
+                    "primary_eta_policy": "anchor_predicted_eta",
+                },
+                {
+                    "method": "noisy_signed_point_debiased_rho_optimum",
+                    "requested_threshold": debiased_noisy_c,
+                    "selection_distribution": debiased_noisy_distribution,
+                    "primary_eta_policy": "anchor_predicted_eta",
+                    "representative_rule": "modal selected C across joint-release repeats",
+                    "selected_eta_override": debiased_noisy_eta,
+                    "selected_eta_summary": debiased_noisy_eta_summary,
+                },
+                {
+                    "method": "noisy_signed_conservative_LCB_rho_optimum",
+                    "requested_threshold": lcb_noisy_c,
+                    "selection_distribution": lcb_noisy_distribution,
+                    "primary_eta_policy": "anchor_predicted_eta",
+                    "representative_rule": "modal selected C across joint-release repeats",
+                    "selected_eta_override": lcb_noisy_eta,
+                    "selected_eta_summary": lcb_noisy_eta_summary,
+                },
+                {
+                    "method": "empirical_one_step_loss_optimum",
+                    "requested_threshold": empirical_selected_c,
+                    "selection_distribution": None,
+                    "primary_eta_policy": "empirical_best_grid_eta",
+                },
+                # Additional estimators retained so debiasing and PAVA effects
+                # cannot be hidden by the eight required headline methods.
+                {
+                    "method": "noisy_signed_raw_square_rho_optimum",
+                    "requested_threshold": raw_noisy_c,
+                    "selection_distribution": raw_noisy_distribution,
+                    "primary_eta_policy": "anchor_predicted_eta",
+                    "representative_rule": "modal selected C across joint-release repeats",
+                    "selected_eta_override": raw_noisy_eta,
+                    "selected_eta_summary": raw_noisy_eta_summary,
+                },
+                {
+                    "method": "noisy_signed_projected_plugin_rho_optimum",
+                    "requested_threshold": projected_noisy_c,
+                    "selection_distribution": projected_noisy_distribution,
+                    "primary_eta_policy": "anchor_predicted_eta",
+                    "representative_rule": "modal selected C across joint-release repeats",
+                    "selected_eta_override": projected_noisy_eta,
+                    "selected_eta_summary": projected_noisy_eta_summary,
+                },
+            ]
+            exact_row_by_c = {
+                float(row["threshold"]): row for row in exact_rows
+            }
+            method_comparisons = []
+            for spec in method_specs:
+                requested_threshold = spec.get("requested_threshold")
+                evaluated_threshold = nearest_grid_threshold(requested_threshold)
+                exact_row = exact_row_by_c.get(evaluated_threshold)
+                empirical_at_c = empirical_eta_by_c.get(evaluated_threshold)
+                empirical_eta = (
+                    None
+                    if empirical_at_c is None
+                    else empirical_at_c.get("learning_rate")
+                )
+                if "selected_eta_override" in spec:
+                    anchor_eta = spec["selected_eta_override"]
+                else:
+                    anchor_eta = (
+                        None
+                        if exact_row is None
+                        else exact_row.get("anchor_predicted_eta")
+                    )
+                quadratic_payload = (
+                    None
+                    if exact_row is None
+                    else exact_row.get("quadratic_eta_prediction")
+                )
+                quadratic_eta = (
+                    None
+                    if quadratic_payload is None
+                    else quadratic_payload.get("eta_quad")
+                )
+                method_comparisons.append(
+                    {
+                        **spec,
+                        "valid": evaluated_threshold is not None,
+                        "invalid_reason": (
+                            None
+                            if evaluated_threshold is not None
+                            else "selection_method_unavailable_or_invalid"
+                        ),
+                        "evaluated_threshold": evaluated_threshold,
+                        "threshold_mapping_absolute_log_error": (
+                            None
+                            if evaluated_threshold is None
+                            or requested_threshold is None
+                            else abs(
+                                math.log(
+                                    float(evaluated_threshold)
+                                    / float(requested_threshold)
+                                )
+                            )
+                        ),
+                        "eta_policy_results": {
+                            "empirical_best_grid_eta": grid_loss_payload(
+                                evaluated_threshold, empirical_eta
+                            ),
+                            "baseline_eta": grid_loss_payload(
+                                evaluated_threshold, anchor_learning_rate
+                            ),
+                            "anchor_predicted_eta": grid_loss_payload(
+                                evaluated_threshold, anchor_eta
+                            ),
+                            "local_quadratic_eta": grid_loss_payload(
+                                evaluated_threshold, quadratic_eta
+                            ),
+                        },
+                    }
+                )
+
+            named_policy_pairs: Dict[str, Tuple[float, float]] = {}
+            pair_name_by_value: Dict[Tuple[float, float], str] = {}
+
+            def register_policy_pair(threshold, learning_rate):
+                if threshold is None or learning_rate is None:
+                    return None
+                threshold = float(threshold)
+                learning_rate = float(learning_rate)
+                if (
+                    not math.isfinite(threshold)
+                    or not math.isfinite(learning_rate)
+                    or threshold <= 0.0
+                    or learning_rate <= 0.0
+                ):
+                    return None
+                value_key = (threshold, learning_rate)
+                existing = pair_name_by_value.get(value_key)
+                if existing is not None:
+                    return existing
+                pair_name = f"selected-pair-{len(named_policy_pairs):03d}"
+                named_policy_pairs[pair_name] = value_key
+                pair_name_by_value[value_key] = pair_name
+                return pair_name
+
+            for method in method_comparisons:
+                for policy_payload in method["eta_policy_results"].values():
+                    policy_payload["selected_pair_name"] = register_policy_pair(
+                        policy_payload.get("threshold"),
+                        policy_payload.get("learning_rate"),
+                    )
+
+            # H.4 anchor sensitivity is evaluated at the raw-rho-selected C,
+            # not merely predicted numerically.  Invalid anchors remain in the
+            # report with no registered counterfactual branch.
+            anchor_selected_c = full_rho_selected_c
+            anchor_selected_row = exact_row_by_c[anchor_selected_c]
+            anchor_selected_pair_sensitivity = {}
+            for anchor_name, anchor_payload in anchor_selected_row[
+                "anchor_sensitivity"
+            ].items():
+                pair_name = register_policy_pair(
+                    anchor_selected_c, anchor_payload.get("predicted_eta")
+                )
+                anchor_selected_pair_sensitivity[anchor_name] = {
+                    **anchor_payload,
+                    "selected_threshold": anchor_selected_c,
+                    "selected_pair_name": pair_name,
+                }
+
+            selected_pair_report, selected_pair_noises = (
+                self._signed_oracle_selected_pair_report(
+                    model,
+                    coefficients=coefficients,
+                    random_seeds=random_seeds,
+                    frozen=frozen,
+                    probe_batches=probe_batches,
+                    named_pairs=named_policy_pairs,
+                    noise_seed=diagnostic_seed ^ 0x4C4F5353,
+                    step_mode=primary_mode,
+                )
+            )
+            tensors[
+                "analysis/selected_pair_standard_normals.pt"
+            ] = selected_pair_noises
+            selected_summary_by_name = {
+                str(row["pair_name"]): row
+                for row in selected_pair_report["pair_summary"]
+            }
+
+            def selected_pair_payload(pair_name):
+                if pair_name is None:
+                    return None
+                row = selected_summary_by_name.get(pair_name)
+                if row is None:
+                    return None
+                result = dict(row)
+                mean_loss = row["loss"]["mean"]
+                result["loss_regret_vs_full_C_eta_grid_optimum"] = (
+                    None
+                    if mean_loss is None or empirical_min_loss is None
+                    else float(mean_loss) - empirical_min_loss
+                )
+                return result
+
+            for method in method_comparisons:
+                for policy_payload in method["eta_policy_results"].values():
+                    policy_payload["selected_pair_evaluation"] = (
+                        selected_pair_payload(
+                            policy_payload.get("selected_pair_name")
+                        )
+                    )
+                primary_policy = method["primary_eta_policy"]
+                method["primary_policy_evaluation"] = method[
+                    "eta_policy_results"
+                ][primary_policy]["selected_pair_evaluation"]
+            for anchor_payload in anchor_selected_pair_sensitivity.values():
+                anchor_payload["selected_pair_evaluation"] = selected_pair_payload(
+                    anchor_payload.get("selected_pair_name")
+                )
+
+            loss_rows: List[Dict[str, Any]] = []
+            for objective_name, modes in surface_reports.items():
+                for step_mode, surface in modes.items():
+                    for row in surface["draw_rows"]:
+                        loss_rows.append(
+                            {
+                                "checkpoint_id": f"state-{state_step:06d}",
+                                "state_step": state_step,
+                                "objective": objective_name,
+                                "step_mode": step_mode,
+                                "method": "raw_exact_counterfactual_release",
+                                **dict(row),
+                            }
+                        )
+            for row in selected_pair_report["draw_rows"]:
+                loss_rows.append(
+                    {
+                        "checkpoint_id": f"state-{state_step:06d}",
+                        "state_step": state_step,
+                        "objective": "fixed_public_probe",
+                        "step_mode": primary_mode,
+                        "method": "selected_policy_pair_counterfactual",
+                        **dict(row),
+                    }
+                )
+
+            self._signed_oracle_restore_guard_state(model, frozen)
+            restoration_audit = self._signed_oracle_guard_audit(model, frozen)
+            if not all(restoration_audit.values()):
+                raise RuntimeError(
+                    f"signed oracle state restoration failed: {restoration_audit}"
+                )
+
+            report = {
+                "schema_version": 1,
+                "privacy_classification": (
+                    "NON_PRIVATE_ORACLE_DIAGNOSTIC_CONTAINS_PRIVATE_TRAINING_STATISTICS"
+                ),
+                "scientific_scope": (
+                    "frozen-state objective, finite-K, and private-like estimation feasibility; "
+                    "not an online controller"
+                ),
+                "checkpoint_context": {
+                    "checkpoint_id": f"state-{state_step:06d}",
+                    "state_step": state_step,
+                    "mechanism_step_evaluated": state_step + 1,
+                    "epoch": (
+                        None if self.state.epoch is None else float(self.state.epoch)
+                    ),
+                    "realized_batch_size": realized_batch_size,
+                    "expected_batch_size_B0": expected_batch_size,
+                    "realized_mass_B_over_B0": realized_batch_size
+                    / expected_batch_size,
+                    "observation_threshold_C_obs": observation_threshold,
+                    "anchor_learning_rate": anchor_learning_rate,
+                    "noise_multiplier": noise_multiplier,
+                    "scalar_coordinate_noise_std_at_C_obs": noise_multiplier
+                    * observation_threshold
+                    / expected_batch_size,
+                    "num_bins": num_bins,
+                    "direction_seeds": [int(seed) for seed in random_seeds],
+                    "diagnostic_seed": diagnostic_seed,
+                    "coefficient_shape": list(coefficients.shape),
+                    "coefficient_units": (
+                        "finite-difference loss derivative after division by n=1; same as C"
+                    ),
+                    "coefficient_sha256": self._oracle_object_sha256(
+                        coefficients.detach().cpu()
+                    ),
+                    "training_minibatch_sha256": self._oracle_object_sha256(
+                        owner_inputs
+                    ),
+                    "probe_batches_sha256": self._oracle_object_sha256(
+                        probe_batches
+                    ),
+                    "normalization": "sum clipped scales divided by public B0",
+                    "noise_variance": "(noise_multiplier*C/B0)^2",
+                    "learning_rate_parameterization": "standard",
+                    "native_update_order": "directional_step_then_decoupled_weight_decay",
+                    "accountant_steps_before_and_after_diagnostic": int(
+                        self.privacy_tracker.steps
+                    ),
+                },
+                "raw_exact": {
+                    "normalization_layers": {
+                        "empirical_moments": "mean over realized B",
+                        "actual_fixed_release_mean": "sum over realized B divided by B0",
+                        "iid_proxy": (
+                            "fixed realized-B analytical proxy; not exact for Poisson sampling"
+                            if iid_proxy_enabled
+                            else "disabled by signed_oracle_compute_iid_proxy"
+                        ),
+                    },
+                    "rows": exact_rows,
+                    "selected_threshold_rho_fixed_full": float(
+                        full_rho_selected_c
+                    ),
+                    "previous_residual_MSE_oracle_threshold": float(
+                        previous_mse.constrained_optimum.threshold
+                    ),
+                },
+                "noiseless_bin": noiseless_report,
+                "noisy_reconstruction": noisy_report,
+                "loss_surfaces": surface_reports,
+                "selected_pair_counterfactuals": selected_pair_report,
+                "direction_geometry": direction_geometry,
+                "selection_summary": {
+                    "empirical_joint_loss_optimum": empirical_joint,
+                    "raw_exact_rho_fixed_optimum": float(
+                        full_rho_selected_c
+                    ),
+                    "noiseless_bin_rho_fixed_optimum": (
+                        None
+                        if noiseless_report is None
+                        else noiseless_report["selected_threshold"]
+                    ),
+                    "spearman_rho_fixed_vs_negative_eta_optimized_loss": rho_loss_spearman,
+                    "spearman_rho_iid_fixed_B_proxy_vs_negative_eta_optimized_loss": (
+                        rho_iid_loss_spearman
+                    ),
+                    "raw_exact_rho_vs_empirical_loss_selection": exact_vs_loss_selection,
+                    "method_comparisons": method_comparisons,
+                    "raw_rho_selected_C_anchor_sensitivity": (
+                        anchor_selected_pair_sensitivity
+                    ),
+                    "method_comparison_contract": (
+                        "each selected C is compared under empirical-best-grid, "
+                        "baseline, anchor-predicted, and local-quadratic eta using "
+                        "exact selected-pair counterfactual branches with the same CRN"
+                    ),
+                },
+                "right_censoring": {
+                    **self._signed_oracle_jsonable(censoring),
+                    "eta_optimized_one_step_loss": self._signed_oracle_jsonable(
+                        loss_right_censoring
+                    ),
+                    "eta_optimized_one_step_loss_bin_aligned_grid": (
+                        bin_aligned_loss_censoring
+                    ),
+                    "rho_fixed_bin_aligned_grid": raw_bin_aligned_rho_censoring,
+                },
+                "restoration_audit": restoration_audit,
+                "limitations": {
+                    "poisson": (
+                        "Q_iid is a fixed-B proxy; noisy reconstruction conditions on the "
+                        "realized batch and isolates Gaussian private-estimation error"
+                    ),
+                    "optimizer": (
+                        "plain directional mode is theory-primary; native mode adds "
+                        "learning-rate-dependent decoupled weight decay"
+                    ),
+                    "right_censoring": "Signed reconstruction identifies only C<=C_obs",
+                    "quadratic_curvature": (
+                        "local directional estimate, not a certified global smoothness constant"
+                    ),
+                },
+            }
+            report = self._signed_oracle_jsonable(report)
+            json.dumps(report, allow_nan=False)
+
+            if bool(self.args.signed_oracle_save_raw_scales):
+                tensors["analysis/raw_per_example_scales.pt"] = scales.detach().cpu()
+            tensors["analysis/probe_batches.pt"] = self._oracle_cpu_clone(
+                probe_batches
+            )
+            output_dir = (
+                self.args.output_dir
+                if self.args.signed_oracle_output_dir is None
+                else self.args.signed_oracle_output_dir
+            )
+            stage = self._oracle_stage_label(state_step, int(self.state.max_steps))
+            snapshot = save_oracle_snapshot(
+                output_dir,
+                state_step=state_step,
+                label=f"signed-{stage}",
+                state_semantics=(
+                    "theta_after_state_step_committed_updates_after_current_scales_"
+                    "measured_before_mechanism_release"
+                ),
+                reuse_mode=(
+                    "owner_only_frozen_counterfactual_replay; never a DP-safe artifact"
+                ),
+                metadata={
+                    "backend": "opt",
+                    "study": "signed_slaclip_joint_C_eta_feasibility",
+                    "mechanism_step_evaluated": state_step + 1,
+                    "model": str(self.args.model_name),
+                    "task": str(self.args.task_name),
+                    "num_directions": int(self.args.n),
+                    "expected_batch_size": expected_batch_size,
+                    "realized_batch_size": realized_batch_size,
+                    "noise_multiplier": noise_multiplier,
+                    "observation_threshold": observation_threshold,
+                    "learning_rate": anchor_learning_rate,
+                    "raw_scales_saved": bool(
+                        self.args.signed_oracle_save_raw_scales
+                    ),
+                    "accountant_invocations_by_diagnostic": 0,
+                    "source_commit": os.environ.get("DPAGGZO_SOURCE_COMMIT"),
+                    "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+                },
+                model_saver=lambda directory: self._oracle_model_saver(
+                    directory, batch_sampler
+                ),
+                tensors=tensors,
+                json_artifacts={
+                    "analysis/signed_oracle_report.json": report,
+                },
+                text_artifacts={
+                    "analysis/loss_surface_replicates.jsonl": self._signed_oracle_jsonl(
+                        loss_rows
+                    ),
+                    "analysis/per_c_summary.jsonl": self._signed_oracle_jsonl(
+                        exact_rows
+                    ),
+                    "analysis/signed_reconstruction.jsonl": self._signed_oracle_jsonl(
+                        (
+                            ([] if noiseless_report is None else noiseless_report["rows"])
+                            + noisy_reconstruction_rows
+                        )
+                    ),
+                    "README.txt": (
+                        "OWNER-ONLY NON-PRIVATE SIGNED SLACLIP ORACLE DIAGNOSTIC\n"
+                        "The diagnostic reads exact per-example training scales. It does not\n"
+                        "call the real Gaussian mechanism or privacy accountant, and its\n"
+                        "selected hyperparameters must not be used in a claimed private run.\n"
+                    ),
+                },
+            )
+            verification = verify_snapshot(snapshot)
+            if not verification.get("ok"):
+                raise RuntimeError(
+                    f"signed oracle snapshot verification failed: {snapshot}"
+                )
+            logger.info(
+                "Saved verified Signed-SlaClip joint-C/LR oracle state %d at %s",
+                state_step,
+                snapshot,
+            )
+            return snapshot
+        finally:
+            self._signed_oracle_restore_guard_state(model, frozen)
+            audit = self._signed_oracle_guard_audit(model, frozen)
+            if not all(audit.values()):
+                raise RuntimeError(
+                    f"signed oracle failed final state restoration: {audit}"
+                )
+            del frozen
+            torch.cuda.empty_cache()
 
     def _run_oracle_mse_snapshot(
         self,
@@ -1707,6 +4570,36 @@ class OurTrainer(Trainer):
         }
         if signed_config.enabled:
             self.dp_privacy_contract["signed_slaclip"] = signed_config.state_dict()
+        if bool(self.args.signed_oracle_enabled):
+            self.dp_privacy_contract["signed_oracle_feasibility"] = {
+                "enabled": True,
+                "privacy_classification": (
+                    "OWNER_ONLY_NON_PRIVATE_EXACT_TRAINING_STATISTICS"
+                ),
+                "steps": list(
+                    self._signed_oracle_steps(self.args, int(total_steps))
+                ),
+                "c_multipliers": list(
+                    self._signed_oracle_csv_floats(
+                        self.args, "signed_oracle_c_multipliers"
+                    )
+                ),
+                "eta_multipliers": list(
+                    self._signed_oracle_csv_floats(
+                        self.args, "signed_oracle_eta_multipliers"
+                    )
+                ),
+                "num_loss_noise_draws": int(
+                    self.args.signed_oracle_num_noise_repeats
+                ),
+                "num_signed_release_draws": int(
+                    self.args.signed_oracle_signed_release_repeats
+                ),
+                "num_bins": int(self.args.signed_oracle_num_bins),
+                "step_mode": str(self.args.signed_oracle_step_mode),
+                "accountant_invocations_per_counterfactual_branch": 0,
+                "online_controller": False,
+            }
 
         saved_state = self.dp_artifacts.load_state()
         current_step = int(self.state.global_step)
@@ -1816,6 +4709,29 @@ class OurTrainer(Trainer):
             "oracle_mse_every_step_probe_batches": int(
                 self.args.oracle_mse_every_step_probe_batches
             ),
+            "signed_oracle_feasibility": {
+                "enabled": bool(self.args.signed_oracle_enabled),
+                "privacy_classification": (
+                    "OWNER_ONLY_NON_PRIVATE_EXACT_TRAINING_STATISTICS"
+                    if self.args.signed_oracle_enabled
+                    else "disabled"
+                ),
+                "states": list(
+                    self._signed_oracle_steps(self.args, int(total_steps))
+                ),
+                "num_bins": int(self.args.signed_oracle_num_bins),
+                "loss_noise_draws": int(
+                    self.args.signed_oracle_num_noise_repeats
+                ),
+                "signed_release_draws": int(
+                    self.args.signed_oracle_signed_release_repeats
+                ),
+                "step_mode": str(self.args.signed_oracle_step_mode),
+                "raw_scales_saved": bool(
+                    self.args.signed_oracle_save_raw_scales
+                ),
+                "online_controller": False,
+            },
             "oracle_mse_every_step_probe_policy": str(
                 self.args.oracle_mse_every_step_probe_policy
             ),
@@ -2363,6 +5279,34 @@ class OurTrainer(Trainer):
                         dtype=torch.float32,
                         device=self.args.device,
                     )
+
+                signed_oracle_scheduled = self._signed_oracle_should_run(
+                    self.args,
+                    int(self.state.global_step),
+                    int(self.state.max_steps),
+                )
+                if signed_oracle_scheduled:
+                    if empty_batch:
+                        reason = (
+                            "scheduled frozen state received an empty Poisson batch; "
+                            "raw empirical moments are undefined"
+                        )
+                        self._signed_oracle_record_skipped_state(
+                            state_step=int(self.state.global_step), reason=reason
+                        )
+                        logger.warning(
+                            "Skipped Signed-SlaClip oracle state %d: %s",
+                            int(self.state.global_step),
+                            reason,
+                        )
+                    else:
+                        self._run_signed_oracle_snapshot(
+                            model,
+                            inputs,
+                            stacked_grads,
+                            [int(seed) for seed in all_random_seeds],
+                            train_dataloader.batch_sampler,
+                        )
 
                 oracle_mse_training_step = None
                 oracle_mse_every_step_pending = None

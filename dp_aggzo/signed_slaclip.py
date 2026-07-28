@@ -411,6 +411,7 @@ class SignedCDFReconstruction:
     sign_imbalance: float
     pi_plus: float
     pi_minus: float
+    total_mass: float
     projection_enabled: bool
 
     def as_log_dict(self) -> Dict[str, Any]:
@@ -437,6 +438,7 @@ class SignedCDFReconstruction:
             "sign_imbalance": self.sign_imbalance,
             "pi_plus": self.pi_plus,
             "pi_minus": self.pi_minus,
+            "total_mass": self.total_mass,
             "projection_enabled": self.projection_enabled,
         }
 
@@ -448,6 +450,7 @@ def reconstruct_signed_cdf(
     threshold: float,
     *,
     project: bool = True,
+    total_mass: float = 1.0,
 ) -> SignedCDFReconstruction:
     """Reconstruct signed sub-CDFs from one already-private joint release.
 
@@ -456,7 +459,9 @@ def reconstruct_signed_cdf(
     ``[K]`` in encoding order (near ``C_t`` first). Under Poisson sampling these
     are population-probability estimates, not realized-batch empirical ratios.
     Reversal gives increasing-``u`` order. The sign mass is aggregate
-    post-processing; it reveals no individual sign.
+    post-processing; it reveals no individual sign. ``total_mass`` is one for
+    the production Poisson population interpretation.  A frozen realized batch
+    divided by the public ``B0`` normalizer instead uses ``B_t / B0``.
     """
 
     if not isinstance(released_main_scalar, torch.Tensor):
@@ -483,6 +488,9 @@ def reconstruct_signed_cdf(
     clip = _finite("threshold", threshold)
     if clip <= 0:
         raise ValueError("threshold must be positive")
+    mass = _finite("total_mass", total_mass)
+    if mass <= 0:
+        raise ValueError("total_mass must be positive")
 
     dtype = positive_indicator.dtype
     device = positive_indicator.device
@@ -492,9 +500,9 @@ def reconstruct_signed_cdf(
     # y_slack/lambda is stored, hence 1/sqrt(K) * y_slack / C = indicator/K.
     d_raw_tensor = main / clip + (positive_indicator - negative).sum() / bins
     d_raw = float(d_raw_tensor.item())
-    d_value = max(-1.0, min(1.0, d_raw))
-    pi_plus = 0.5 * (1.0 + d_value)
-    pi_minus = 1.0 - pi_plus
+    d_value = max(-mass, min(mass, d_raw))
+    pi_plus = 0.5 * (mass + d_value)
+    pi_minus = mass - pi_plus
 
     raw_plus = torch.flip(positive_indicator, dims=(0,))
     raw_minus = torch.flip(negative, dims=(0,))
@@ -536,6 +544,7 @@ def reconstruct_signed_cdf(
         sign_imbalance=d_value,
         pi_plus=pi_plus,
         pi_minus=pi_minus,
+        total_mass=mass,
         projection_enabled=bool(project),
     )
 

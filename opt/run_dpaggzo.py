@@ -220,6 +220,38 @@ class OurArguments(TrainingArguments):
     oracle_mse_every_step_comparison_multipliers: str = ""
     oracle_mse_every_step_absolute_thresholds: str = ""
 
+    # OWNER-ONLY/NON-PRIVATE feasibility study for joint clipping-threshold and
+    # learning-rate selection from a scalar Signed SlaClip sketch.  This is a
+    # separate diagnostic from the online signed controller above.  Keeping the
+    # feature disabled by default is part of the baseline regression contract.
+    # Fractions denote pre-release states floor(fraction * max_steps), with
+    # 0 <= fraction < 1.  The implementation may union these with explicit
+    # completed-update ``signed_oracle_steps``.
+    signed_oracle_enabled: bool = False
+    signed_oracle_steps: str = ""
+    signed_oracle_checkpoint_fractions: str = "0,0.25,0.5,0.75,0.9"
+    signed_oracle_c_multipliers: str = (
+        "0.125,0.16666666666666666,0.25,0.3333333333333333,"
+        "0.5,0.6666666666666666,1,1.5,2,3,4,6,8"
+    )
+    signed_oracle_eta_multipliers: str = "0.0625,0.125,0.25,0.5,1,2,4,8,16"
+    signed_oracle_num_noise_repeats: int = 32
+    signed_oracle_eval_num_batches: int = 1
+    signed_oracle_step_mode: str = "plain_directional_step"
+    signed_oracle_num_bins: int = 40
+    signed_oracle_signed_release_repeats: int = 32
+    signed_oracle_finite_difference_radii: str = "1e-5,3e-5,1e-4"
+    signed_oracle_use_paired_noise: bool = True
+    signed_oracle_use_antithetic_noise: bool = True
+    signed_oracle_compute_quadratic_fit: bool = True
+    signed_oracle_simulate_noiseless_bins: bool = True
+    signed_oracle_simulate_noisy_release: bool = True
+    signed_oracle_compute_iid_proxy: bool = True
+    signed_oracle_output_dir: Optional[str] = None
+    signed_oracle_save_raw_scales: bool = False
+    signed_oracle_seed: int = 20260728
+    signed_oracle_cdf_projection: bool = True
+
 
 def _oracle_grid_values(name: str, value: str, *, allow_empty: bool) -> tuple:
     if not isinstance(value, str):
@@ -236,6 +268,65 @@ def _oracle_grid_values(name: str, value: str, *, allow_empty: bool) -> tuple:
     if len(set(values)) != len(values):
         raise ValueError(f"--{name} values must be unique")
     return values
+
+
+def _signed_oracle_strict_positive_grid(name: str, value: str) -> tuple:
+    """Parse a nonempty, strictly increasing positive oracle grid."""
+
+    values = _oracle_grid_values(name, value, allow_empty=False)
+    if values != tuple(sorted(values)):
+        raise ValueError(f"--{name} values must be strictly increasing")
+    return values
+
+
+def _signed_oracle_step_values(value: str, max_steps: int) -> tuple:
+    """Parse explicit pre-release states without silently rounding values."""
+
+    if not isinstance(value, str):
+        raise TypeError("--signed_oracle_steps must be a comma-separated string")
+    tokens = [token.strip() for token in value.split(",") if token.strip()]
+    try:
+        steps = tuple(int(token) for token in tokens)
+    except ValueError as exc:
+        raise ValueError(
+            "--signed_oracle_steps must be a comma-separated list of integers"
+        ) from exc
+    if len(set(steps)) != len(steps):
+        raise ValueError("--signed_oracle_steps values must be unique")
+    if steps != tuple(sorted(steps)):
+        raise ValueError("--signed_oracle_steps values must be strictly increasing")
+    if any(step < 0 or step >= max_steps for step in steps):
+        raise ValueError(
+            "--signed_oracle_steps values must satisfy 0 <= step < max_steps"
+        )
+    return steps
+
+
+def _signed_oracle_fraction_values(value: str) -> tuple:
+    """Parse strictly increasing checkpoint fractions in the half-open unit interval."""
+
+    if not isinstance(value, str):
+        raise TypeError(
+            "--signed_oracle_checkpoint_fractions must be a comma-separated string"
+        )
+    tokens = [token.strip() for token in value.split(",") if token.strip()]
+    try:
+        fractions = tuple(float(token) for token in tokens)
+    except ValueError as exc:
+        raise ValueError(
+            "--signed_oracle_checkpoint_fractions contains a non-numeric value"
+        ) from exc
+    if any(not math.isfinite(item) or item < 0.0 or item >= 1.0 for item in fractions):
+        raise ValueError(
+            "--signed_oracle_checkpoint_fractions values must satisfy 0 <= value < 1"
+        )
+    if len(set(fractions)) != len(fractions):
+        raise ValueError("--signed_oracle_checkpoint_fractions values must be unique")
+    if fractions != tuple(sorted(fractions)):
+        raise ValueError(
+            "--signed_oracle_checkpoint_fractions values must be strictly increasing"
+        )
+    return fractions
 
 
 def validate_dp_aggzo_args(args: OurArguments) -> None:
@@ -554,6 +645,157 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         ):
             raise ValueError(
                 "--oracle_mse_c_max is below the mechanism-compatible oracle C minimum"
+            )
+
+    # Parse the entire Signed-SlaClip feasibility-study contract even while it
+    # is disabled.  This keeps malformed experiment manifests from becoming
+    # latent failures while the all-default baseline remains behaviorally
+    # unchanged because no trainer hook is enabled here.
+    signed_oracle_c_multipliers = _signed_oracle_strict_positive_grid(
+        "signed_oracle_c_multipliers", args.signed_oracle_c_multipliers
+    )
+    signed_oracle_eta_multipliers = _signed_oracle_strict_positive_grid(
+        "signed_oracle_eta_multipliers", args.signed_oracle_eta_multipliers
+    )
+    signed_oracle_fd_radii = _signed_oracle_strict_positive_grid(
+        "signed_oracle_finite_difference_radii",
+        args.signed_oracle_finite_difference_radii,
+    )
+    if sum(
+        math.isclose(value, 1.0, rel_tol=0.0, abs_tol=1e-12)
+        for value in signed_oracle_c_multipliers
+    ) != 1:
+        raise ValueError(
+            "--signed_oracle_c_multipliers must contain exactly one 1.0 anchor"
+        )
+    if sum(
+        math.isclose(value, 1.0, rel_tol=0.0, abs_tol=1e-12)
+        for value in signed_oracle_eta_multipliers
+    ) != 1:
+        raise ValueError(
+            "--signed_oracle_eta_multipliers must contain exactly one 1.0 anchor"
+        )
+    if args.max_steps > 0:
+        signed_oracle_steps = _signed_oracle_step_values(
+            args.signed_oracle_steps, args.max_steps
+        )
+    elif args.signed_oracle_steps.strip():
+        raise ValueError(
+            "--signed_oracle_steps requires a positive --max_steps"
+        )
+    else:
+        signed_oracle_steps = ()
+    signed_oracle_fractions = _signed_oracle_fraction_values(
+        args.signed_oracle_checkpoint_fractions
+    )
+
+    if args.signed_oracle_num_noise_repeats <= 0:
+        raise ValueError("--signed_oracle_num_noise_repeats must be positive")
+    if args.signed_oracle_eval_num_batches <= 0:
+        raise ValueError("--signed_oracle_eval_num_batches must be positive")
+    if args.signed_oracle_num_bins <= 0:
+        raise ValueError("--signed_oracle_num_bins must be positive")
+    if args.signed_oracle_signed_release_repeats <= 0:
+        raise ValueError("--signed_oracle_signed_release_repeats must be positive")
+    if args.signed_oracle_seed < 0:
+        raise ValueError("--signed_oracle_seed must be non-negative")
+    if args.signed_oracle_step_mode not in {
+        "plain_directional_step",
+        "native_optimizer_step",
+        "both",
+    }:
+        raise ValueError(
+            "--signed_oracle_step_mode must be plain_directional_step, "
+            "native_optimizer_step, or both"
+        )
+    if (
+        args.signed_oracle_use_antithetic_noise
+        and not args.signed_oracle_use_paired_noise
+    ):
+        raise ValueError(
+            "--signed_oracle_use_antithetic_noise requires "
+            "--signed_oracle_use_paired_noise"
+        )
+    if args.signed_oracle_use_antithetic_noise:
+        if args.signed_oracle_num_noise_repeats % 2:
+            raise ValueError(
+                "--signed_oracle_num_noise_repeats must be even with antithetic noise"
+            )
+        if args.signed_oracle_signed_release_repeats % 2:
+            raise ValueError(
+                "--signed_oracle_signed_release_repeats must be even with "
+                "antithetic noise"
+            )
+    if args.signed_oracle_output_dir is not None:
+        if not args.signed_oracle_output_dir.strip():
+            raise ValueError("--signed_oracle_output_dir must not be blank")
+        if "\x00" in args.signed_oracle_output_dir:
+            raise ValueError("--signed_oracle_output_dir must not contain NUL")
+
+    if args.signed_oracle_enabled:
+        if (
+            not args.dpzero
+            or args.dp_epsilon <= 0
+            or args.trainer != "zo"
+            or args.n != 1
+        ):
+            raise ValueError(
+                "signed oracle feasibility analysis requires private-mechanism "
+                "scalar DP-ZO (--dpzero, --trainer zo, --n 1)"
+            )
+        if args.max_steps <= 0:
+            raise ValueError(
+                "signed oracle feasibility analysis requires positive --max_steps"
+            )
+        if not signed_oracle_steps and not signed_oracle_fractions:
+            raise ValueError(
+                "signed oracle feasibility analysis requires at least one explicit "
+                "step or checkpoint fraction"
+            )
+        if args.logging_mode != "diagnostic_non_private":
+            raise ValueError(
+                "signed oracle feasibility analysis exposes exact coefficients and "
+                "requires --logging_mode diagnostic_non_private"
+            )
+        if args.privacy_rng_mode != "reproducible_non_private":
+            raise ValueError(
+                "signed oracle feasibility analysis requires "
+                "--privacy_rng_mode reproducible_non_private"
+            )
+        if args.random_direction_seed < 0:
+            raise ValueError(
+                "signed oracle feasibility analysis requires a persisted "
+                "random-direction seed"
+            )
+        if args.method != "baseline":
+            raise ValueError(
+                "signed oracle feasibility analysis must run the reproduced "
+                "baseline mechanism; online SlaClip is outside this study"
+            )
+        if args.signed_slaclip_enabled or args.signed_slaclip_controller_enabled:
+            raise ValueError(
+                "signed oracle feasibility analysis simulates Signed SlaClip "
+                "offline and cannot enable the production signed controller"
+            )
+        if args.oracle_mse_training_controller:
+            raise ValueError(
+                "signed oracle feasibility analysis requires a fixed baseline C; "
+                "disable the raw-scale oracle training controller"
+            )
+        if args.signed_oracle_compute_quadratic_fit and not signed_oracle_fd_radii:
+            raise ValueError(
+                "quadratic fitting requires --signed_oracle_finite_difference_radii"
+            )
+        if args.signed_oracle_save_raw_scales:
+            logger.warning(
+                "Signed oracle raw-scale saving is enabled. Outputs are OWNER-ONLY "
+                "NON-PRIVATE diagnostics and cannot support a privacy claim."
+            )
+        if args.weight_decay:
+            logger.warning(
+                "Signed oracle weight_decay is nonzero. Native-step results must be "
+                "marked as learning-rate-dependent weight-decay branches; the plain "
+                "directional mode remains the primary theory diagnostic."
             )
 
 

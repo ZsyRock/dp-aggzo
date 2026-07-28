@@ -210,6 +210,33 @@ def test_no_noise_signed_cdf_reconstruction_recovers_bin_averages_and_order():
     )
 
 
+def test_signed_cdf_supports_fixed_batch_mass_under_B0_normalization():
+    scales = torch.tensor([-0.8, -0.2, 0.1, 0.6], dtype=torch.float64)
+    threshold = 1.0
+    num_bins = 4
+    expected_batch_size = 8.0
+    mass = scales.numel() / expected_batch_size
+    encoding = build_signed_slack_vectors(scales, threshold, num_bins)
+    reconstruction = reconstruct_signed_cdf(
+        torch.clamp(scales, -threshold, threshold).sum().reshape(1)
+        / expected_batch_size,
+        encoding.positive.sum(dim=1)
+        / (expected_batch_size * encoding.lambda_t),
+        encoding.negative.sum(dim=1)
+        / (expected_batch_size * encoding.lambda_t),
+        threshold,
+        project=False,
+        total_mass=mass,
+    )
+
+    assert reconstruction.total_mass == pytest.approx(mass)
+    assert reconstruction.pi_plus + reconstruction.pi_minus == pytest.approx(mass)
+    torch.testing.assert_close(
+        reconstruction.s_abs,
+        torch.full_like(reconstruction.f_abs, mass) - reconstruction.f_abs,
+    )
+
+
 def test_cdf_projection_reverses_encoding_order_and_enforces_pava_bounds():
     # Equal block sums make the released sign imbalance exactly zero, so both
     # sub-CDFs have the public upper bound pi=1/2.  These deliberately noisy
