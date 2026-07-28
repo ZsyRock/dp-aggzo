@@ -65,7 +65,7 @@ def test_single_quad_h200_allocation_has_five_step_preflight_and_two_lanes() -> 
         "#SBATCH --ntasks=2",
         "#SBATCH --cpus-per-task=8",
         "#SBATCH --mem=192G",
-        "#SBATCH --time=12:00:00",
+        "#SBATCH --time=24:00:00",
         "ALIGN_STEPS=5",
         "ALIGN_EXPECTED_EVERY_STEPS=5",
         '--ntasks="$ALIGN_LANE_COUNT"',

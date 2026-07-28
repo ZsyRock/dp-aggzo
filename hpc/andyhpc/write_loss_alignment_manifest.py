@@ -122,7 +122,7 @@ def build_payload(repo: Path, opt_model: Path, squad: Path) -> dict[str, Any]:
     lane_count = int(os.environ.get("ALIGN_LANE_COUNT", "2"))
     if lane_count != 2:
         raise ValueError("ALIGN_LANE_COUNT must be exactly 2")
-    time_limit = os.environ.get("ALIGN_TIME_LIMIT", "12:00:00")
+    time_limit = os.environ.get("ALIGN_TIME_LIMIT", "24:00:00")
     memory = os.environ.get("ALIGN_MEMORY", "192G")
     hashes = checkout_hashes(repo)
     opt_inventory = asset_inventory(opt_model)
@@ -224,9 +224,24 @@ def build_payload(repo: Path, opt_model: Path, squad: Path) -> dict[str, Any]:
                 "probe_batches_per_state": 1,
                 "probe_selection": "deterministic_rotation_over_four_cached_public_probes",
                 "persistence": "owner_only_compact_and_full_JSONL",
+                "tier_role": (
+                    "dense descriptive coverage with two antithetic pairs and "
+                    "one rotating probe; not interchangeable with the 17-state "
+                    "strong Monte Carlo tier"
+                ),
+                "boundary_censoring_rule": (
+                    "retain all five diagnostic arms; mark arms outside the "
+                    "controller domain; use feasible arms with at least two "
+                    "eligible thresholds for controller winner/regret inference; "
+                    "report non-censored all-five sensitivity separately"
+                ),
             },
             "strong_validation_state_steps": SHADOW_STEPS,
             "strong_noise_pairs_per_state": 16,
+            "strong_tier_role": (
+                "lower-Monte-Carlo-noise validation at 17 preregistered states "
+                "using all four fixed public probes"
+            ),
             "noise_design": (
                 "common-random-number antithetic +/- Gaussian pairs, independent "
                 "from the real mechanism noise stream"
@@ -235,9 +250,10 @@ def build_payload(repo: Path, opt_model: Path, squad: Path) -> dict[str, Any]:
             "public_probe_eval_batch_size": 32,
             "independent_population_unit": "randomized training trajectory",
             "trajectory_reduction_rule": (
-                "average all dependent step summaries equally within "
-                "each trajectory; only the resulting one-row-per-trajectory values "
-                "enter population-level summaries and inference"
+                "average dependent informative step summaries equally within "
+                "each preregistered comparison scope; exclude fewer-than-two-arm "
+                "selection states and report their counts; only the resulting "
+                "one-row-per-trajectory values enter population-level inference"
             ),
             "nested_non_independent_units": [
                 "one thousand optimizer states within trajectory",
@@ -245,14 +261,14 @@ def build_payload(repo: Path, opt_model: Path, squad: Path) -> dict[str, Any]:
                 "public-probe batches within state",
             ],
             "primary_estimands": [
-                "trajectory-level expected-loss Spearman between theory MSE and one-step loss",
-                "trajectory-level expected-loss lower-MSE/lower-loss concordance",
-                "trajectory-level fractional winner share for C_MSE and every relative candidate",
-                "trajectory-level expected-loss regret of C_MSE to the best candidate",
-                "trajectory-level equal-state mean loss delta: C_MSE minus each other arm",
-                "trajectory-level actual-draw probability C_MSE is the lowest-loss arm",
-                "trajectory-level actual-draw probability each arm decreases loss versus decay-only",
-                "actual-draw mean absolute and squared loss distance to non-DP MeZO",
+                "every-step tier: trajectory-level expected-loss Spearman between theory MSE and one-step loss",
+                "every-step tier: trajectory-level expected-loss lower-MSE/lower-loss concordance",
+                "every-step tier: trajectory-level fractional winner share for C_MSE and every relative candidate",
+                "every-step tier: trajectory-level expected-loss regret of C_MSE to the best candidate",
+                "every-step tier: trajectory-level equal-state mean loss delta: C_MSE minus each other arm",
+                "strong 17-state tier: trajectory-level actual-draw probability C_MSE is the lowest-loss arm",
+                "strong 17-state tier: trajectory-level actual-draw probability each arm decreases loss versus decay-only",
+                "strong 17-state tier: actual-draw mean absolute and squared loss distance to non-DP MeZO",
             ],
             "degenerate_rank_state_rule": (
                 "If a frozen state has no rank variation needed to define Spearman "

@@ -38,6 +38,32 @@ def _shadow_report(arm_losses=(5.0, 4.0, 1.0, 2.0, 3.0), pairs=1):
     return result.report
 
 
+def _lower_boundary_censored_report(
+    arm_losses=(0.5, 0.75, 1.0, 2.0, 3.0),
+):
+    calls = 0
+
+    def branch(_update):
+        nonlocal calls
+        arm = calls // 2
+        calls += 1
+        return float(arm_losses[arm])
+
+    result = run_shadow_loss_experiment(
+        torch.tensor([[1.0, -1.0]], dtype=torch.float64),
+        expected_batch_size=2.0,
+        noise_multiplier=1.0,
+        num_noise_pairs=1,
+        noise_seed=23,
+        branch_loss_callback=branch,
+        reference_loss_callback=lambda update: float(update.square().sum().item()),
+        primary_reference="realized_batch_size",
+        c_min=1e-8,
+    )
+    assert calls == 10
+    return result.report
+
+
 def test_compact_record_contains_every_step_five_c_alignment_contract():
     report = _shadow_report(pairs=1)
     c_mse = report["oracle"]["comparison_primary"]["threshold"]
@@ -233,3 +259,124 @@ def test_across_step_analyzer_reports_winner_frequency_and_dependency_warning():
     assert winners[4]["best_or_tied_step_count"] == 1
     assert "dependent" in result["analysis_only_warning"]
     json.dumps(result, allow_nan=False)
+
+
+def test_lower_boundary_censoring_keeps_five_arms_without_false_global_claim():
+    report = _lower_boundary_censored_report()
+    c_mse = report["oracle"]["comparison_primary"]["threshold"]
+
+    compact = summarize_shadow_report(
+        report,
+        state_step=0,
+        probe_batch_count=1,
+        controller_c_mse=c_mse,
+        training_threshold_used=c_mse,
+        oracle_controller_enabled=True,
+    )
+
+    domain = compact["oracle_search_domain"]
+    assert domain["lower"] == pytest.approx(1e-8)
+    assert domain["boundary_censored_comparison"] is True
+    assert domain["boundary_censored_side"] == "lower"
+    assert domain["theory_mse_minimum_arm_indices_all_five"] == [0]
+    assert domain["theory_mse_minimum_arm_indices_controller_domain"] == [2]
+    assert domain["c_mse_is_theory_minimum_all_five"] is False
+    assert domain["c_mse_is_theory_minimum_controller_domain"] is True
+    assert [arm["in_controller_search_domain"] for arm in compact["arms"]] == [
+        False,
+        False,
+        True,
+        True,
+        True,
+    ]
+    all_scope = compact["within_step"]["all_five_arms"]
+    feasible_scope = compact["within_step"]["controller_domain_feasible_arms"]
+    assert all_scope["best_mean_probe_loss_arm_indices"] == [0]
+    assert feasible_scope["eligible_arm_indices"] == [2, 3, 4]
+    assert feasible_scope["best_mean_probe_loss_arm_indices"] == [2]
+    assert compact["oracle_training_controller"]["threshold_matches_target"] is True
+
+
+def test_across_step_analyzer_separates_censored_and_feasible_evidence():
+    censored_report = _lower_boundary_censored_report()
+    censored_c = censored_report["oracle"]["comparison_primary"]["threshold"]
+    censored = summarize_shadow_report(
+        censored_report,
+        state_step=0,
+        probe_batch_count=1,
+        controller_c_mse=censored_c,
+        training_threshold_used=censored_c,
+        oracle_controller_enabled=True,
+    )
+    regular_report = _shadow_report()
+    regular_c = regular_report["oracle"]["comparison_primary"]["threshold"]
+    regular = summarize_shadow_report(
+        regular_report,
+        state_step=1,
+        probe_batch_count=1,
+        controller_c_mse=regular_c,
+        training_threshold_used=regular_c,
+        oracle_controller_enabled=True,
+    )
+
+    result = analyze_compact_records([censored, regular])
+
+    assert result["boundary_censoring"]["censored_state_steps"] == [0]
+    scopes = result["comparison_scopes"]
+    all_scope = scopes["all_states_all_five_arms"]
+    feasible_scope = scopes["all_states_controller_domain_feasible_arms"]
+    non_censored = scopes["non_censored_states_all_five_arms"]
+    assert all_scope["c_mse_best_or_tied_mean_probe_loss"]["count"] == 1
+    assert feasible_scope["c_mse_best_or_tied_mean_probe_loss"]["count"] == 2
+    assert non_censored["state_count"] == 1
+    assert feasible_scope["winner_by_threshold_ratio"][0][
+        "eligible_state_count"
+    ] == 1
+    assert result["primary_controller_domain_evidence_scope"].endswith(
+        "all_states_controller_domain_feasible_arms"
+    )
+
+
+def test_single_feasible_c_arm_is_excluded_from_winner_evidence():
+    calls = 0
+
+    def branch(_update):
+        nonlocal calls
+        arm = calls // 2
+        calls += 1
+        return float((5.0, 4.0, 1.0, 2.0, 3.0)[arm])
+
+    report = run_shadow_loss_experiment(
+        torch.tensor([[0.0, 0.0]], dtype=torch.float64),
+        expected_batch_size=2.0,
+        noise_multiplier=1.0,
+        num_noise_pairs=1,
+        noise_seed=29,
+        branch_loss_callback=branch,
+        reference_loss_callback=lambda update: float(update.square().sum().item()),
+        primary_reference="realized_batch_size",
+        c_min=1e-8,
+    ).report
+    c_mse = report["oracle"]["comparison_primary"]["threshold"]
+    compact = summarize_shadow_report(
+        report,
+        state_step=0,
+        probe_batch_count=1,
+        controller_c_mse=c_mse,
+        training_threshold_used=c_mse,
+        oracle_controller_enabled=True,
+    )
+
+    feasible = compact["within_step"]["controller_domain_feasible_arms"]
+    assert feasible["eligible_arm_indices"] == [2]
+    assert feasible["selection_informative"] is False
+    assert feasible["mechanical_c_mse_is_unique_best_mean_probe_loss"] is True
+    assert feasible["c_mse_is_unique_best_mean_probe_loss"] is None
+    assert feasible["c_mse_mean_probe_loss_regret"] is None
+    summary = analyze_compact_records([compact])
+    primary = summary["comparison_scopes"][
+        "all_states_controller_domain_feasible_arms"
+    ]
+    assert primary["selection_informative_state_count"] == 0
+    assert primary["selection_excluded_state_steps"] == [0]
+    assert primary["c_mse_best_or_tied_mean_probe_loss"]["fraction"] is None

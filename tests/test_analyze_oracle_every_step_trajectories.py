@@ -42,6 +42,30 @@ def _report(arm_losses):
     return result.report
 
 
+def _lower_boundary_report(arm_losses):
+    calls = 0
+
+    def branch(_update):
+        nonlocal calls
+        arm = calls // 2
+        calls += 1
+        return float(arm_losses[arm])
+
+    result = run_shadow_loss_experiment(
+        torch.tensor([[1.0, -1.0]], dtype=torch.float64),
+        expected_batch_size=2.0,
+        noise_multiplier=1.0,
+        num_noise_pairs=1,
+        noise_seed=23,
+        branch_loss_callback=branch,
+        reference_loss_callback=lambda update: float(update.square().sum().item()),
+        primary_reference="realized_batch_size",
+        c_min=1e-8,
+    )
+    assert calls == 10
+    return result.report
+
+
 def _write_trajectory(root, losses_by_step):
     writer = EveryStepShadowWriter(root)
     for step, losses in enumerate(losses_by_step):
@@ -121,3 +145,58 @@ def test_multi_trajectory_analyzer_rejects_duplicate_sources(tmp_path):
     )
     with pytest.raises(ValueError, match="must be unique"):
         MODULE.analyze_trajectories([source, source], expected_states=1)
+
+
+def test_multi_trajectory_analyzer_rejects_copied_content_at_distinct_paths(
+    tmp_path,
+):
+    source = _write_trajectory(
+        tmp_path / "a", [(5.0, 4.0, 1.0, 2.0, 3.0)]
+    )
+    copied = tmp_path / "copied.jsonl"
+    copied.write_bytes(source.read_bytes())
+
+    with pytest.raises(ValueError, match="duplicate source SHA256"):
+        MODULE.analyze_trajectories([source, copied], expected_states=1)
+
+
+def test_multi_trajectory_reports_feasible_primary_and_noncensored_sensitivity(
+    tmp_path,
+):
+    writer = EveryStepShadowWriter(tmp_path / "a")
+    for step, report in enumerate(
+        [
+            _lower_boundary_report((0.5, 0.75, 1.0, 2.0, 3.0)),
+            _report((5.0, 4.0, 1.0, 2.0, 3.0)),
+        ]
+    ):
+        c_mse = report["oracle"]["comparison_primary"]["threshold"]
+        writer.append(
+            report,
+            state_step=step,
+            probe_batch_count=1,
+            controller_c_mse=c_mse,
+            training_threshold_used=c_mse,
+            oracle_controller_enabled=True,
+        )
+
+    result = MODULE.analyze_trajectories(
+        [writer.compact_path], expected_states=2
+    )
+
+    row = result["trajectory_rows"][0]
+    assert row["boundary_censored_state_count"] == 1
+    assert row["selection_metric_scope"] == (
+        "controller_search_domain_feasible_arms"
+    )
+    assert row["c_mse_best_or_tied_step_fraction"] == 1.0
+    scopes = result["trajectory_unit_aggregate_by_scope"]
+    assert scopes["all_states_all_five_arms"][
+        "trajectory_unit_selected_state_fraction"
+    ]["mean"] == 1.0
+    assert scopes["non_censored_states_all_five_arms"][
+        "trajectory_unit_selected_state_fraction"
+    ]["mean"] == 0.5
+    assert result["trajectory_unit_aggregate"]["comparison_scope"].startswith(
+        "all_states_controller_search_domain_feasible_arms"
+    )

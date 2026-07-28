@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 EXPECTED_MULTIPLIERS = (0.25, 0.5, 1.0, 1.5, 2.0)
 REALIZED_BATCH_REFERENCE = "realized_batch_size"
 PRIVACY_CLASSIFICATION = (
@@ -145,6 +145,33 @@ def _mean(values: Sequence[float]) -> float:
     if not values:
         raise ValueError("cannot average an empty sequence")
     return float(math.fsum(values) / len(values))
+
+
+def _is_tied(left: float, right: float) -> bool:
+    return math.isclose(left, right, rel_tol=1e-10, abs_tol=1e-12)
+
+
+def _mse_is_tied(left: float, right: float) -> bool:
+    # Oracle risks can legitimately be O(C_min^2), e.g. 1e-16 when
+    # C_min=1e-8.  A generic 1e-12 absolute tolerance would incorrectly call
+    # every diagnostic arm tied and hide lower-bound censoring.
+    return math.isclose(left, right, rel_tol=1e-10, abs_tol=1e-30)
+
+
+def _minimum_indices(
+    values: Sequence[float], indices: Optional[Sequence[int]] = None
+) -> List[int]:
+    selected = list(range(len(values))) if indices is None else list(indices)
+    if not selected:
+        raise ValueError("minimum requires at least one eligible arm")
+    minimum = min(values[index] for index in selected)
+    return [index for index in selected if _mse_is_tied(values[index], minimum)]
+
+
+def _in_closed_interval(value: float, lower: float, upper: float) -> bool:
+    return (value > lower or _is_tied(value, lower)) and (
+        value < upper or _is_tied(value, upper)
+    )
 
 
 def _sample_summary(values: Sequence[float]) -> Dict[str, Any]:
@@ -303,6 +330,18 @@ def summarize_shadow_report(
     c_mse = _finite("C_MSE", primary.get("threshold"))
     if c_mse <= 0:
         raise ValueError("C_MSE must be positive")
+    search_lower = _finite(
+        "comparison-primary threshold_search_min",
+        primary.get("threshold_search_min"),
+    )
+    search_upper = _finite(
+        "comparison-primary threshold_search_max",
+        primary.get("threshold_search_max"),
+    )
+    if search_lower < 0 or search_upper < search_lower:
+        raise ValueError("comparison-primary oracle search bounds are invalid")
+    if not _in_closed_interval(c_mse, search_lower, search_upper):
+        raise ValueError("C_MSE lies outside its recorded oracle search domain")
 
     thresholds = [_finite("threshold", arm.get("threshold")) for arm in arms]
     if not math.isclose(thresholds[2], c_mse, rel_tol=1e-12, abs_tol=1e-12):
@@ -310,6 +349,12 @@ def summarize_shadow_report(
     for threshold, ratio in zip(thresholds, EXPECTED_MULTIPLIERS):
         if not math.isclose(threshold, ratio * c_mse, rel_tol=1e-11, abs_tol=1e-12):
             raise ValueError("candidate threshold is not its declared C_MSE multiple")
+    arm_in_controller_domain = [
+        _in_closed_interval(threshold, search_lower, search_upper)
+        for threshold in thresholds
+    ]
+    if not arm_in_controller_domain[2]:
+        raise ValueError("the ratio-1 C_MSE arm must be in the controller domain")
 
     theory_mses: List[float] = []
     arm_records: List[Dict[str, Any]] = []
@@ -335,6 +380,7 @@ def summarize_shadow_report(
                 "threshold_ratio": ratio,
                 "is_c_mse": index == 2,
                 "threshold": threshold,
+                "in_controller_search_domain": arm_in_controller_domain[index],
                 "theory_primary_mse": mse,
                 "theory_clipping_bias_squared": _finite(
                     "clipping bias squared", breakdown.get("clipping_bias_squared")
@@ -348,36 +394,148 @@ def summarize_shadow_report(
             }
         )
 
-    # The exact oracle need not be the smallest of the five due only to a
-    # malformed report or numerical failure; fail rather than silently study a
-    # different objective.
-    minimum_mse = min(theory_mses)
-    if theory_mses[2] > minimum_mse and not math.isclose(
-        theory_mses[2], minimum_mse, rel_tol=1e-10, abs_tol=1e-12
-    ):
-        raise ValueError("the exact C_MSE arm is not MSE-minimal among candidates")
+    all_theory_minimum_indices = _minimum_indices(theory_mses)
+    feasible_arm_indices = [
+        index for index, feasible in enumerate(arm_in_controller_domain) if feasible
+    ]
+    feasible_theory_minimum_indices = _minimum_indices(
+        theory_mses, feasible_arm_indices
+    )
+    if 2 not in feasible_theory_minimum_indices:
+        raise ValueError(
+            "the exact C_MSE arm is not MSE-minimal within the controller domain"
+        )
 
-    best_loss = min(mean_losses)
+    lower_hit = _is_tied(c_mse, search_lower)
+    upper_hit = _is_tied(c_mse, search_upper)
+    controller_boundary_side = (
+        "both"
+        if lower_hit and upper_hit
+        else ("lower" if lower_hit else ("upper" if upper_hit else None))
+    )
+    boundary_censored = False
+    boundary_censored_side: Optional[str] = None
+    if 2 not in all_theory_minimum_indices:
+        strictly_better = [
+            index
+            for index, value in enumerate(theory_mses)
+            if value < theory_mses[2] and not _mse_is_tied(value, theory_mses[2])
+        ]
+        if not strictly_better:
+            raise ValueError("inconsistent all-arm theory minimum classification")
+        if any(arm_in_controller_domain[index] for index in strictly_better):
+            raise ValueError(
+                "an in-domain diagnostic arm has lower MSE than exact C_MSE"
+            )
+        unsupported = []
+        censor_sides = set()
+        for index in strictly_better:
+            threshold = thresholds[index]
+            if threshold < search_lower and not _is_tied(threshold, search_lower):
+                if not lower_hit:
+                    unsupported.append(index)
+                censor_sides.add("lower")
+            elif threshold > search_upper and not _is_tied(threshold, search_upper):
+                if not upper_hit:
+                    unsupported.append(index)
+                censor_sides.add("upper")
+            else:
+                unsupported.append(index)
+        if unsupported or not censor_sides:
+            raise ValueError(
+                "lower-MSE arms cannot be explained by a censored controller boundary"
+            )
+        boundary_censored = True
+        boundary_censored_side = (
+            "both" if len(censor_sides) == 2 else next(iter(censor_sides))
+        )
+
     loss_rel_tol = 1e-9
     loss_abs_tol = 1e-12
-    best_arm_indices = [
-        index
-        for index, loss in enumerate(mean_losses)
-        if math.isclose(loss, best_loss, rel_tol=loss_rel_tol, abs_tol=loss_abs_tol)
-    ]
-    pair_best_arm_indices: List[List[int]] = []
-    for pair in range(num_pairs):
-        losses = [pair_losses_by_arm[arm][pair] for arm in range(5)]
-        minimum = min(losses)
-        pair_best_arm_indices.append(
-            [
-                arm
-                for arm, loss in enumerate(losses)
-                if math.isclose(
-                    loss, minimum, rel_tol=loss_rel_tol, abs_tol=loss_abs_tol
-                )
-            ]
-        )
+
+    def loss_scope(indices: Sequence[int], scope: str) -> Dict[str, Any]:
+        eligible = list(indices)
+        if 2 not in eligible:
+            raise ValueError("every loss-comparison scope must include C_MSE")
+        best_loss = min(mean_losses[index] for index in eligible)
+        best_arm_indices = [
+            index
+            for index in eligible
+            if math.isclose(
+                mean_losses[index],
+                best_loss,
+                rel_tol=loss_rel_tol,
+                abs_tol=loss_abs_tol,
+            )
+        ]
+        pair_best_arm_indices: List[List[int]] = []
+        for pair in range(num_pairs):
+            minimum = min(pair_losses_by_arm[index][pair] for index in eligible)
+            pair_best_arm_indices.append(
+                [
+                    index
+                    for index in eligible
+                    if math.isclose(
+                        pair_losses_by_arm[index][pair],
+                        minimum,
+                        rel_tol=loss_rel_tol,
+                        abs_tol=loss_abs_tol,
+                    )
+                ]
+            )
+        scoped_mses = [theory_mses[index] for index in eligible]
+        scoped_losses = [mean_losses[index] for index in eligible]
+        selection_informative = len(eligible) >= 2
+        return {
+            "comparison_scope": scope,
+            "eligible_arm_indices": eligible,
+            "selection_informative": selection_informative,
+            "selection_exclusion_reason": (
+                None
+                if selection_informative
+                else "fewer_than_two_eligible_threshold_arms"
+            ),
+            "best_mean_probe_loss_arm_indices": best_arm_indices,
+            "best_mean_probe_loss_threshold_ratios": [
+                EXPECTED_MULTIPLIERS[index] for index in best_arm_indices
+            ],
+            "mechanical_c_mse_is_best_or_tied_mean_probe_loss": (
+                2 in best_arm_indices
+            ),
+            "mechanical_c_mse_is_unique_best_mean_probe_loss": (
+                best_arm_indices == [2]
+            ),
+            "mechanical_c_mse_mean_probe_loss_regret": max(
+                0.0, mean_losses[2] - best_loss
+            ),
+            "c_mse_is_best_or_tied_mean_probe_loss": (
+                None if not selection_informative else 2 in best_arm_indices
+            ),
+            "c_mse_is_unique_best_mean_probe_loss": (
+                None if not selection_informative else best_arm_indices == [2]
+            ),
+            "c_mse_mean_probe_loss_regret": (
+                None
+                if not selection_informative
+                else max(0.0, mean_losses[2] - best_loss)
+            ),
+            "spearman_theory_mse_vs_mean_probe_loss": _spearman(
+                scoped_mses, scoped_losses
+            ),
+            "pairwise_concordance": _concordance(scoped_mses, scoped_losses),
+            "best_arm_indices_by_antithetic_pair": pair_best_arm_indices,
+            "c_mse_best_or_tied_antithetic_pair_count": (
+                None
+                if not selection_informative
+                else sum(2 in winners for winners in pair_best_arm_indices)
+            ),
+        }
+
+    all_arm_loss_scope = loss_scope(range(5), "all_five_diagnostic_arms")
+    feasible_loss_scope = loss_scope(
+        feasible_arm_indices,
+        "controller_search_domain_feasible_arms",
+    )
 
     supplied_controller_target = (
         None
@@ -486,24 +644,43 @@ def summarize_shadow_report(
             ),
         },
         "c_mse": c_mse,
-        "arms": arm_records,
-        "within_step": {
-            "best_mean_probe_loss_arm_indices": best_arm_indices,
-            "best_mean_probe_loss_threshold_ratios": [
-                EXPECTED_MULTIPLIERS[index] for index in best_arm_indices
+        "oracle_search_domain": {
+            "lower": search_lower,
+            "upper": search_upper,
+            "controller_c_at_boundary": controller_boundary_side is not None,
+            "controller_boundary_side": controller_boundary_side,
+            "arm_indices_in_controller_domain": feasible_arm_indices,
+            "arm_indices_outside_controller_domain": [
+                index for index in range(5) if index not in feasible_arm_indices
             ],
-            "c_mse_is_best_or_tied_mean_probe_loss": 2 in best_arm_indices,
-            "c_mse_is_unique_best_mean_probe_loss": best_arm_indices == [2],
-            "c_mse_mean_probe_loss_regret": max(0.0, mean_losses[2] - best_loss),
-            "spearman_theory_mse_vs_mean_probe_loss": _spearman(
-                theory_mses, mean_losses
+            "theory_mse_minimum_arm_indices_all_five": (
+                all_theory_minimum_indices
             ),
-            "pairwise_concordance": _concordance(theory_mses, mean_losses),
-            "best_arm_indices_by_antithetic_pair": pair_best_arm_indices,
-            "c_mse_best_or_tied_antithetic_pair_count": sum(
-                2 in winners for winners in pair_best_arm_indices
+            "theory_mse_minimum_arm_indices_controller_domain": (
+                feasible_theory_minimum_indices
+            ),
+            "c_mse_is_theory_minimum_all_five": (
+                2 in all_theory_minimum_indices
+            ),
+            "c_mse_is_theory_minimum_controller_domain": True,
+            "boundary_censored_comparison": boundary_censored,
+            "boundary_censored_side": boundary_censored_side,
+            "boundary_censored_note": (
+                "Some unclamped diagnostic multiples outside the constrained "
+                "controller search domain have lower theory MSE. C_MSE remains "
+                "the exact optimum within its configured domain; no all-domain "
+                "or unconstrained optimum claim is made."
+                if boundary_censored
+                else None
             ),
         },
+        "arms": arm_records,
+        "within_step": dict(
+            all_arm_loss_scope,
+            all_five_arms=all_arm_loss_scope,
+            controller_domain_feasible_arms=feasible_loss_scope,
+            boundary_censored_comparison=boundary_censored,
+        ),
         "oracle_training_controller": {
             "enabled": bool(oracle_controller_enabled),
             "target_exact_realized_batch_c_mse": supplied_controller_target,
@@ -707,41 +884,186 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
     steps = [_nonnegative_int("state_step", row.get("state_step")) for row in rows]
     if any(right <= left for left, right in zip(steps, steps[1:])):
         raise ValueError("state_step values must be strictly increasing")
+    censored_rows: List[Mapping[str, Any]] = []
+    non_censored_rows: List[Mapping[str, Any]] = []
+    boundary_side_counts = {"lower": 0, "upper": 0, "both": 0}
     for row in rows:
         if row.get("primary_mse_reference") != REALIZED_BATCH_REFERENCE:
             raise ValueError("all records must use exact realized-batch C_MSE")
         arms = row.get("arms")
         if not isinstance(arms, list) or len(arms) != 5:
             raise ValueError("each compact record must contain five arms")
+        domain = row.get("oracle_search_domain")
+        if not isinstance(domain, Mapping):
+            raise ValueError("each compact record must contain oracle search-domain data")
+        censored = bool(domain.get("boundary_censored_comparison"))
+        if censored:
+            side = domain.get("boundary_censored_side")
+            if side not in boundary_side_counts:
+                raise ValueError("censored record has an invalid boundary side")
+            boundary_side_counts[str(side)] += 1
+            censored_rows.append(row)
+        else:
+            non_censored_rows.append(row)
 
-    best_counts = [0] * 5
-    fractional_winner_shares = [0.0] * 5
-    c_mse_best = 0
-    c_mse_unique = 0
-    regrets: List[float] = []
-    spearmans: List[float] = []
-    concordances: List[float] = []
+    def aggregate_scope(
+        selected_rows: Sequence[Mapping[str, Any]],
+        *,
+        within_key: str,
+        scope_label: str,
+    ) -> Dict[str, Any]:
+        best_counts = [0] * 5
+        eligible_counts = [0] * 5
+        observed_eligible_counts = [0] * 5
+        fractional_winner_shares = [0.0] * 5
+        c_mse_best = 0
+        c_mse_unique = 0
+        regrets: List[float] = []
+        spearmans: List[float] = []
+        concordances: List[float] = []
+        selection_informative_count = 0
+        selection_excluded_steps: List[int] = []
+        for row in selected_rows:
+            within_container = row.get("within_step")
+            if not isinstance(within_container, Mapping):
+                raise ValueError("record lacks within-step metrics")
+            within = within_container.get(within_key)
+            if not isinstance(within, Mapping):
+                raise ValueError(f"record lacks within-step scope {within_key}")
+            eligible = [int(index) for index in within.get("eligible_arm_indices", [])]
+            if not eligible or 2 not in eligible or any(index not in range(5) for index in eligible):
+                raise ValueError("invalid eligible arm set")
+            for index in eligible:
+                observed_eligible_counts[index] += 1
+            winners = [int(index) for index in within["best_mean_probe_loss_arm_indices"]]
+            if not winners or any(index not in eligible for index in winners):
+                raise ValueError("invalid per-step winner set")
+            selection_informative = bool(within.get("selection_informative"))
+            if not selection_informative:
+                selection_excluded_steps.append(int(row["state_step"]))
+                continue
+            selection_informative_count += 1
+            for index in eligible:
+                eligible_counts[index] += 1
+            for index in winners:
+                best_counts[index] += 1
+                fractional_winner_shares[index] += 1.0 / len(winners)
+            c_mse_best += int(2 in winners)
+            c_mse_unique += int(winners == [2])
+            regrets.append(
+                _finite("c_mse regret", within["c_mse_mean_probe_loss_regret"])
+            )
+            rho = within.get("spearman_theory_mse_vs_mean_probe_loss")
+            if rho is not None:
+                spearmans.append(_finite("Spearman", rho))
+            concordance = within["pairwise_concordance"].get(
+                "lower_mse_lower_loss_fraction"
+            )
+            if concordance is not None:
+                concordances.append(_finite("concordance", concordance))
+
+        count = len(selected_rows)
+        return {
+            "comparison_scope": scope_label,
+            "state_count": count,
+            "selection_informative_state_count": selection_informative_count,
+            "selection_excluded_state_count": (
+                count - selection_informative_count
+            ),
+            "selection_excluded_state_steps": selection_excluded_steps,
+            "c_mse_best_or_tied_mean_probe_loss": {
+                "count": c_mse_best,
+                "fraction": (
+                    None
+                    if selection_informative_count == 0
+                    else c_mse_best / selection_informative_count
+                ),
+                "denominator_selection_informative_states": (
+                    selection_informative_count
+                ),
+            },
+            "c_mse_unique_best_mean_probe_loss": {
+                "count": c_mse_unique,
+                "fraction": (
+                    None
+                    if selection_informative_count == 0
+                    else c_mse_unique / selection_informative_count
+                ),
+                "denominator_selection_informative_states": (
+                    selection_informative_count
+                ),
+            },
+            "winner_by_threshold_ratio": [
+                {
+                    "threshold_ratio": ratio,
+                    "observed_eligible_state_count": observed_eligible_counts[index],
+                    "eligible_state_count": eligible_counts[index],
+                    "best_or_tied_step_count": best_counts[index],
+                    "best_or_tied_step_fraction_selection_informative_states": (
+                        None
+                        if selection_informative_count == 0
+                        else best_counts[index] / selection_informative_count
+                    ),
+                    "best_or_tied_step_fraction_when_eligible": (
+                        None
+                        if eligible_counts[index] == 0
+                        else best_counts[index] / eligible_counts[index]
+                    ),
+                    "fractional_winner_share": fractional_winner_shares[index],
+                    "fractional_winner_fraction_selection_informative_states": (
+                        None
+                        if selection_informative_count == 0
+                        else fractional_winner_shares[index]
+                        / selection_informative_count
+                    ),
+                    "fractional_winner_fraction_when_eligible": (
+                        None
+                        if eligible_counts[index] == 0
+                        else fractional_winner_shares[index]
+                        / eligible_counts[index]
+                    ),
+                    # Backward-compatible aliases; the denominator is now
+                    # explicit in the accompanying key names above.
+                    "best_or_tied_step_fraction": (
+                        None
+                        if selection_informative_count == 0
+                        else best_counts[index] / selection_informative_count
+                    ),
+                    "fractional_winner_fraction": (
+                        None
+                        if selection_informative_count == 0
+                        else fractional_winner_shares[index]
+                        / selection_informative_count
+                    ),
+                }
+                for index, ratio in enumerate(EXPECTED_MULTIPLIERS)
+            ],
+            "c_mse_mean_probe_loss_regret": _sample_summary(regrets),
+            "within_step_spearman": _sample_summary(spearmans),
+            "within_step_lower_mse_lower_loss_concordance": _sample_summary(
+                concordances
+            ),
+        }
+
+    all_states_all_arms = aggregate_scope(
+        rows,
+        within_key="all_five_arms",
+        scope_label="all_states_all_five_diagnostic_arms",
+    )
+    all_states_feasible = aggregate_scope(
+        rows,
+        within_key="controller_domain_feasible_arms",
+        scope_label="all_states_controller_search_domain_feasible_arms",
+    )
+    non_censored_all_arms = aggregate_scope(
+        non_censored_rows,
+        within_key="all_five_arms",
+        scope_label="non_censored_states_all_five_diagnostic_arms",
+    )
+
     controller_enabled = 0
     controller_matched = 0
     for row in rows:
-        within = row["within_step"]
-        winners = [int(index) for index in within["best_mean_probe_loss_arm_indices"]]
-        if not winners or any(index not in range(5) for index in winners):
-            raise ValueError("invalid per-step winner set")
-        for index in winners:
-            best_counts[index] += 1
-            fractional_winner_shares[index] += 1.0 / len(winners)
-        c_mse_best += int(2 in winners)
-        c_mse_unique += int(winners == [2])
-        regrets.append(_finite("c_mse regret", within["c_mse_mean_probe_loss_regret"]))
-        rho = within.get("spearman_theory_mse_vs_mean_probe_loss")
-        if rho is not None:
-            spearmans.append(_finite("Spearman", rho))
-        concordance = within["pairwise_concordance"].get(
-            "lower_mse_lower_loss_fraction"
-        )
-        if concordance is not None:
-            concordances.append(_finite("concordance", concordance))
         controller = row.get("oracle_training_controller", {})
         if bool(controller.get("enabled")):
             controller_enabled += 1
@@ -765,30 +1087,62 @@ def analyze_compact_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, A
         "last_state_step": steps[-1],
         "missing_state_steps": missing_steps,
         "all_intermediate_steps_present": not missing_steps,
+        "boundary_censoring": {
+            "censored_state_count": len(censored_rows),
+            "censored_state_fraction": len(censored_rows) / len(rows),
+            "censored_state_steps": [
+                int(row["state_step"]) for row in censored_rows
+            ],
+            "non_censored_state_count": len(non_censored_rows),
+            "side_counts": boundary_side_counts,
+            "interpretation": (
+                "At censored states, some five-arm diagnostic thresholds lie "
+                "outside the controller search domain and may have lower theory "
+                "MSE. Use feasible-arm or non-censored summaries for claims "
+                "about the constrained controller optimum."
+            ),
+        },
+        "comparison_scopes": {
+            "all_states_all_five_arms": all_states_all_arms,
+            "all_states_controller_domain_feasible_arms": all_states_feasible,
+            "non_censored_states_all_five_arms": non_censored_all_arms,
+        },
+        "primary_controller_domain_evidence_scope": (
+            "comparison_scopes.all_states_controller_domain_feasible_arms"
+        ),
+        "all_five_arm_sensitivity_scope": (
+            "comparison_scopes.non_censored_states_all_five_arms"
+        ),
+        # Backward-compatible top-level aliases are explicitly the all-state,
+        # all-five diagnostic scope and must not be read as constrained-domain
+        # controller evidence when boundary_censoring.censored_state_count > 0.
+        "legacy_top_level_metric_scope": "all_states_all_five_diagnostic_arms",
         "c_mse_best_or_tied_mean_probe_loss": {
-            "count": c_mse_best,
-            "fraction": c_mse_best / len(rows),
+            "count": all_states_all_arms[
+                "c_mse_best_or_tied_mean_probe_loss"
+            ]["count"],
+            "fraction": all_states_all_arms[
+                "c_mse_best_or_tied_mean_probe_loss"
+            ]["fraction"],
         },
         "c_mse_unique_best_mean_probe_loss": {
-            "count": c_mse_unique,
-            "fraction": c_mse_unique / len(rows),
+            "count": all_states_all_arms[
+                "c_mse_unique_best_mean_probe_loss"
+            ]["count"],
+            "fraction": all_states_all_arms[
+                "c_mse_unique_best_mean_probe_loss"
+            ]["fraction"],
         },
-        "winner_by_threshold_ratio": [
-            {
-                "threshold_ratio": ratio,
-                "best_or_tied_step_count": best_counts[index],
-                "best_or_tied_step_fraction": best_counts[index] / len(rows),
-                "fractional_winner_share": fractional_winner_shares[index],
-                "fractional_winner_fraction": fractional_winner_shares[index]
-                / len(rows),
-            }
-            for index, ratio in enumerate(EXPECTED_MULTIPLIERS)
+        "winner_by_threshold_ratio": all_states_all_arms[
+            "winner_by_threshold_ratio"
         ],
-        "c_mse_mean_probe_loss_regret": _sample_summary(regrets),
-        "within_step_spearman": _sample_summary(spearmans),
-        "within_step_lower_mse_lower_loss_concordance": _sample_summary(
-            concordances
-        ),
+        "c_mse_mean_probe_loss_regret": all_states_all_arms[
+            "c_mse_mean_probe_loss_regret"
+        ],
+        "within_step_spearman": all_states_all_arms["within_step_spearman"],
+        "within_step_lower_mse_lower_loss_concordance": all_states_all_arms[
+            "within_step_lower_mse_lower_loss_concordance"
+        ],
         "oracle_controller_audit": {
             "enabled_state_count": controller_enabled,
             "target_matched_state_count": controller_matched,

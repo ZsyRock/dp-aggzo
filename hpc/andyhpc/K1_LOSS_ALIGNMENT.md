@@ -23,6 +23,16 @@ public probes. Compact and full owner-only JSONL streams retain all steps
 `0..999`, including the exact coefficient MSE decomposition, pair-mean losses,
 winner, Spearman rank association, lower-MSE/lower-loss concordance, regret,
 and an audit that the same-step mechanism really used `C_MSE`.
+The compact stream stores only a hash of each raw scale vector; the mode-0600
+owner-full stream stores the exact scales so every oracle curve is auditable.
+
+The five multiples are deliberately left unclamped. If constrained `C_MSE`
+hits the configured search boundary, some diagnostic multiples can lie outside
+the controller domain and can even have lower unconstrained MSE. Such a state
+is marked boundary-censored rather than misreported as a global optimum.
+Controller winner/regret inference uses only in-domain scopes containing at
+least two eligible arms; all-five results are also reported for all states and
+separately for non-censored states as sensitivity analyses.
 
 Seventeen preregistered states receive a stronger check:
 
@@ -30,7 +40,12 @@ Seventeen preregistered states receive a stronger check:
 
 Those states use 16 antithetic pairs and all four fixed public probes and keep
 the existing verified analysis-only snapshot format. Counterfactual noise is
-domain-separated from the real mechanism noise.
+domain-separated from the real mechanism noise. This 17-state tier is the
+lower-Monte-Carlo-noise validation tier; it is not pooled as if it were the
+same measurement as the dense two-pair/one-probe every-step tier. Actual-draw
+win/decrease probabilities and absolute/squared loss fidelity to non-DP MeZO
+belong to this strong tier; the dense tier reports pair-mean loss, rank
+association, concordance, winner share, and regret at every step.
 
 ## Statistical interpretation
 
@@ -55,7 +70,7 @@ a theorem that coefficient MSE monotonically determines final F1 or accuracy.
 ## Fixed execution profile
 
 One `quad_h200` allocation requests one node, two H200 GPUs, two Slurm tasks,
-eight CPUs per task, 192 GB host memory, and 12 hours. A real five-update
+eight CPUs per task, 192 GB host memory, and 24 hours. A real five-update
 oracle-controller/every-step preflight runs inside that allocation. If it
 passes, two lanes each run six trajectories, avoiding a second queue wait.
 
