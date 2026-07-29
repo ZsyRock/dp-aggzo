@@ -115,7 +115,14 @@ def _surface(step):
     }
 
 
-def _report(step, checkpoint_id):
+def _report(
+    step,
+    checkpoint_id,
+    *,
+    trajectory_id="trajectory-0",
+    lane=0,
+    run_id="synthetic-ensemble",
+):
     exact = []
     noiseless = []
     noisy = []
@@ -207,6 +214,9 @@ def _report(step, checkpoint_id):
         "privacy_classification": MODULE.CLASSIFICATION,
         "checkpoint_context": {
             "checkpoint_id": checkpoint_id,
+            "run_id": run_id,
+            "trajectory_id": trajectory_id,
+            "lane": lane,
             "state_step": step,
             "epoch": step / 10.0,
             "realized_batch_size": 8,
@@ -334,6 +344,9 @@ def test_exports_multiple_reports_without_pandas_or_plots(tmp_path):
         "right_censoring_metrics",
         "quadratic_validity",
         "aggregate_metrics",
+        "trajectory_state_metrics",
+        "trajectory_metrics",
+        "trajectory_ensemble_metrics",
     ):
         assert summary["table_rows"][table_name] > 0
         assert len(_csv_rows(output / f"{table_name}.csv")) == summary["table_rows"][table_name]
@@ -350,6 +363,18 @@ def test_exports_multiple_reports_without_pandas_or_plots(tmp_path):
     } == {"raw_exact", "noiseless_bin", "noisy_reconstruction"}
     assert len(_csv_rows(output / "checkpoint_summary.csv")) == 2
     assert len(_csv_rows(output / "direction_geometry.csv")) == 6
+    trajectory_rows = _csv_rows(output / "trajectory_metrics.csv")
+    ensemble_rows = _csv_rows(output / "trajectory_ensemble_metrics.csv")
+    assert trajectory_rows
+    assert ensemble_rows
+    assert {row["trajectory_id"] for row in trajectory_rows} == {"trajectory-0"}
+    available_counts = {
+        int(row["independent_trajectory_count"])
+        for row in ensemble_rows
+        if row["independent_trajectory_count"]
+    }
+    assert available_counts <= {0, 1}
+    assert 1 in available_counts
 
     correlations = _csv_rows(output / "correlations.csv")
     fixed = [
@@ -437,6 +462,82 @@ def test_exports_multiple_reports_without_pandas_or_plots(tmp_path):
     assert aggregate("quadratic_validity", "positive_curvature_fraction")[
         "mean"
     ] == pytest.approx(1.0)
+    assert persisted["trajectory_analysis"]["independent_trajectory_count"] == 1
+    assert persisted["trajectory_analysis"]["states_per_trajectory"] == {
+        "trajectory-0": 2
+    }
+    assert "no population confidence interval" in persisted["trajectory_analysis"][
+        "inferential_scope"
+    ]
+
+
+def test_ensemble_reducer_uses_four_trajectory_rows_not_eight_states(tmp_path):
+    sources = []
+    for lane in range(4):
+        for step in (0, 100):
+            snapshot = (
+                tmp_path
+                / f"lane-{lane}-trainseed-{lane}"
+                / f"state-step-{step:06d}-signed-test"
+            )
+            _write_report(
+                snapshot / "analysis" / "signed_oracle_report.json",
+                _report(
+                    step,
+                    f"lane-{lane}-state-{step}",
+                    trajectory_id=str(lane),
+                    lane=lane,
+                    run_id="four-lane-test",
+                ),
+            )
+            sources.append(snapshot)
+    output = tmp_path / "four-trajectory-analysis"
+
+    summary = MODULE.analyze(sources, output)
+
+    reducer = summary["trajectory_analysis"]
+    assert reducer["independent_trajectory_count"] == 4
+    assert reducer["states_per_trajectory"] == {
+        "0": 2,
+        "1": 2,
+        "2": 2,
+        "3": 2,
+    }
+    assert "n=4" in reducer["inferential_scope"]
+    trajectory_rows = _csv_rows(output / "trajectory_metrics.csv")
+    assert {row["trajectory_id"] for row in trajectory_rows} == {
+        "0",
+        "1",
+        "2",
+        "3",
+    }
+    dependent_counts = {
+        int(row["dependent_state_count"])
+        for row in trajectory_rows
+        if row["dependent_state_count"]
+    }
+    assert dependent_counts <= {0, 2}
+    assert 2 in dependent_counts
+    ensemble_rows = _csv_rows(output / "trajectory_ensemble_metrics.csv")
+    assert ensemble_rows
+    independent_counts = {
+        int(row["independent_trajectory_count"])
+        for row in ensemble_rows
+        if row["independent_trajectory_count"]
+    }
+    assert independent_counts <= {0, 4}
+    assert 4 in independent_counts
+    assert all("no confidence interval" in row["inferential_status"] for row in ensemble_rows)
+
+
+def test_duplicate_state_within_trajectory_is_rejected(tmp_path):
+    left = tmp_path / "left.json"
+    right = tmp_path / "right.json"
+    _write_report(left, _report(100, "left"))
+    _write_report(right, _report(100, "right"))
+
+    with pytest.raises(ValueError, match="duplicate state within trajectory"):
+        MODULE.analyze([left, right], tmp_path / "not-published")
 
 
 def test_owner_only_permissions_and_explicit_overwrite(tmp_path):

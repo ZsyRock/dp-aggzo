@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from torch import nn
 
@@ -56,6 +57,10 @@ def _tiny_trainer(tmp_path: Path):
         signed_oracle_c_multipliers="0.5,1,2",
         signed_oracle_eta_multipliers="0.5,1,2",
         signed_oracle_num_noise_repeats=2,
+        signed_oracle_eval_num_batches=1,
+        signed_oracle_confirmatory_num_noise_repeats=2,
+        signed_oracle_confirmatory_eval_num_batches=4,
+        signed_oracle_confirmatory_seed=5678,
         signed_oracle_signed_release_repeats=2,
         signed_oracle_use_antithetic_noise=True,
         signed_oracle_use_paired_noise=True,
@@ -93,7 +98,10 @@ def _tiny_trainer(tmp_path: Path):
         return 0.1
 
     def probe_batches(self):
-        return [{"x": torch.tensor([[1.0]])}]
+        return [
+            {"x": torch.tensor([[float(index)]])}
+            for index in range(1, 6)
+        ]
 
     def loss_for_batches(self, current_model, _batches):
         weight = current_model.weight.reshape(())
@@ -111,7 +119,43 @@ def _tiny_trainer(tmp_path: Path):
     return trainer, model
 
 
-def test_tiny_signed_oracle_snapshot_is_complete_and_side_effect_free(tmp_path):
+def test_signed_oracle_probe_pool_reserves_sum_of_disjoint_segments():
+    trainer = OurTrainer.__new__(OurTrainer)
+    trainer.args = SimpleNamespace(
+        signed_oracle_eval_num_batches=1,
+        signed_oracle_confirmatory_eval_num_batches=4,
+    )
+    trainer.eval_dataset = object()
+    trainer._signed_oracle_probe_batches_cache = None
+
+    def eval_loader(self):
+        return [
+            {"input_ids": torch.tensor([[index]])}
+            for index in range(5)
+        ]
+
+    trainer.get_eval_dataloader = types.MethodType(eval_loader, trainer)
+    pool = trainer._signed_oracle_probe_batches()
+    assert len(pool) == 5
+    exploratory = pool[:1]
+    confirmatory = pool[1:5]
+    assert len(exploratory) == 1
+    assert len(confirmatory) == 4
+    assert int(exploratory[0]["input_ids"].item()) == 0
+    assert [int(batch["input_ids"].item()) for batch in confirmatory] == [
+        1,
+        2,
+        3,
+        4,
+    ]
+
+
+def test_tiny_signed_oracle_snapshot_is_complete_and_side_effect_free(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("DPAGGZO_RUN_ID", "synthetic-run")
+    monkeypatch.setenv("DPAGGZO_TRAJECTORY_ID", "trajectory-7")
+    monkeypatch.setenv("DPAGGZO_LANE", "7")
     trainer, model = _tiny_trainer(tmp_path)
     parameter_before = model.weight.detach().clone()
     rng_before = torch.random.get_rng_state().clone()
@@ -135,6 +179,9 @@ def test_tiny_signed_oracle_snapshot_is_complete_and_side_effect_free(tmp_path):
 
     report_path = snapshot / "analysis" / "signed_oracle_report.json"
     report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["checkpoint_context"]["run_id"] == "synthetic-run"
+    assert report["checkpoint_context"]["trajectory_id"] == "trajectory-7"
+    assert report["checkpoint_context"]["lane"] == "7"
     assert report["checkpoint_context"]["normalization"] == (
         "sum clipped scales divided by public B0"
     )
@@ -178,6 +225,43 @@ def test_tiny_signed_oracle_snapshot_is_complete_and_side_effect_free(tmp_path):
     assert report["selected_pair_counterfactuals"]["design"][
         "function_calls_privacy_accountant"
     ] is False
+    confirmatory = report["selected_pair_counterfactuals"][
+        "confirmatory_design"
+    ]
+    assert confirmatory["streams_disjoint"] is True
+    assert confirmatory["probe_segments_disjoint"] is True
+    assert confirmatory["selection_surface_probe_batch_count"] == 1
+    assert confirmatory["confirmatory_probe_batch_count"] == 4
+    assert (
+        confirmatory["selection_surface_probe_batches_sha256"]
+        != confirmatory["confirmatory_probe_batches_sha256"]
+    )
+    assert (
+        confirmatory["confirmatory_noise_seed"]
+        != confirmatory["selection_surface_noise_seed"]
+    )
+    selected_pairs = report["selected_pair_counterfactuals"]
+    assert selected_pairs["joint_best_pair"] is not None
+    for row in method_rows:
+        payload = row["primary_policy_evaluation"]
+        if payload is None:
+            continue
+        assert payload["loss_regret_vs_full_C_eta_grid_optimum"] is None
+        assert "not a shared objective" in payload[
+            "loss_regret_vs_full_C_eta_grid_optimum_unavailable_reason"
+        ]
+        assert payload["mean_loss_regret_vs_joint_best_pair"] is not None
+    assert report["checkpoint_context"]["raw_moment_candidate_count"] > report[
+        "checkpoint_context"
+    ]["sparse_loss_C_candidate_count"]
+    boundaries = report["grid_boundary_diagnostics"]
+    assert "joint_optimum_at_lower_boundary" in boundaries["loss_C_grid"]
+    assert "joint_optimum_at_upper_boundary" in boundaries["eta_grid"]
+    assert len(
+        report["raw_exact"]["observation_window_sensitivity_raw_only"][
+            "rows"
+        ]
+    ) == 1
     assert report["right_censoring"]["eta_optimized_one_step_loss"][
         "loss_regret_from_restriction"
     ] >= 0.0
@@ -199,6 +283,54 @@ def test_tiny_signed_oracle_snapshot_is_complete_and_side_effect_free(tmp_path):
             json.loads(line, parse_constant=lambda value: (_ for _ in ()).throw(
                 ValueError(f"non-strict JSON constant: {value}")
             ))
+
+
+def test_completed_pre_release_snapshot_is_reused_only_for_exact_identity(tmp_path):
+    trainer, model = _tiny_trainer(tmp_path)
+    inputs = {"input_ids": torch.tensor([[1], [2], [3], [4]])}
+    coefficients = torch.tensor(
+        [[0.2, 0.4, 0.7, 1.2]], dtype=torch.float32
+    )
+    seeds = [777]
+    snapshot = trainer._run_signed_oracle_snapshot(
+        model,
+        inputs,
+        coefficients,
+        seeds,
+        SimpleNamespace(generator=None),
+    )
+    created_at = snapshot.stat().st_mtime_ns
+
+    def fail_if_recomputed(*_args, **_kwargs):
+        raise AssertionError("a matching COMPLETE snapshot was recomputed")
+
+    trainer._signed_oracle_loss_surface_reports = fail_if_recomputed
+    reused = trainer._run_signed_oracle_snapshot(
+        model,
+        inputs,
+        coefficients.clone(),
+        list(seeds),
+        SimpleNamespace(generator=None),
+    )
+    assert reused == snapshot
+    assert snapshot.stat().st_mtime_ns == created_at
+    verification = verify_snapshot(snapshot)
+    identity = verification["metadata"]["resume_identity"]
+    assert identity["coefficient_sha256"] == trainer._oracle_object_sha256(
+        coefficients
+    )
+    assert identity["direction_seeds"] == seeds
+
+    changed = coefficients.clone()
+    changed[0, 0] += 0.01
+    with pytest.raises(RuntimeError, match="mismatched keys=.*coefficient_sha256"):
+        trainer._run_signed_oracle_snapshot(
+            model,
+            inputs,
+            changed,
+            seeds,
+            SimpleNamespace(generator=None),
+        )
 
 
 def test_tiny_snapshot_exercises_both_surface_modes_and_direction_geometry(tmp_path):
@@ -254,19 +386,78 @@ def test_signed_oracle_feature_gate_and_completed_step_resolution_are_pure():
 def test_training_hook_is_pre_release_and_empty_batches_only_record_skip():
     source = inspect.getsource(OurTrainer._inner_training_loop)
     scheduled = source.index("signed_oracle_scheduled =")
+    resume_checkpoint = source.index(
+        "self._signed_oracle_ensure_resume_checkpoint(", scheduled
+    )
     snapshot_call = source.index("self._run_signed_oracle_snapshot(", scheduled)
     real_release = source.index("self.dp_mechanism.release(stacked_grads)", scheduled)
     accountant_step = source.index("self.privacy_tracker.step()", real_release)
     empty_guard = source.index("if empty_batch:", scheduled)
     skip_call = source.index("self._signed_oracle_record_skipped_state(", empty_guard)
 
-    assert scheduled < empty_guard < skip_call < snapshot_call < real_release
+    assert (
+        scheduled
+        < empty_guard
+        < skip_call
+        < resume_checkpoint
+        < snapshot_call
+        < real_release
+    )
     assert real_release < accountant_step
     assert source.count("self._run_signed_oracle_snapshot(") == 1
     hook_block = source[scheduled:real_release]
     assert "if signed_oracle_scheduled:" in hook_block
     assert "else:" in hook_block
     assert "raw empirical moments are undefined" in hook_block
+
+
+def test_signed_oracle_resume_checkpoint_is_saved_once_and_step_aligned(tmp_path):
+    trainer, model = _tiny_trainer(tmp_path)
+    trainer.state.global_step = 5
+    trainer.args.should_save = True
+    events = []
+
+    class Artifacts:
+        def __init__(self):
+            self.step = 5
+
+        def load_state(self):
+            return {"global_step": self.step}
+
+    trainer.dp_artifacts = Artifacts()
+
+    def output_dir(self, trial=None):
+        events.append(("resolve", trial))
+        return str(tmp_path)
+
+    def save_checkpoint(self, _model, trial, metrics=None):
+        events.append(("save", int(self.state.global_step), trial, metrics))
+        checkpoint = tmp_path / "checkpoint-5"
+        checkpoint.mkdir(parents=True, exist_ok=True)
+        (checkpoint / "trainer_state.json").write_text(
+            json.dumps({"global_step": int(self.state.global_step)}),
+            encoding="utf-8",
+        )
+        for filename in ("pytorch_model.bin", "rng_state.pth"):
+            (checkpoint / filename).write_bytes(b"test")
+
+    trainer._get_output_dir = types.MethodType(output_dir, trainer)
+    trainer._save_checkpoint = types.MethodType(save_checkpoint, trainer)
+    checkpoint = trainer._signed_oracle_ensure_resume_checkpoint(model, "trial")
+    assert checkpoint == tmp_path / "checkpoint-5"
+    assert events[-1] == ("save", 5, "trial", None)
+
+    save_count = sum(event[0] == "save" for event in events)
+    trainer._signed_oracle_ensure_resume_checkpoint(model, "trial")
+    assert sum(event[0] == "save" for event in events) == save_count
+
+    trainer.dp_artifacts.step = 4
+    try:
+        trainer._signed_oracle_ensure_resume_checkpoint(model, "trial")
+    except RuntimeError as error:
+        assert "DP runtime step mismatch" in str(error)
+    else:
+        raise AssertionError("mismatched DP runtime step was accepted")
 
 
 def test_empty_batch_skip_record_is_strict_owner_only_json_and_no_runtime_step(
@@ -380,6 +571,30 @@ def test_strict_json_converter_maps_nonfinite_values_to_null():
         "finite": [1.0, 2.0],
     }
     json.dumps(converted, allow_nan=False)
+
+
+def test_k40_reconstruction_grid_is_separate_from_sparse_loss_grid(tmp_path):
+    trainer, _model = _tiny_trainer(tmp_path)
+    trainer.args.signed_oracle_num_bins = 40
+    trainer.args.signed_oracle_c_multipliers = (
+        "0.125,0.16666666666666666,0.25,0.3333333333333333,"
+        "0.5,0.6666666666666666,1,1.5,2,3,4,6,8"
+    )
+    trainer.args.signed_oracle_loss_c_multipliers = (
+        "0.0625,0.125,0.16666666666666666,0.25,"
+        "0.3333333333333333,0.5,0.6666666666666666,"
+        "1,1.5,2,3,4,6,8"
+    )
+
+    raw_grid, reconstruction_grid = trainer._signed_oracle_threshold_grids(10.0)
+    loss_grid = trainer._signed_oracle_loss_thresholds(10.0)
+
+    assert len(reconstruction_grid) == 40
+    assert len(loss_grid) == 14
+    assert len(raw_grid) > len(loss_grid)
+    assert set(loss_grid) <= set(raw_grid)
+    assert 0.25 in reconstruction_grid
+    assert 0.25 not in loss_grid
 
 
 def _baseline_trajectory_with_optional_disabled_oracle_gate(check_gate: bool):

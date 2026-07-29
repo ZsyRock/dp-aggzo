@@ -234,9 +234,24 @@ class OurArguments(TrainingArguments):
         "0.125,0.16666666666666666,0.25,0.3333333333333333,"
         "0.5,0.6666666666666666,1,1.5,2,3,4,6,8"
     )
+    # The complete K-bin boundary grid is always retained for cheap moment and
+    # reconstruction calculations.  Model-based counterfactual loss branches
+    # use this deliberately sparse grid instead; otherwise K=40 would turn one
+    # five-state run into roughly a million OPT forward evaluations.
+    signed_oracle_loss_c_multipliers: str = (
+        "0.0625,0.125,0.16666666666666666,0.25,"
+        "0.3333333333333333,0.5,0.6666666666666666,"
+        "1,1.5,2,3,4,6,8"
+    )
     signed_oracle_eta_multipliers: str = "0.0625,0.125,0.25,0.5,1,2,4,8,16"
     signed_oracle_num_noise_repeats: int = 32
     signed_oracle_eval_num_batches: int = 1
+    # Confirmatory selected-policy pairs use a disjoint Gaussian stream and a
+    # potentially larger fixed public-probe prefix.  This avoids evaluating a
+    # grid-selected winner on the same Monte Carlo draws that selected it.
+    signed_oracle_confirmatory_num_noise_repeats: int = 400
+    signed_oracle_confirmatory_eval_num_batches: int = 4
+    signed_oracle_confirmatory_seed: int = 20260729
     signed_oracle_step_mode: str = "plain_directional_step"
     signed_oracle_num_bins: int = 40
     signed_oracle_signed_release_repeats: int = 32
@@ -251,6 +266,9 @@ class OurArguments(TrainingArguments):
     signed_oracle_save_raw_scales: bool = False
     signed_oracle_seed: int = 20260728
     signed_oracle_cdf_projection: bool = True
+    # Cheap raw-only window sensitivity.  With the controlled C_obs=10 profile,
+    # multiplier four audits C_obs=40 without adding model-loss branches.
+    signed_oracle_observation_sensitivity_multipliers: str = "1,4"
 
 
 def _oracle_grid_values(name: str, value: str, *, allow_empty: bool) -> tuple:
@@ -654,6 +672,10 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
     signed_oracle_c_multipliers = _signed_oracle_strict_positive_grid(
         "signed_oracle_c_multipliers", args.signed_oracle_c_multipliers
     )
+    signed_oracle_loss_c_multipliers = _signed_oracle_strict_positive_grid(
+        "signed_oracle_loss_c_multipliers",
+        args.signed_oracle_loss_c_multipliers,
+    )
     signed_oracle_eta_multipliers = _signed_oracle_strict_positive_grid(
         "signed_oracle_eta_multipliers", args.signed_oracle_eta_multipliers
     )
@@ -661,12 +683,23 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         "signed_oracle_finite_difference_radii",
         args.signed_oracle_finite_difference_radii,
     )
+    signed_oracle_observation_sensitivity = _signed_oracle_strict_positive_grid(
+        "signed_oracle_observation_sensitivity_multipliers",
+        args.signed_oracle_observation_sensitivity_multipliers,
+    )
     if sum(
         math.isclose(value, 1.0, rel_tol=0.0, abs_tol=1e-12)
         for value in signed_oracle_c_multipliers
     ) != 1:
         raise ValueError(
             "--signed_oracle_c_multipliers must contain exactly one 1.0 anchor"
+        )
+    if sum(
+        math.isclose(value, 1.0, rel_tol=0.0, abs_tol=1e-12)
+        for value in signed_oracle_loss_c_multipliers
+    ) != 1:
+        raise ValueError(
+            "--signed_oracle_loss_c_multipliers must contain exactly one 1.0 anchor"
         )
     if sum(
         math.isclose(value, 1.0, rel_tol=0.0, abs_tol=1e-12)
@@ -693,12 +726,30 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         raise ValueError("--signed_oracle_num_noise_repeats must be positive")
     if args.signed_oracle_eval_num_batches <= 0:
         raise ValueError("--signed_oracle_eval_num_batches must be positive")
+    if args.signed_oracle_confirmatory_num_noise_repeats <= 0:
+        raise ValueError(
+            "--signed_oracle_confirmatory_num_noise_repeats must be positive"
+        )
+    if args.signed_oracle_confirmatory_eval_num_batches <= 0:
+        raise ValueError(
+            "--signed_oracle_confirmatory_eval_num_batches must be positive"
+        )
     if args.signed_oracle_num_bins <= 0:
         raise ValueError("--signed_oracle_num_bins must be positive")
     if args.signed_oracle_signed_release_repeats <= 0:
         raise ValueError("--signed_oracle_signed_release_repeats must be positive")
     if args.signed_oracle_seed < 0:
         raise ValueError("--signed_oracle_seed must be non-negative")
+    if args.signed_oracle_confirmatory_seed < 0:
+        raise ValueError("--signed_oracle_confirmatory_seed must be non-negative")
+    if sum(
+        math.isclose(value, 1.0, rel_tol=0.0, abs_tol=1e-12)
+        for value in signed_oracle_observation_sensitivity
+    ) != 1:
+        raise ValueError(
+            "--signed_oracle_observation_sensitivity_multipliers must contain "
+            "exactly one 1.0 anchor"
+        )
     if args.signed_oracle_step_mode not in {
         "plain_directional_step",
         "native_optimizer_step",
@@ -725,6 +776,11 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
             raise ValueError(
                 "--signed_oracle_signed_release_repeats must be even with "
                 "antithetic noise"
+            )
+        if args.signed_oracle_confirmatory_num_noise_repeats % 2:
+            raise ValueError(
+                "--signed_oracle_confirmatory_num_noise_repeats must be even "
+                "with antithetic noise"
             )
     if args.signed_oracle_output_dir is not None:
         if not args.signed_oracle_output_dir.strip():

@@ -245,10 +245,35 @@ retained as additional rows.  For each selected threshold the table compares:
 
 Off-grid predicted learning rates are actually evaluated with a selected-pair
 counterfactual routine.  It evaluates only the named pairs (no Cartesian
-product), reuses the same common Gaussian stream as the main surface, restores
-the state for every branch, and reports regret against both same-eta non-DP
-MeZO and the full grid optimum.  Predictions from the `0.5*C_obs`, `C_obs`, and
-`2*C_obs` anchors are similarly evaluated at the raw-rho-selected threshold.
+product), restores the state for every branch, and reports regret against
+same-eta non-DP MeZO and against the best pair in that confirmatory set.
+Confirmatory selected-pair
+evaluation uses a domain-separated Gaussian seed and a disjoint fixed segment
+of public-probe batches, and may use more repeats than the exploratory surface.
+It therefore does not evaluate the grid-selected empirical winner on either
+the same Monte Carlo draws or the same probe examples that selected it.  A
+confirmatory mean loss is consequently never subtracted from the exploratory
+full-grid minimum: those are different probe objectives.  The retained
+`mean_loss_regret_vs_joint_best_pair` field is the valid, same-objective
+confirmatory comparison.
+Predictions from the `0.5*C_obs`, `C_obs`, and `2*C_obs` anchors
+are similarly evaluated at the raw-rho-selected threshold.
+
+The (K) positive bin boundaries remain the complete candidate grid for raw,
+noiseless-bin, and noisy joint-release moment reconstruction.  They are not
+silently added to the expensive model-loss Cartesian product.  The latter uses
+the separately configured sparse `signed_oracle_loss_c_multipliers` grid.
+Signed-selected bin-boundary policies are still evaluated exactly by the
+selected-pair routine; this separation changes compute cost, not the released
+CDF resolution.  Reports retain explicit lower- and upper-boundary hits for
+both the loss-(C) and learning-rate grids.  A boundary hit is censoring, not
+an unconstrained optimum.
+
+`signed_oracle_observation_sensitivity_multipliers` additionally performs a
+cheap raw-only window audit (the controlled (C_{obs}=10) profile defaults to
+also checking (C_{obs}=40)).  It reports tail mass and rho right-censoring but
+does not pretend to simulate the alternative joint release or its loss
+surface.
 
 ## Outputs and intended use
 
@@ -260,6 +285,14 @@ Each immutable owner-only checkpoint contains machine-readable reports for:
 - direction geometry and fit diagnostics;
 - selection/regret/correlation/right-censor summaries;
 - hashes and restoration audits for the frozen inputs and state.
+
+Before every scheduled state enters the expensive oracle snapshot, the
+trainer creates (or validates and preserves) the standard
+`checkpoint-<state_step>` model/optimizer/scheduler/RNG bundle and verifies that
+the committed DP runtime has the same step for every nonzero state.  State zero
+correctly has no committed private release.  A wall-time kill during a snapshot
+therefore loses at most that snapshot computation: resume returns to the same
+frozen state and recomputes it.
 
 Raw scales are kept in memory and are saved only when the explicit
 `signed_oracle_save_raw_scales` flag is enabled.  All artifacts remain
@@ -275,9 +308,20 @@ python scripts/analyze_signed_oracle_feasibility.py \
   --output-dir /path/to/signed-oracle-analysis --plots
 ```
 
-The analyzer writes strict JSON, CSV tables, the eight required figures, and
-the plotted numeric data.  It refuses to overwrite an existing output unless
-the explicit overwrite flag is supplied.
+The analyzer writes strict JSON, CSV tables, the eight protocol figure entries,
+and the plotted numeric data.  It also writes
+`trajectory_state_metrics.csv`, `trajectory_metrics.csv`, and
+`trajectory_ensemble_metrics.csv`.  Simulation rows are first reduced within
+state, dependent states are then equally weighted within trajectory, and only
+the resulting trajectory rows are summarized across independent seeds.  The
+four-H200 profile has only four independent units, so this final layer is
+descriptive and deliberately has no confidence interval or hypothesis test.
+Reports persist `run_id`, `trajectory_id`, and scheduling `lane`; older
+immutable artifacts may use the analyzer's explicitly labelled path-derived
+identity fallback.  It refuses to overwrite an existing output unless the
+explicit overwrite flag is supplied.  A scientifically inapplicable figure is
+recorded as skipped with a reason; malformed analysis or a missing artifact is
+still an error.
 
 This study can establish correlation and one-step regret at frozen states.  It
 cannot by itself prove monotone final accuracy, certify a global smoothness

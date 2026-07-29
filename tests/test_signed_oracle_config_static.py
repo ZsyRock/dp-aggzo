@@ -15,9 +15,13 @@ SIGNED_ORACLE_FIELDS = {
     "signed_oracle_steps",
     "signed_oracle_checkpoint_fractions",
     "signed_oracle_c_multipliers",
+    "signed_oracle_loss_c_multipliers",
     "signed_oracle_eta_multipliers",
     "signed_oracle_num_noise_repeats",
     "signed_oracle_eval_num_batches",
+    "signed_oracle_confirmatory_num_noise_repeats",
+    "signed_oracle_confirmatory_eval_num_batches",
+    "signed_oracle_confirmatory_seed",
     "signed_oracle_step_mode",
     "signed_oracle_num_bins",
     "signed_oracle_signed_release_repeats",
@@ -32,6 +36,7 @@ SIGNED_ORACLE_FIELDS = {
     "signed_oracle_save_raw_scales",
     "signed_oracle_seed",
     "signed_oracle_cdf_projection",
+    "signed_oracle_observation_sensitivity_multipliers",
 }
 
 
@@ -83,6 +88,9 @@ def test_signed_oracle_defaults_are_complete_and_off() -> None:
     assert defaults["signed_oracle_enabled"] is False
     assert defaults["signed_oracle_save_raw_scales"] is False
     assert defaults["signed_oracle_num_bins"] == 40
+    assert len(defaults["signed_oracle_loss_c_multipliers"].split(",")) == 14
+    assert defaults["signed_oracle_confirmatory_num_noise_repeats"] == 400
+    assert defaults["signed_oracle_confirmatory_eval_num_batches"] == 4
     assert defaults["signed_oracle_step_mode"] == "plain_directional_step"
     assert defaults["signed_oracle_use_paired_noise"] is True
     assert defaults["signed_oracle_use_antithetic_noise"] is True

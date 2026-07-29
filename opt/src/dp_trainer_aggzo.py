@@ -357,6 +357,119 @@ class OurTrainer(Trainer):
     def _signed_oracle_should_run(cls, args, state_step: int, max_steps: int) -> bool:
         return int(state_step) in cls._signed_oracle_steps(args, max_steps)
 
+    def _signed_oracle_ensure_resume_checkpoint(
+        self, model: nn.Module, trial: Any
+    ) -> Optional[Path]:
+        """Ensure a resumable Trainer checkpoint exists before a long snapshot.
+
+        The model at ``state.global_step == t`` and the root DP runtime committed
+        after mechanism step ``t`` must be checkpointed together before the
+        potentially multi-hour, pre-release oracle branch for step ``t + 1``.
+        State zero has no prior private release, but is checkpointed as well so
+        that a wall-time kill during its oracle branch restarts at the same
+        explicit frozen-state boundary.
+        """
+
+        state_step = int(self.state.global_step)
+        if not bool(getattr(self.args, "should_save", True)):
+            raise RuntimeError(
+                "signed oracle resumability requires TrainingArguments.should_save"
+            )
+
+        run_dir = Path(self._get_output_dir(trial=trial))
+        checkpoint_dir = run_dir / f"{PREFIX_CHECKPOINT_DIR}-{state_step}"
+
+        def validate() -> Tuple[bool, str]:
+            state_path = checkpoint_dir / TRAINER_STATE_NAME
+            if not state_path.is_file():
+                return False, f"missing {TRAINER_STATE_NAME}"
+            try:
+                saved_trainer_state = json.loads(
+                    state_path.read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError) as error:
+                return False, f"unreadable {TRAINER_STATE_NAME}: {error}"
+            saved_step = int(saved_trainer_state.get("global_step", -1))
+            if saved_step != state_step:
+                raise RuntimeError(
+                    "signed oracle checkpoint TrainerState step mismatch: "
+                    f"{saved_step} != {state_step} at {checkpoint_dir}"
+                )
+
+            model_names = (
+                WEIGHTS_NAME,
+                WEIGHTS_INDEX_NAME,
+                "model.safetensors",
+                "model.safetensors.index.json",
+            )
+            if not any((checkpoint_dir / name).is_file() for name in model_names):
+                return False, "missing model weights"
+            rng_name = (
+                "rng_state.pth"
+                if int(self.args.world_size) <= 1
+                else f"rng_state_{int(self.args.process_index)}.pth"
+            )
+            if not (checkpoint_dir / rng_name).is_file():
+                return False, f"missing {rng_name}"
+            if self.optimizer is not None and not (
+                checkpoint_dir / OPTIMIZER_NAME
+            ).is_file():
+                return False, f"missing {OPTIMIZER_NAME}"
+            if self.lr_scheduler is not None and not (
+                checkpoint_dir / SCHEDULER_NAME
+            ).is_file():
+                return False, f"missing {SCHEDULER_NAME}"
+            return True, "complete"
+
+        if self.dp_artifacts is None:
+            raise RuntimeError(
+                "signed oracle resumability requires initialized DP artifacts"
+            )
+        committed_dp_state = self.dp_artifacts.load_state()
+        if state_step > 0 and committed_dp_state is None:
+            raise RuntimeError(
+                "signed oracle cannot checkpoint a nonzero state without a "
+                "committed DP runtime"
+            )
+        if state_step == 0 and committed_dp_state is not None:
+            raise RuntimeError(
+                "signed oracle state zero unexpectedly has a committed DP runtime"
+            )
+        committed_dp_step = (
+            None
+            if committed_dp_state is None
+            else int(committed_dp_state.get("global_step", -1))
+        )
+        if state_step > 0 and committed_dp_step != state_step:
+            raise RuntimeError(
+                "signed oracle pre-snapshot DP runtime step mismatch: "
+                f"{committed_dp_step} != {state_step}"
+            )
+
+        complete, reason = validate() if checkpoint_dir.exists() else (
+            False,
+            "checkpoint directory absent",
+        )
+        if not complete:
+            logger.info(
+                "Creating pre-snapshot resume checkpoint at state %d (%s)",
+                state_step,
+                reason,
+            )
+            self._save_checkpoint(model, trial, metrics=None)
+            complete, reason = validate()
+            if not complete:
+                raise RuntimeError(
+                    "Trainer checkpoint remained incomplete after save: "
+                    f"{checkpoint_dir}: {reason}"
+                )
+        else:
+            logger.info(
+                "Preserving validated pre-snapshot resume checkpoint %s",
+                checkpoint_dir,
+            )
+        return checkpoint_dir
+
     def _signed_oracle_record_skipped_state(
         self, *, state_step: int, reason: str
     ) -> None:
@@ -561,6 +674,179 @@ class OurTrainer(Trainer):
         torch.save(value, buffer)
         return hashlib.sha256(buffer.getvalue()).hexdigest()
 
+    def _signed_oracle_resume_identity(
+        self,
+        inputs: Mapping[str, Any],
+        coefficients: torch.Tensor,
+        random_seeds: Sequence[int],
+    ) -> Tuple[Path, Dict[str, Any]]:
+        """Build the immutable identity used to reuse a completed snapshot.
+
+        A Signed-oracle snapshot is published before the corresponding real DP
+        update.  A preemption in that small interval legitimately resumes from
+        the same Trainer checkpoint and re-enters the same pre-release state.
+        Reusing the already COMPLETE snapshot is safe only when the frozen
+        minibatch, coefficients, direction and every scientific input agree.
+        This identity deliberately excludes the Slurm job id, which changes on
+        a resume allocation, and includes the immutable run/source identity.
+        """
+
+        state_step = int(self.state.global_step)
+        output_dir = Path(
+            self.args.output_dir
+            if self.args.signed_oracle_output_dir is None
+            else self.args.signed_oracle_output_dir
+        )
+        stage = self._oracle_stage_label(state_step, int(self.state.max_steps))
+        target = (
+            output_dir
+            / "oracle_checkpoints"
+            / f"state-step-{state_step:06d}-signed-{stage}"
+        )
+
+        owner_inputs = self._oracle_cpu_clone(inputs)
+        probe_pool = self._signed_oracle_probe_batches()
+        surface_count = int(self.args.signed_oracle_eval_num_batches)
+        confirmatory_count = int(
+            getattr(
+                self.args,
+                "signed_oracle_confirmatory_eval_num_batches",
+                surface_count,
+            )
+        )
+        required_probe_count = surface_count + confirmatory_count
+        if len(probe_pool) != required_probe_count:
+            raise RuntimeError(
+                "signed oracle resume identity requires exactly the configured "
+                f"probe pool ({required_probe_count}), found {len(probe_pool)}"
+            )
+        surface_probes = probe_pool[:surface_count]
+        confirmatory_probes = probe_pool[surface_count:]
+
+        seed_digest = hashlib.blake2b(
+            f"signed-oracle-v1:{int(self.args.signed_oracle_seed)}:{state_step}".encode(
+                "utf-8"
+            ),
+            digest_size=8,
+        ).digest()
+        diagnostic_seed = int.from_bytes(seed_digest, "big") & ((1 << 63) - 1)
+
+        config_names = (
+            "signed_oracle_steps",
+            "signed_oracle_checkpoint_fractions",
+            "signed_oracle_c_multipliers",
+            "signed_oracle_loss_c_multipliers",
+            "signed_oracle_eta_multipliers",
+            "signed_oracle_num_noise_repeats",
+            "signed_oracle_eval_num_batches",
+            "signed_oracle_confirmatory_num_noise_repeats",
+            "signed_oracle_confirmatory_eval_num_batches",
+            "signed_oracle_confirmatory_seed",
+            "signed_oracle_step_mode",
+            "signed_oracle_num_bins",
+            "signed_oracle_signed_release_repeats",
+            "signed_oracle_finite_difference_radii",
+            "signed_oracle_use_paired_noise",
+            "signed_oracle_use_antithetic_noise",
+            "signed_oracle_compute_quadratic_fit",
+            "signed_oracle_simulate_noiseless_bins",
+            "signed_oracle_simulate_noisy_release",
+            "signed_oracle_compute_iid_proxy",
+            "signed_oracle_save_raw_scales",
+            "signed_oracle_seed",
+            "signed_oracle_cdf_projection",
+            "signed_oracle_observation_sensitivity_multipliers",
+        )
+        scientific_config = {
+            name: self._signed_oracle_jsonable(getattr(self.args, name, None))
+            for name in config_names
+        }
+        identity = {
+            "schema_version": 1,
+            "run_id": os.environ.get("DPAGGZO_RUN_ID"),
+            "trajectory_id": os.environ.get("DPAGGZO_TRAJECTORY_ID"),
+            "source_commit": os.environ.get("DPAGGZO_SOURCE_COMMIT"),
+            "source_snapshot_hash": os.environ.get("DPAGGZO_SOURCE_HASH"),
+            "state_step": state_step,
+            "mechanism_step_evaluated": state_step + 1,
+            "model": str(self.args.model_name),
+            "task": str(self.args.task_name),
+            "method": str(getattr(self.args, "method", "baseline")),
+            "num_directions": int(self.args.n),
+            "model_and_data_seed": int(getattr(self.args, "seed", 0)),
+            "train_set_seed": getattr(self.args, "train_set_seed", None),
+            "random_direction_seed": int(self.args.random_direction_seed),
+            "sampler_seed": self.args.sampler_seed,
+            "dp_noise_seed": getattr(self.args, "dp_noise_seed", None),
+            "direction_seeds": [int(seed) for seed in random_seeds],
+            "coefficient_shape": list(coefficients.shape),
+            "coefficient_sha256": self._oracle_object_sha256(
+                coefficients.detach().cpu()
+            ),
+            "training_minibatch_sha256": self._oracle_object_sha256(owner_inputs),
+            "surface_probe_batches_sha256": self._oracle_object_sha256(
+                surface_probes
+            ),
+            "confirmatory_probe_batches_sha256": self._oracle_object_sha256(
+                confirmatory_probes
+            ),
+            "training_clip_threshold": float(self.dp_mechanism.clip_threshold),
+            "learning_rate": float(self._get_learning_rate()),
+            "expected_batch_size": float(self.dp_mechanism.expected_batch_size),
+            "noise_multiplier": float(self.dp_mechanism.noise_multiplier),
+            "privacy_accountant_steps": int(self.privacy_tracker.steps),
+            "target_epsilon": float(getattr(self.args, "dp_epsilon", 0.0)),
+            "delta": float(getattr(self.args, "dp_delta", 0.0)),
+            "sample_rate": float(getattr(self.args, "dp_sample_rate", 0.0)),
+            "zo_eps": float(getattr(self.args, "zo_eps", 0.0)),
+            "weight_decay": float(self.args.weight_decay),
+            "diagnostic_seed": diagnostic_seed,
+            "scientific_config": scientific_config,
+        }
+        # Round-trip through the strict converter now so equality does not
+        # depend on Python, NumPy or tensor scalar subclasses.
+        return target, self._signed_oracle_jsonable(identity)
+
+    def _signed_oracle_reuse_completed_snapshot(
+        self,
+        inputs: Mapping[str, Any],
+        coefficients: torch.Tensor,
+        random_seeds: Sequence[int],
+    ) -> Tuple[Path, Dict[str, Any], bool]:
+        """Verify and reuse an identical COMPLETE pre-release snapshot.
+
+        Returns ``(target, expected_identity, reused)``.  Existing incomplete,
+        corrupted or non-identical targets are fatal: the diagnostic never
+        overwrites them and never silently associates results with a different
+        private minibatch.
+        """
+
+        target, expected = self._signed_oracle_resume_identity(
+            inputs, coefficients, random_seeds
+        )
+        if not os.path.lexists(target):
+            return target, expected, False
+        verification = verify_snapshot(target)
+        stored = verification["metadata"].get("resume_identity")
+        if stored != expected:
+            stored = stored if isinstance(stored, Mapping) else {}
+            mismatch_keys = sorted(
+                key
+                for key in set(expected) | set(stored)
+                if expected.get(key) != stored.get(key)
+            )
+            raise RuntimeError(
+                "refusing to reuse an existing Signed-oracle snapshot with a "
+                "different pre-release identity at "
+                f"{target}; mismatched keys={mismatch_keys}"
+            )
+        logger.info(
+            "Reusing verified COMPLETE Signed-oracle snapshot for state %d at %s",
+            int(self.state.global_step),
+            target,
+        )
+        return target, expected, True
+
     @classmethod
     def _signed_oracle_jsonable(cls, value: Any) -> Any:
         """Convert diagnostic dataclasses/tensors to strict finite JSON values."""
@@ -697,7 +983,13 @@ class OurTrainer(Trainer):
         return batches
 
     def _signed_oracle_probe_batches(self) -> List[Dict[str, Any]]:
-        """Return the fixed-prefix public probe used by every signed snapshot."""
+        """Return the largest fixed probe prefix needed by signed diagnostics.
+
+        The exhaustive surface consumes the leading
+        ``signed_oracle_eval_num_batches`` entries.  Confirmatory selected-pair
+        evaluation consumes the following disjoint fixed segment.  Both remain
+        deterministic and identical across checkpoints in one trajectory.
+        """
 
         if self._signed_oracle_probe_batches_cache is not None:
             return self._signed_oracle_probe_batches_cache
@@ -705,7 +997,15 @@ class OurTrainer(Trainer):
             raise RuntimeError(
                 "signed oracle feasibility analysis requires a public probe dataset"
             )
-        requested = int(self.args.signed_oracle_eval_num_batches)
+        surface_requested = int(self.args.signed_oracle_eval_num_batches)
+        confirmatory_requested = int(
+            getattr(
+                self.args,
+                "signed_oracle_confirmatory_eval_num_batches",
+                surface_requested,
+            )
+        )
+        requested = surface_requested + confirmatory_requested
         batches: List[Dict[str, Any]] = []
         for batch in self.get_eval_dataloader():
             if not batch:
@@ -1035,17 +1335,36 @@ class OurTrainer(Trainer):
     def _signed_oracle_threshold_grids(
         self, observation_threshold: float
     ) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-        """Return the full oracle/loss grid and reconstructible bin grid."""
+        """Return cheap raw-moment and reconstructible K-bin grids.
+
+        This grid intentionally includes every positive K-bin boundary.  It is
+        not the model-based loss grid; keeping those two grids separate is what
+        makes a K=40 multi-state study computationally feasible.
+        """
 
         clip = float(observation_threshold)
         bins = int(self.args.signed_oracle_num_bins)
         multipliers = self._signed_oracle_csv_floats(
             self.args, "signed_oracle_c_multipliers"
         )
+        loss_multipliers = self._signed_oracle_csv_floats(
+            self.args,
+            (
+                "signed_oracle_loss_c_multipliers"
+                if hasattr(self.args, "signed_oracle_loss_c_multipliers")
+                else "signed_oracle_c_multipliers"
+            ),
+        )
         boundaries = tuple(clip * index / bins for index in range(1, bins + 1))
-        # The loss surface includes every bin boundary as requested.  Exact
-        # float de-duplication is stabilized by a scale-aware decimal key.
-        values = [clip * multiplier for multiplier in multipliers] + list(boundaries)
+        # Raw moments also cover every sparse loss candidate so correlations do
+        # not rely on interpolation. Exact de-duplication is scale-stabilized.
+        # Put sparse loss values last so a near-identical bin-boundary spelling
+        # resolves to the exact float key emitted by the loss surface.
+        values = (
+            list(boundaries)
+            + [clip * multiplier for multiplier in multipliers]
+            + [clip * multiplier for multiplier in loss_multipliers]
+        )
         scale = max(1.0, abs(clip))
         unique: Dict[int, float] = {}
         for value in values:
@@ -1053,6 +1372,19 @@ class OurTrainer(Trainer):
             unique[key] = float(value)
         full = tuple(sorted(unique.values()))
         return full, boundaries
+
+    def _signed_oracle_loss_thresholds(
+        self, observation_threshold: float
+    ) -> Tuple[float, ...]:
+        """Return only the sparse thresholds that incur model loss branches."""
+
+        name = (
+            "signed_oracle_loss_c_multipliers"
+            if hasattr(self.args, "signed_oracle_loss_c_multipliers")
+            else "signed_oracle_c_multipliers"
+        )
+        multipliers = self._signed_oracle_csv_floats(self.args, name)
+        return tuple(float(observation_threshold) * value for value in multipliers)
 
     def _signed_oracle_learning_rates(self, anchor_learning_rate: float) -> Tuple[float, ...]:
         multipliers = self._signed_oracle_csv_floats(
@@ -1251,7 +1583,7 @@ class OurTrainer(Trainer):
         noise_seed: int,
         step_mode: str,
     ) -> Tuple[Dict[str, Any], torch.Tensor]:
-        """Evaluate exact off-grid policy pairs with the surface CRN stream."""
+        """Evaluate selected policy pairs on a disjoint confirmatory stream."""
 
         self._signed_oracle_restore_branch_state(model, frozen)
         loss_before = self._oracle_probe_loss_for_batches(model, probe_batches)
@@ -1276,18 +1608,25 @@ class OurTrainer(Trainer):
             named_pairs,
             expected_batch_size=float(self.dp_mechanism.expected_batch_size),
             noise_multiplier=float(self.dp_mechanism.noise_multiplier),
-            num_noise_repeats=int(self.args.signed_oracle_num_noise_repeats),
+            num_noise_repeats=int(
+                getattr(
+                    self.args,
+                    "signed_oracle_confirmatory_num_noise_repeats",
+                    self.args.signed_oracle_num_noise_repeats,
+                )
+            ),
             noise_seed=int(noise_seed),
             loss_callback=branch_loss,
             use_paired_noise=bool(self.args.signed_oracle_use_paired_noise),
             antithetic=bool(self.args.signed_oracle_use_antithetic_noise),
             emulate_mechanism_dtype=True,
             step_mode=step_mode,
-            objective_name="fixed_public_probe",
+            objective_name="confirmatory_fixed_public_probe",
             objective_context={
                 "state_step": int(self.state.global_step),
-                "purpose": "exact_selected_policy_pair_evaluation",
+                "purpose": "independent_confirmatory_selected_policy_pair_evaluation",
                 "probe_batches_sha256": self._oracle_object_sha256(probe_batches),
+                "selection_and_confirmation_noise_streams_disjoint": True,
             },
             loss_before=loss_before,
             nonprivate_reference="realized_batch_size",
@@ -1885,6 +2224,14 @@ class OurTrainer(Trainer):
                 "distributed shards would need an explicit coefficient gather"
             )
 
+        snapshot_target, resume_identity, reused = (
+            self._signed_oracle_reuse_completed_snapshot(
+                inputs, coefficients, random_seeds
+            )
+        )
+        if reused:
+            return snapshot_target
+
         state_step = int(self.state.global_step)
         frozen = self._signed_oracle_capture_guard_state(model)
         owner_inputs = self._oracle_cpu_clone(inputs)
@@ -1896,7 +2243,36 @@ class OurTrainer(Trainer):
             ),
         }
         try:
-            probe_batches = self._signed_oracle_probe_batches()
+            probe_pool = self._signed_oracle_probe_batches()
+            surface_probe_count = int(
+                getattr(
+                    self.args,
+                    "signed_oracle_eval_num_batches",
+                    len(probe_pool),
+                )
+            )
+            confirmatory_probe_count = int(
+                getattr(
+                    self.args,
+                    "signed_oracle_confirmatory_eval_num_batches",
+                    surface_probe_count,
+                )
+            )
+            probe_batches = probe_pool[:surface_probe_count]
+            confirmatory_probe_batches = probe_pool[
+                surface_probe_count:
+                surface_probe_count + confirmatory_probe_count
+            ]
+            if len(probe_batches) != surface_probe_count:
+                raise RuntimeError(
+                    "signed oracle probe pool does not contain the requested "
+                    "exploratory surface segment"
+                )
+            if len(confirmatory_probe_batches) != confirmatory_probe_count:
+                raise RuntimeError(
+                    "signed oracle probe pool does not contain the requested "
+                    "disjoint confirmatory segment"
+                )
             observation_threshold = float(self.dp_mechanism.clip_threshold)
             anchor_learning_rate = float(self._get_learning_rate())
             expected_batch_size = float(self.dp_mechanism.expected_batch_size)
@@ -1907,6 +2283,9 @@ class OurTrainer(Trainer):
             scales = coefficients[0].detach()
             full_thresholds, visible_thresholds = (
                 self._signed_oracle_threshold_grids(observation_threshold)
+            )
+            loss_thresholds = self._signed_oracle_loss_thresholds(
+                observation_threshold
             )
             learning_rates = self._signed_oracle_learning_rates(
                 anchor_learning_rate
@@ -1921,9 +2300,17 @@ class OurTrainer(Trainer):
                 dtype=torch.float64,
                 device=scales.device,
             )
+            loss_c = torch.tensor(
+                loss_thresholds,
+                dtype=torch.float64,
+                device=scales.device,
+            )
             tensors["analysis/full_threshold_grid.pt"] = full_c.detach().cpu()
             tensors["analysis/visible_bin_threshold_grid.pt"] = (
                 visible_c.detach().cpu()
+            )
+            tensors["analysis/sparse_loss_threshold_grid.pt"] = (
+                loss_c.detach().cpu()
             )
 
             seed_digest = hashlib.blake2b(
@@ -2005,6 +2392,15 @@ class OurTrainer(Trainer):
                 "restricted_optimum_at_C_obs": bool(
                     raw_visible_rho_optimum.at_right_boundary.item()
                 ),
+                "restricted_optimum_at_left_boundary": bool(
+                    raw_visible_rho_optimum.at_left_boundary.item()
+                ),
+                "full_optimum_at_left_boundary": bool(
+                    full_rho_optimum.at_left_boundary.item()
+                ),
+                "full_optimum_at_right_boundary": bool(
+                    full_rho_optimum.at_right_boundary.item()
+                ),
             }
             censoring = right_censoring_summary(
                 scales,
@@ -2014,6 +2410,104 @@ class OurTrainer(Trainer):
                 mode="max",
                 objective_name="raw_exact_rho_fixed",
             )
+
+            # A cheap raw-only window sensitivity distinguishes a failure of
+            # Signed reconstruction from an observation window that is simply
+            # too narrow.  It performs no model branch and no simulated joint
+            # release; C_obs=40 is therefore inexpensive when the live
+            # controlled profile uses C_obs=10.
+            sensitivity_name = (
+                "signed_oracle_observation_sensitivity_multipliers"
+                if hasattr(
+                    self.args,
+                    "signed_oracle_observation_sensitivity_multipliers",
+                )
+                else None
+            )
+            observation_multipliers = (
+                self._signed_oracle_csv_floats(self.args, sensitivity_name)
+                if sensitivity_name is not None
+                else (1.0,)
+            )
+            raw_window_sensitivity = []
+            for observation_multiplier in observation_multipliers:
+                alternative_observation = (
+                    observation_threshold * float(observation_multiplier)
+                )
+                alternative_values = list(full_thresholds) + [
+                    alternative_observation * index / num_bins
+                    for index in range(1, num_bins + 1)
+                ]
+                scale_key = max(1.0, abs(alternative_observation))
+                alternative_unique = {}
+                for value in alternative_values:
+                    key = int(round(float(value) / scale_key * 10**14))
+                    alternative_unique[key] = float(value)
+                alternative_thresholds = tuple(
+                    sorted(alternative_unique.values())
+                )
+                alternative_c = torch.tensor(
+                    alternative_thresholds,
+                    dtype=torch.float64,
+                    device=scales.device,
+                )
+                alternative_raw = raw_exact_empirical_b(
+                    scales,
+                    alternative_c,
+                    expected_batch_size=expected_batch_size,
+                    noise_multiplier=noise_multiplier,
+                )
+                alternative_summary = right_censoring_summary(
+                    scales,
+                    alternative_c,
+                    alternative_raw.objectives.rho_fixed,
+                    observation_threshold=alternative_observation,
+                    mode="max",
+                    objective_name=(
+                        "raw_exact_rho_fixed_window_sensitivity"
+                    ),
+                )
+                raw_window_sensitivity.append(
+                    {
+                        "observation_multiplier": float(
+                            observation_multiplier
+                        ),
+                        "observation_threshold": alternative_observation,
+                        "coordinate_noise_std": (
+                            noise_multiplier
+                            * alternative_observation
+                            / expected_batch_size
+                        ),
+                        "candidate_count": len(alternative_thresholds),
+                        "full_optimum_threshold": float(
+                            alternative_summary.full_optimum.thresholds.item()
+                        ),
+                        "full_optimum_rho": float(
+                            alternative_summary.full_optimum.values.item()
+                        ),
+                        "visible_optimum_threshold": float(
+                            alternative_summary.restricted_optimum.thresholds.item()
+                        ),
+                        "visible_optimum_rho": float(
+                            alternative_summary.restricted_optimum.values.item()
+                        ),
+                        "full_optimum_beyond_window": bool(
+                            alternative_summary.full_optimum_beyond_window
+                        ),
+                        "visible_optimum_at_left_boundary": bool(
+                            alternative_summary.restricted_optimum.at_left_boundary.item()
+                        ),
+                        "visible_optimum_at_right_boundary": bool(
+                            alternative_summary.restricted_optimum_at_visible_right_boundary
+                        ),
+                        "rho_regret_from_window_restriction": float(
+                            alternative_summary.objective_regret_from_restriction
+                        ),
+                        "empirical_tail_mass": float(
+                            alternative_summary.empirical_tail_mass
+                        ),
+                    }
+                )
 
             noiseless_report: Optional[Dict[str, Any]] = None
             noiseless_objectives = None
@@ -2604,7 +3098,7 @@ class OurTrainer(Trainer):
                     frozen=frozen,
                     frozen_train_batches=frozen_train_batches,
                     probe_batches=probe_batches,
-                    thresholds=full_thresholds,
+                    thresholds=loss_thresholds,
                     learning_rates=learning_rates,
                     noise_seed=diagnostic_seed ^ 0x4C4F5353,
                 )
@@ -2647,6 +3141,25 @@ class OurTrainer(Trainer):
                     "empirical_eta_optimum_per_threshold"
                 ]
             }
+            def lookup_threshold(mapping, threshold):
+                """Lookup numerically identical configured C spellings safely."""
+
+                direct = mapping.get(float(threshold))
+                if direct is not None:
+                    return direct
+                return next(
+                    (
+                        value
+                        for candidate, value in mapping.items()
+                        if math.isclose(
+                            float(candidate),
+                            float(threshold),
+                            rel_tol=1e-12,
+                            abs_tol=1e-12,
+                        )
+                    ),
+                    None,
+                )
             empirical_flip_cell_by_c = {
                 float(cell["threshold"]): cell
                 for cell in primary_surface["surface_summary"]
@@ -2764,7 +3277,9 @@ class OurTrainer(Trainer):
                         fd_h,
                         float(raw.objectives.q_fixed[index].item()),
                     ).as_report()
-                empirical = empirical_eta_by_c.get(float(threshold))
+                empirical = lookup_threshold(
+                    empirical_eta_by_c, float(threshold)
+                )
                 empirical_eta = (
                     None
                     if empirical is None
@@ -2774,6 +3289,19 @@ class OurTrainer(Trainer):
                     None
                     if empirical is None
                     else empirical.get("learning_rate_at_grid_edge")
+                )
+                empirical_eta_at_lower_edge = (
+                    None
+                    if empirical is None
+                    or empirical.get("learning_rate_index") is None
+                    else int(empirical["learning_rate_index"]) == 0
+                )
+                empirical_eta_at_upper_edge = (
+                    None
+                    if empirical is None
+                    or empirical.get("learning_rate_index") is None
+                    else int(empirical["learning_rate_index"])
+                    == len(learning_rates) - 1
                 )
                 if quadratic is not None:
                     quadratic_eta = quadratic.get("eta_quad")
@@ -2822,7 +3350,9 @@ class OurTrainer(Trainer):
                         anchor_result["invalid_reasons"].append(
                             "empirical_eta_optimum_at_grid_edge"
                         )
-                flip_cell = empirical_flip_cell_by_c.get(float(threshold))
+                flip_cell = lookup_threshold(
+                    empirical_flip_cell_by_c, float(threshold)
+                )
                 empirical_flip = (
                     None
                     if flip_cell is None
@@ -2947,6 +3477,12 @@ class OurTrainer(Trainer):
                             None if empirical is None else empirical.get("mean_loss")
                         ),
                         "empirical_eta_optimum_at_grid_edge": empirical_eta_at_edge,
+                        "empirical_eta_optimum_at_lower_grid_boundary": (
+                            empirical_eta_at_lower_edge
+                        ),
+                        "empirical_eta_optimum_at_upper_grid_boundary": (
+                            empirical_eta_at_upper_edge
+                        ),
                         "empirical_best_eta_decreases_probe_loss": (
                             None
                             if empirical is None
@@ -2968,21 +3504,23 @@ class OurTrainer(Trainer):
             empirical_loss_curve = torch.tensor(
                 [
                     valid_loss_by_c.get(float(threshold), float("nan"))
-                    for threshold in full_thresholds
+                    for threshold in loss_thresholds
                 ],
                 dtype=torch.float64,
                 device=scales.device,
             )
             loss_right_censoring = (
                 empirical_eta_optimized_loss_right_censoring_summary(
-                    full_c,
+                    loss_c,
                     empirical_loss_curve,
                     observation_threshold=observation_threshold,
                 )
             )
             empirical_joint = primary_surface["empirical_joint_optimum"]
             exact_selected_c = full_rho_selected_c
-            exact_selected_loss = valid_loss_by_c.get(exact_selected_c)
+            exact_selected_loss = lookup_threshold(
+                valid_loss_by_c, exact_selected_c
+            )
             empirical_selected_c = (
                 None
                 if empirical_joint is None
@@ -3000,7 +3538,8 @@ class OurTrainer(Trainer):
             )
             visible_loss_rows = [
                 (float(threshold), valid_loss_by_c[float(threshold)])
-                for threshold in visible_thresholds
+                for threshold in loss_thresholds
+                if threshold <= observation_threshold * (1.0 + 1e-12)
                 if float(threshold) in valid_loss_by_c
             ]
             if not visible_loss_rows or empirical_min_loss is None:
@@ -3020,7 +3559,8 @@ class OurTrainer(Trainer):
                 bin_aligned_loss_censoring = {
                     "valid": True,
                     "restriction": (
-                        "positive Signed-SlaClip bin boundaries at or below C_obs"
+                        "sparse model-loss grid candidates at or below C_obs; "
+                        "K-bin boundaries remain in the reconstruction grid"
                     ),
                     "full_grid_optimum_threshold": empirical_selected_c,
                     "full_grid_optimum_loss": empirical_min_loss,
@@ -3032,6 +3572,12 @@ class OurTrainer(Trainer):
                         rel_tol=1e-9,
                         abs_tol=1e-12,
                     ),
+                    "restricted_optimum_at_left_boundary": math.isclose(
+                        visible_best_c,
+                        visible_loss_rows[0][0],
+                        rel_tol=1e-9,
+                        abs_tol=1e-12,
+                    ),
                     "loss_still_decreasing_at_C_obs": still_decreasing,
                     "loss_regret_from_bin_aligned_restriction": (
                         visible_best_loss - empirical_min_loss
@@ -3040,6 +3586,112 @@ class OurTrainer(Trainer):
                     "visible_right_boundary_loss": right_loss,
                     "visible_candidate_count": len(visible_loss_rows),
                 }
+
+            # Boundary hits make a finite-grid optimum censored rather than a
+            # well-identified optimum.  Preserve the older aggregate edge flag
+            # while adding explicit lower/upper sides for C and eta.
+            eta_boundary_rows = []
+            for row in primary_surface[
+                "empirical_eta_optimum_per_threshold"
+            ]:
+                eta_index = row.get("learning_rate_index")
+                lower_hit = bool(eta_index == 0) if eta_index is not None else None
+                upper_hit = (
+                    bool(eta_index == len(learning_rates) - 1)
+                    if eta_index is not None
+                    else None
+                )
+                row["learning_rate_at_lower_grid_boundary"] = lower_hit
+                row["learning_rate_at_upper_grid_boundary"] = upper_hit
+                eta_boundary_rows.append(
+                    {
+                        "threshold": float(row["threshold"]),
+                        "valid": bool(row.get("valid")),
+                        "selected_learning_rate": row.get("learning_rate"),
+                        "at_lower_boundary": lower_hit,
+                        "at_upper_boundary": upper_hit,
+                    }
+                )
+            joint_c_index = (
+                None
+                if empirical_joint is None
+                else int(empirical_joint["threshold_index"])
+            )
+            joint_eta_index = (
+                None
+                if empirical_joint is None
+                else int(empirical_joint["learning_rate_index"])
+            )
+            if empirical_joint is not None:
+                empirical_joint["threshold_at_lower_grid_boundary"] = bool(
+                    joint_c_index == 0
+                )
+                empirical_joint["threshold_at_upper_grid_boundary"] = bool(
+                    joint_c_index == len(loss_thresholds) - 1
+                )
+                empirical_joint["learning_rate_at_lower_grid_boundary"] = bool(
+                    joint_eta_index == 0
+                )
+                empirical_joint["learning_rate_at_upper_grid_boundary"] = bool(
+                    joint_eta_index == len(learning_rates) - 1
+                )
+            valid_eta_boundary_rows = [
+                row for row in eta_boundary_rows if row["valid"]
+            ]
+            grid_boundary_diagnostics = {
+                "loss_C_grid": {
+                    "minimum": float(loss_thresholds[0]),
+                    "maximum": float(loss_thresholds[-1]),
+                    "joint_optimum_at_lower_boundary": (
+                        None if empirical_joint is None else bool(joint_c_index == 0)
+                    ),
+                    "joint_optimum_at_upper_boundary": (
+                        None
+                        if empirical_joint is None
+                        else bool(joint_c_index == len(loss_thresholds) - 1)
+                    ),
+                    "raw_rho_full_optimum_at_left_boundary": bool(
+                        full_rho_optimum.at_left_boundary.item()
+                    ),
+                    "raw_rho_full_optimum_at_right_boundary": bool(
+                        full_rho_optimum.at_right_boundary.item()
+                    ),
+                    "raw_rho_visible_optimum_at_left_boundary": bool(
+                        raw_visible_rho_optimum.at_left_boundary.item()
+                    ),
+                    "raw_rho_visible_optimum_at_right_boundary": bool(
+                        raw_visible_rho_optimum.at_right_boundary.item()
+                    ),
+                },
+                "eta_grid": {
+                    "minimum": float(learning_rates[0]),
+                    "maximum": float(learning_rates[-1]),
+                    "joint_optimum_at_lower_boundary": (
+                        None
+                        if empirical_joint is None
+                        else bool(joint_eta_index == 0)
+                    ),
+                    "joint_optimum_at_upper_boundary": (
+                        None
+                        if empirical_joint is None
+                        else bool(joint_eta_index == len(learning_rates) - 1)
+                    ),
+                    "valid_threshold_count": len(valid_eta_boundary_rows),
+                    "per_C_lower_boundary_hit_count": sum(
+                        row["at_lower_boundary"] is True
+                        for row in valid_eta_boundary_rows
+                    ),
+                    "per_C_upper_boundary_hit_count": sum(
+                        row["at_upper_boundary"] is True
+                        for row in valid_eta_boundary_rows
+                    ),
+                    "per_C_rows": eta_boundary_rows,
+                },
+                "interpretation": (
+                    "a boundary hit is grid censoring and cannot be reported as "
+                    "an identified unconstrained optimum"
+                ),
+            }
             loss_ranked_c = [
                 threshold
                 for threshold, _loss in sorted(
@@ -3055,6 +3707,7 @@ class OurTrainer(Trainer):
                         float(full_thresholds[candidate_index]),
                     ),
                 )
+                if float(full_thresholds[index]) in valid_loss_by_c
             ]
             top_k_overlap = {}
             for requested_k in (1, 3, 5):
@@ -3101,7 +3754,7 @@ class OurTrainer(Trainer):
             # independently aggregatable across checkpoints.
             for row in exact_rows:
                 threshold = float(row["threshold"])
-                selected_loss = valid_loss_by_c.get(threshold)
+                selected_loss = lookup_threshold(valid_loss_by_c, threshold)
                 row["one_step_loss_at_empirical_best_grid_eta"] = selected_loss
                 row["one_step_loss_regret_at_empirical_best_grid_eta"] = (
                     None
@@ -3111,7 +3764,9 @@ class OurTrainer(Trainer):
             if noiseless_report is not None:
                 for row in noiseless_report["rows"]:
                     threshold = float(row["threshold"])
-                    selected_loss = valid_loss_by_c.get(threshold)
+                    selected_loss = lookup_threshold(
+                        valid_loss_by_c, threshold
+                    )
                     row["one_step_loss_at_empirical_best_grid_eta"] = selected_loss
                     row["one_step_loss_regret_at_empirical_best_grid_eta"] = (
                         None
@@ -3234,7 +3889,9 @@ class OurTrainer(Trainer):
                     }
                 for row in noisy_reconstruction_rows:
                     threshold = float(row["threshold"])
-                    selected_loss = valid_loss_by_c.get(threshold)
+                    selected_loss = lookup_threshold(
+                        valid_loss_by_c, threshold
+                    )
                     row["one_step_loss_at_empirical_best_grid_eta"] = selected_loss
                     row["one_step_loss_regret_at_empirical_best_grid_eta"] = (
                         None
@@ -3243,18 +3900,21 @@ class OurTrainer(Trainer):
                     )
                 for pair in noisy_report["selected_pairs_by_repeat"]:
                     threshold = float(pair["selected_threshold"])
-                    empirical = empirical_eta_by_c.get(threshold)
+                    empirical = lookup_threshold(
+                        empirical_eta_by_c, threshold
+                    )
                     pair["empirical_best_grid_eta"] = (
                         None if empirical is None else empirical.get("learning_rate")
                     )
-                    pair["best_grid_eta_expected_loss"] = valid_loss_by_c.get(
-                        threshold
+                    pair["best_grid_eta_expected_loss"] = lookup_threshold(
+                        valid_loss_by_c, threshold
                     )
                     pair["best_grid_eta_loss_regret"] = (
                         None
-                        if threshold not in valid_loss_by_c
+                        if lookup_threshold(valid_loss_by_c, threshold) is None
                         or empirical_min_loss is None
-                        else valid_loss_by_c[threshold] - empirical_min_loss
+                        else lookup_threshold(valid_loss_by_c, threshold)
+                        - empirical_min_loss
                     )
                 noisy_report["selection_loss_metrics"] = noisy_loss_metrics
                 noisy_report[
@@ -3674,18 +4334,74 @@ class OurTrainer(Trainer):
                     "selected_pair_name": pair_name,
                 }
 
+            confirmatory_seed_base = int(
+                getattr(
+                    self.args,
+                    "signed_oracle_confirmatory_seed",
+                    int(self.args.signed_oracle_seed) + 1,
+                )
+            )
+            confirmatory_seed_digest = hashlib.blake2b(
+                (
+                    "signed-oracle-confirmatory-v1:"
+                    f"{confirmatory_seed_base}:{state_step}"
+                ).encode("utf-8"),
+                digest_size=8,
+            ).digest()
+            confirmatory_noise_seed = (
+                int.from_bytes(confirmatory_seed_digest, "big")
+                & ((1 << 63) - 1)
+            )
+            selection_surface_noise_seed = diagnostic_seed ^ 0x4C4F5353
+            if confirmatory_noise_seed == selection_surface_noise_seed:
+                raise RuntimeError(
+                    "confirmatory and selection loss streams unexpectedly collide"
+                )
+
             selected_pair_report, selected_pair_noises = (
                 self._signed_oracle_selected_pair_report(
                     model,
                     coefficients=coefficients,
                     random_seeds=random_seeds,
                     frozen=frozen,
-                    probe_batches=probe_batches,
+                    probe_batches=confirmatory_probe_batches,
                     named_pairs=named_policy_pairs,
-                    noise_seed=diagnostic_seed ^ 0x4C4F5353,
+                    noise_seed=confirmatory_noise_seed,
                     step_mode=primary_mode,
                 )
             )
+            selected_pair_report["confirmatory_design"] = {
+                "selection_surface_noise_seed": selection_surface_noise_seed,
+                "confirmatory_noise_seed": confirmatory_noise_seed,
+                "streams_disjoint": True,
+                "probe_segments_disjoint": True,
+                "selection_surface_probe_batch_count": len(probe_batches),
+                "confirmatory_probe_batch_count": len(
+                    confirmatory_probe_batches
+                ),
+                "selection_surface_probe_batches_sha256": (
+                    self._oracle_object_sha256(probe_batches)
+                ),
+                "confirmatory_probe_batches_sha256": (
+                    self._oracle_object_sha256(confirmatory_probe_batches)
+                ),
+                "selection_surface_total_noise_draws": int(
+                    self.args.signed_oracle_num_noise_repeats
+                ),
+                "confirmatory_total_noise_draws": int(
+                    getattr(
+                        self.args,
+                        "signed_oracle_confirmatory_num_noise_repeats",
+                        self.args.signed_oracle_num_noise_repeats,
+                    )
+                ),
+                "interpretation": (
+                    "selected policies are compared only against one another on "
+                    "Gaussian draws and public-probe examples that did not select "
+                    "the empirical grid winner; exploratory and confirmatory "
+                    "absolute losses are different objectives"
+                ),
+            }
             tensors[
                 "analysis/selected_pair_standard_normals.pt"
             ] = selected_pair_noises
@@ -3701,11 +4417,15 @@ class OurTrainer(Trainer):
                 if row is None:
                     return None
                 result = dict(row)
-                mean_loss = row["loss"]["mean"]
-                result["loss_regret_vs_full_C_eta_grid_optimum"] = (
-                    None
-                    if mean_loss is None or empirical_min_loss is None
-                    else float(mean_loss) - empirical_min_loss
+                result["loss_regret_vs_full_C_eta_grid_optimum"] = None
+                result[
+                    "loss_regret_vs_full_C_eta_grid_optimum_unavailable_reason"
+                ] = (
+                    "exploratory full-grid and confirmatory selected-pair losses "
+                    "use disjoint public-probe examples and independent Gaussian "
+                    "draws, so their absolute means are not a shared objective; "
+                    "use mean_loss_regret_vs_joint_best_pair for confirmatory "
+                    "same-objective comparisons"
                 )
                 return result
 
@@ -3744,7 +4464,7 @@ class OurTrainer(Trainer):
                     {
                         "checkpoint_id": f"state-{state_step:06d}",
                         "state_step": state_step,
-                        "objective": "fixed_public_probe",
+                        "objective": "confirmatory_fixed_public_probe",
                         "step_mode": primary_mode,
                         "method": "selected_policy_pair_counterfactual",
                         **dict(row),
@@ -3769,6 +4489,9 @@ class OurTrainer(Trainer):
                 ),
                 "checkpoint_context": {
                     "checkpoint_id": f"state-{state_step:06d}",
+                    "run_id": os.environ.get("DPAGGZO_RUN_ID"),
+                    "trajectory_id": os.environ.get("DPAGGZO_TRAJECTORY_ID"),
+                    "lane": os.environ.get("DPAGGZO_LANE"),
                     "state_step": state_step,
                     "mechanism_step_evaluated": state_step + 1,
                     "epoch": (
@@ -3800,6 +4523,20 @@ class OurTrainer(Trainer):
                     "probe_batches_sha256": self._oracle_object_sha256(
                         probe_batches
                     ),
+                    "surface_probe_batch_count": len(probe_batches),
+                    "confirmatory_probe_batch_count": len(
+                        confirmatory_probe_batches
+                    ),
+                    "confirmatory_probe_batches_sha256": (
+                        self._oracle_object_sha256(confirmatory_probe_batches)
+                    ),
+                    "raw_moment_candidate_count": len(full_thresholds),
+                    "signed_reconstruction_candidate_count": len(
+                        visible_thresholds
+                    ),
+                    "sparse_loss_C_candidate_count": len(loss_thresholds),
+                    "sparse_loss_C_grid": list(loss_thresholds),
+                    "eta_grid": list(learning_rates),
                     "normalization": "sum clipped scales divided by public B0",
                     "noise_variance": "(noise_multiplier*C/B0)^2",
                     "learning_rate_parameterization": "standard",
@@ -3825,6 +4562,14 @@ class OurTrainer(Trainer):
                     "previous_residual_MSE_oracle_threshold": float(
                         previous_mse.constrained_optimum.threshold
                     ),
+                    "observation_window_sensitivity_raw_only": {
+                        "rows": raw_window_sensitivity,
+                        "claim_scope": (
+                            "raw exact score/right-censoring sensitivity only; "
+                            "does not simulate the alternative joint release or "
+                            "add model-loss branches"
+                        ),
+                    },
                 },
                 "noiseless_bin": noiseless_report,
                 "noisy_reconstruction": noisy_report,
@@ -3853,15 +4598,20 @@ class OurTrainer(Trainer):
                     "method_comparison_contract": (
                         "each selected C is compared under empirical-best-grid, "
                         "baseline, anchor-predicted, and local-quadratic eta using "
-                        "exact selected-pair counterfactual branches with the same CRN"
+                        "exact selected-pair counterfactual branches with paired "
+                        "confirmatory CRN disjoint from surface selection"
                     ),
                 },
+                "grid_boundary_diagnostics": grid_boundary_diagnostics,
                 "right_censoring": {
                     **self._signed_oracle_jsonable(censoring),
                     "eta_optimized_one_step_loss": self._signed_oracle_jsonable(
                         loss_right_censoring
                     ),
                     "eta_optimized_one_step_loss_bin_aligned_grid": (
+                        bin_aligned_loss_censoring
+                    ),
+                    "eta_optimized_one_step_loss_sparse_visible_grid": (
                         bin_aligned_loss_censoring
                     ),
                     "rho_fixed_bin_aligned_grid": raw_bin_aligned_rho_censoring,
@@ -3888,7 +4638,7 @@ class OurTrainer(Trainer):
             if bool(self.args.signed_oracle_save_raw_scales):
                 tensors["analysis/raw_per_example_scales.pt"] = scales.detach().cpu()
             tensors["analysis/probe_batches.pt"] = self._oracle_cpu_clone(
-                probe_batches
+                probe_pool
             )
             output_dir = (
                 self.args.output_dir
@@ -3910,6 +4660,8 @@ class OurTrainer(Trainer):
                 metadata={
                     "backend": "opt",
                     "study": "signed_slaclip_joint_C_eta_feasibility",
+                    "trajectory_id": os.environ.get("DPAGGZO_TRAJECTORY_ID"),
+                    "resume_identity": resume_identity,
                     "mechanism_step_evaluated": state_step + 1,
                     "model": str(self.args.model_name),
                     "task": str(self.args.task_name),
@@ -3919,6 +4671,22 @@ class OurTrainer(Trainer):
                     "noise_multiplier": noise_multiplier,
                     "observation_threshold": observation_threshold,
                     "learning_rate": anchor_learning_rate,
+                    "raw_moment_candidate_count": len(full_thresholds),
+                    "sparse_loss_candidate_count": len(loss_thresholds),
+                    "surface_noise_repeats": int(
+                        self.args.signed_oracle_num_noise_repeats
+                    ),
+                    "confirmatory_noise_repeats": int(
+                        getattr(
+                            self.args,
+                            "signed_oracle_confirmatory_num_noise_repeats",
+                            self.args.signed_oracle_num_noise_repeats,
+                        )
+                    ),
+                    "surface_probe_batch_count": len(probe_batches),
+                    "confirmatory_probe_batch_count": len(
+                        confirmatory_probe_batches
+                    ),
                     "raw_scales_saved": bool(
                         self.args.signed_oracle_save_raw_scales
                     ),
@@ -4584,6 +5352,19 @@ class OurTrainer(Trainer):
                         self.args, "signed_oracle_c_multipliers"
                     )
                 ),
+                "loss_c_multipliers": list(
+                    self._signed_oracle_csv_floats(
+                        self.args,
+                        (
+                            "signed_oracle_loss_c_multipliers"
+                            if hasattr(
+                                self.args,
+                                "signed_oracle_loss_c_multipliers",
+                            )
+                            else "signed_oracle_c_multipliers"
+                        ),
+                    )
+                ),
                 "eta_multipliers": list(
                     self._signed_oracle_csv_floats(
                         self.args, "signed_oracle_eta_multipliers"
@@ -4591,6 +5372,23 @@ class OurTrainer(Trainer):
                 ),
                 "num_loss_noise_draws": int(
                     self.args.signed_oracle_num_noise_repeats
+                ),
+                "num_confirmatory_loss_noise_draws": int(
+                    getattr(
+                        self.args,
+                        "signed_oracle_confirmatory_num_noise_repeats",
+                        self.args.signed_oracle_num_noise_repeats,
+                    )
+                ),
+                "num_surface_probe_batches": int(
+                    self.args.signed_oracle_eval_num_batches
+                ),
+                "num_confirmatory_probe_batches": int(
+                    getattr(
+                        self.args,
+                        "signed_oracle_confirmatory_eval_num_batches",
+                        self.args.signed_oracle_eval_num_batches,
+                    )
                 ),
                 "num_signed_release_draws": int(
                     self.args.signed_oracle_signed_release_repeats
@@ -4722,6 +5520,23 @@ class OurTrainer(Trainer):
                 "num_bins": int(self.args.signed_oracle_num_bins),
                 "loss_noise_draws": int(
                     self.args.signed_oracle_num_noise_repeats
+                ),
+                "confirmatory_loss_noise_draws": int(
+                    getattr(
+                        self.args,
+                        "signed_oracle_confirmatory_num_noise_repeats",
+                        self.args.signed_oracle_num_noise_repeats,
+                    )
+                ),
+                "surface_probe_batches": int(
+                    self.args.signed_oracle_eval_num_batches
+                ),
+                "confirmatory_probe_batches": int(
+                    getattr(
+                        self.args,
+                        "signed_oracle_confirmatory_eval_num_batches",
+                        self.args.signed_oracle_eval_num_batches,
+                    )
                 ),
                 "signed_release_draws": int(
                     self.args.signed_oracle_signed_release_repeats
@@ -5300,6 +6115,9 @@ class OurTrainer(Trainer):
                             reason,
                         )
                     else:
+                        self._signed_oracle_ensure_resume_checkpoint(
+                            model, trial
+                        )
                         self._run_signed_oracle_snapshot(
                             model,
                             inputs,

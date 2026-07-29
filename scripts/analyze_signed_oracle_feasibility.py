@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -49,6 +50,9 @@ RECONSTRUCTION_LEVELS = (
 COMMON_FIELDS = (
     "source_index",
     "source_path",
+    "run_id",
+    "trajectory_id",
+    "lane",
     "checkpoint_id",
     "state_step",
     "epoch",
@@ -211,9 +215,61 @@ def _checkpoint_context(
     )
     step = context.get("state_step", context.get("step", context.get("global_step")))
     epoch = context.get("epoch")
+    run_id = context.get("run_id")
+    trajectory_id = context.get("trajectory_id")
+    lane = context.get("lane")
+    identity_source = "report.checkpoint_context"
+
+    # Current reports persist these fields directly.  Path inference keeps the
+    # reducer usable for already-created immutable snapshots and makes the
+    # provenance rule explicit rather than silently treating each checkpoint
+    # as an independent run.
+    path_lane = None
+    path_trajectory = None
+    for parent in (report_path.parent, *report_path.parents):
+        lane_match = re.fullmatch(
+            r"lane[-_](\d+)(?:[-_].*)?", parent.name, flags=re.IGNORECASE
+        )
+        trajectory_match = re.fullmatch(
+            r"trajectory[-_]?(\d+)(?:[-_].*)?",
+            parent.name,
+            flags=re.IGNORECASE,
+        )
+        if path_lane is None and lane_match is not None:
+            path_lane = int(lane_match.group(1))
+            path_trajectory = lane_match.group(1)
+        if path_trajectory is None and trajectory_match is not None:
+            path_trajectory = trajectory_match.group(1)
+        if path_lane is not None and path_trajectory is not None:
+            break
+    if lane is None and path_lane is not None:
+        lane = path_lane
+        identity_source = "snapshot_path"
+    if trajectory_id is None and path_trajectory is not None:
+        trajectory_id = path_trajectory
+        identity_source = "snapshot_path"
+    if trajectory_id is None and lane is not None:
+        trajectory_id = str(lane)
+        identity_source = "derived_from_lane"
+    if trajectory_id is None:
+        trajectory_id = "unidentified"
+        identity_source = "unidentified_single_trajectory_fallback"
+
+    # JSON/CSV identity values are strings except for the numeric scheduling
+    # lane.  This prevents int/string drift from splitting one trajectory.
+    trajectory_id = str(trajectory_id)
+    if lane is not None:
+        try:
+            lane = int(lane)
+        except (TypeError, ValueError):
+            lane = str(lane)
     return {
         "source_index": source_index,
         "source_path": str(report_path),
+        "run_id": None if run_id is None else str(run_id),
+        "trajectory_id": trajectory_id,
+        "lane": lane,
+        "trajectory_identity_source": identity_source,
         "checkpoint_id": str(checkpoint_id),
         "state_step": step,
         "epoch": epoch,
@@ -234,6 +290,49 @@ def _issue(
             "reason": reason,
         }
     )
+
+
+def _validate_trajectory_contexts(records: Sequence[Mapping[str, Any]]) -> None:
+    """Reject provenance layouts that could pseudo-replicate checkpoints.
+
+    A trajectory may contain many state reports, but a ``(trajectory_id,
+    state_step)`` pair is unique.  A populated lane belongs to exactly one
+    trajectory and a trajectory cannot change run ID or lane across states.
+    """
+
+    seen_states: set[Tuple[str, Any]] = set()
+    by_trajectory: Dict[str, Dict[str, set[Any]]] = {}
+    lane_to_trajectory: Dict[Any, str] = {}
+    for record in records:
+        context = record["context"]
+        trajectory_id = str(context["trajectory_id"])
+        state_step = context.get("state_step")
+        state_key = (trajectory_id, state_step)
+        if state_key in seen_states:
+            raise ValueError(
+                "duplicate state within trajectory: "
+                f"trajectory_id={trajectory_id!r}, state_step={state_step!r}"
+            )
+        seen_states.add(state_key)
+        identity = by_trajectory.setdefault(
+            trajectory_id, {"run_id": set(), "lane": set()}
+        )
+        for field in ("run_id", "lane"):
+            value = context.get(field)
+            if value is not None:
+                identity[field].add(value)
+                if len(identity[field]) > 1:
+                    raise ValueError(
+                        f"trajectory {trajectory_id!r} changes {field} across states"
+                    )
+        lane = context.get("lane")
+        if lane is not None:
+            previous = lane_to_trajectory.setdefault(lane, trajectory_id)
+            if previous != trajectory_id:
+                raise ValueError(
+                    f"lane {lane!r} maps to multiple trajectories: "
+                    f"{previous!r} and {trajectory_id!r}"
+                )
 
 
 def _unwrap_surface(value: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1621,6 +1720,367 @@ def _build_scientific_tables(
     return tables, summary
 
 
+TRAJECTORY_METRIC_GROUP_FIELDS = (
+    "objective",
+    "step_mode",
+    "comparison",
+    "reconstruction_method",
+    "method",
+    "eta_policy",
+    "prediction_method",
+    "target_metric",
+    "geometry_path",
+)
+
+
+def _build_trajectory_tables(
+    tables: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Any]]:
+    """Reduce repeated states before comparing independent trajectories.
+
+    The reduction has three deliberately explicit levels:
+
+    1. simulation repeats/candidate rows are reduced within a frozen state;
+    2. dependent states receive equal weight within each training trajectory;
+    3. only those one-row-per-trajectory values are summarized across runs.
+
+    The final summaries are descriptive.  In particular, this helper never
+    constructs a confidence interval or a p-value from four trajectories.
+    """
+
+    state_metrics: List[Dict[str, Any]] = []
+    context_fields = COMMON_FIELDS + ("trajectory_identity_source",)
+
+    def reduce_rows(
+        source_rows: Sequence[Mapping[str, Any]],
+        *,
+        family: str,
+        groups: Sequence[Tuple[str, str]],
+        metrics: Sequence[Tuple[str, str]],
+    ) -> None:
+        grouped: Dict[Tuple[Any, ...], List[Mapping[str, Any]]] = {}
+        key_fields = context_fields + tuple(source for _output, source in groups)
+        for row in source_rows:
+            key = tuple(row.get(field) for field in key_fields)
+            grouped.setdefault(key, []).append(row)
+        for key, rows in grouped.items():
+            base = dict(zip(context_fields, key[: len(context_fields)]))
+            group_values = key[len(context_fields) :]
+            base.update(
+                {
+                    output: value
+                    for (output, _source), value in zip(groups, group_values)
+                }
+            )
+            for metric_name, source_field in metrics:
+                descriptive = _descriptive(row.get(source_field) for row in rows)
+                state_metrics.append(
+                    {
+                        **base,
+                        "metric_family": family,
+                        "metric": metric_name,
+                        "state_value": descriptive["mean"],
+                        "within_state_observation_count": descriptive["count"],
+                        "within_state_median": descriptive["median"],
+                        "within_state_minimum": descriptive["minimum"],
+                        "within_state_maximum": descriptive["maximum"],
+                    }
+                )
+
+    reduce_rows(
+        tables.get("correlations", []),
+        family="correlation",
+        groups=(
+            ("objective", "objective"),
+            ("step_mode", "step_mode"),
+            ("comparison", "comparison"),
+            ("reconstruction_method", "reconstruction_method"),
+        ),
+        metrics=(("spearman_across_candidate_C", "spearman"),),
+    )
+    reduce_rows(
+        tables.get("learning_rate_errors", []),
+        family="learning_rate_prediction",
+        groups=(
+            ("objective", "objective"),
+            ("step_mode", "step_mode"),
+            ("prediction_method", "prediction_method"),
+        ),
+        metrics=(
+            ("valid_rate", "valid"),
+            ("sign_invalid_rate", "sign_invalid"),
+            ("edge_invalid_rate", "empirical_optimum_at_grid_edge"),
+            ("multiplicative_error", "multiplicative_error"),
+            ("absolute_log_ratio", "absolute_log_ratio"),
+        ),
+    )
+
+    # Prediction correlation is defined within a state across candidate C.
+    # Computing it here avoids the invalid alternative of correlating pooled
+    # checkpoint rows as if they were independent observations.
+    lr_rows = tables.get("learning_rate_errors", [])
+    lr_groups: Dict[Tuple[Any, ...], List[Mapping[str, Any]]] = {}
+    lr_key_fields = context_fields + (
+        "objective",
+        "step_mode",
+        "prediction_method",
+    )
+    for row in lr_rows:
+        lr_groups.setdefault(
+            tuple(row.get(field) for field in lr_key_fields), []
+        ).append(row)
+    for key, rows in lr_groups.items():
+        valid_pairs = [
+            (float(row["predicted_eta"]), float(row["empirical_eta"]))
+            for row in rows
+            if row.get("valid") is True
+            and _finite_number(row.get("predicted_eta")) is not None
+            and _finite_number(row.get("empirical_eta")) is not None
+            and float(row["predicted_eta"]) > 0.0
+            and float(row["empirical_eta"]) > 0.0
+        ]
+        base = dict(zip(context_fields, key[: len(context_fields)]))
+        base.update(
+            dict(
+                zip(
+                    ("objective", "step_mode", "prediction_method"),
+                    key[len(context_fields) :],
+                )
+            )
+        )
+        for metric, value in (
+            (
+                "spearman_predicted_vs_empirical_eta",
+                _spearman(
+                    [left for left, _right in valid_pairs],
+                    [right for _left, right in valid_pairs],
+                ),
+            ),
+            (
+                "pearson_log_predicted_vs_log_empirical_eta",
+                _pearson(
+                    [math.log(left) for left, _right in valid_pairs],
+                    [math.log(right) for _left, right in valid_pairs],
+                ),
+            ),
+        ):
+            state_metrics.append(
+                {
+                    **base,
+                    "metric_family": "learning_rate_prediction",
+                    "metric": metric,
+                    "state_value": value,
+                    "within_state_observation_count": len(valid_pairs),
+                    "within_state_median": None,
+                    "within_state_minimum": None,
+                    "within_state_maximum": None,
+                }
+            )
+
+    reduce_rows(
+        tables.get("moment_errors", []),
+        family="moment_error",
+        groups=(
+            ("objective", "objective"),
+            ("step_mode", "step_mode"),
+            ("reconstruction_method", "reconstruction_method"),
+            ("target_metric", "metric"),
+        ),
+        metrics=(
+            ("absolute_error", "absolute_error"),
+            ("relative_error", "relative_error"),
+        ),
+    )
+    reduce_rows(
+        tables.get("method_regrets", []),
+        family="method_regret",
+        groups=(
+            ("objective", "objective"),
+            ("step_mode", "step_mode"),
+            ("method", "method"),
+            ("eta_policy", "eta_policy"),
+        ),
+        metrics=(
+            ("one_step_loss_regret", "loss_regret"),
+            ("valid_rate", "valid"),
+        ),
+    )
+    reduce_rows(
+        tables.get("selection_accuracy", []),
+        family="selection_accuracy",
+        groups=(
+            ("objective", "objective"),
+            ("step_mode", "step_mode"),
+            ("method", "method"),
+        ),
+        metrics=tuple(
+            (metric, metric)
+            for metric in (
+                "exact_grid_equality",
+                "absolute_log_c_distance",
+                "best_eta_loss_regret",
+                "selected_c_in_epsilon_near_optimal_loss_set",
+                "top_1_overlap",
+                "top_3_overlap",
+                "top_5_overlap",
+            )
+        ),
+    )
+    reduce_rows(
+        tables.get("flip_calibration", []),
+        family="flip_calibration",
+        groups=(
+            ("objective", "objective"),
+            ("step_mode", "step_mode"),
+        ),
+        metrics=(
+            ("gaussian_absolute_calibration_error", "gaussian_absolute_calibration_error"),
+            ("gaussian_signed_calibration_error", "gaussian_calibration_error"),
+            ("cantelli_empirical_coverage_rate", "cantelli_covers_empirical"),
+        ),
+    )
+    reduce_rows(
+        tables.get("right_censoring_metrics", []),
+        family="right_censoring",
+        groups=(
+            ("objective", "objective"),
+            ("step_mode", "step_mode"),
+        ),
+        metrics=(
+            ("rho_right_censoring_rate", "rho_full_optimum_beyond_window"),
+            ("loss_right_censoring_rate", "loss_full_optimum_beyond_window"),
+            ("loss_regret_from_restriction", "loss_regret_from_restriction"),
+        ),
+    )
+    reduce_rows(
+        tables.get("quadratic_validity", []),
+        family="quadratic_validity",
+        groups=(
+            ("objective", "objective"),
+            ("step_mode", "step_mode"),
+            ("geometry_path", "geometry_path"),
+        ),
+        metrics=(
+            ("positive_curvature_fraction", "positive_curvature"),
+            ("local_quadratic_r_squared", "r_squared"),
+            ("maximum_absolute_residual", "maximum_absolute_residual"),
+        ),
+    )
+
+    trajectory_metrics: List[Dict[str, Any]] = []
+    trajectory_group_fields = (
+        "run_id",
+        "trajectory_id",
+        "lane",
+        "metric_family",
+        *TRAJECTORY_METRIC_GROUP_FIELDS,
+        "metric",
+    )
+    trajectory_groups: Dict[Tuple[Any, ...], List[Mapping[str, Any]]] = {}
+    for row in state_metrics:
+        key = tuple(row.get(field) for field in trajectory_group_fields)
+        trajectory_groups.setdefault(key, []).append(row)
+    for key, rows in trajectory_groups.items():
+        values = [row.get("state_value") for row in rows]
+        descriptive = _descriptive(values)
+        trajectory_metrics.append(
+            {
+                **dict(zip(trajectory_group_fields, key)),
+                "trajectory_value": descriptive["mean"],
+                "dependent_state_count": descriptive["count"],
+                "scheduled_state_row_count": len(rows),
+                "dependent_state_median": descriptive["median"],
+                "dependent_state_minimum": descriptive["minimum"],
+                "dependent_state_maximum": descriptive["maximum"],
+                "state_weighting": "equal_weight_per_frozen_state",
+            }
+        )
+
+    ensemble_metrics: List[Dict[str, Any]] = []
+    ensemble_group_fields = (
+        "metric_family",
+        *TRAJECTORY_METRIC_GROUP_FIELDS,
+        "metric",
+    )
+    ensemble_groups: Dict[Tuple[Any, ...], List[Mapping[str, Any]]] = {}
+    for row in trajectory_metrics:
+        key = tuple(row.get(field) for field in ensemble_group_fields)
+        ensemble_groups.setdefault(key, []).append(row)
+    for key, rows in ensemble_groups.items():
+        descriptive = _descriptive(row.get("trajectory_value") for row in rows)
+        ensemble_metrics.append(
+            {
+                **dict(zip(ensemble_group_fields, key)),
+                "independent_trajectory_count": descriptive["count"],
+                "mean_across_trajectories": descriptive["mean"],
+                "median_across_trajectories": descriptive["median"],
+                "sample_std_across_trajectories": descriptive["sample_std"],
+                "minimum_across_trajectories": descriptive["minimum"],
+                "maximum_across_trajectories": descriptive["maximum"],
+                "trajectory_values": [
+                    {
+                        "trajectory_id": row.get("trajectory_id"),
+                        "lane": row.get("lane"),
+                        "value": row.get("trajectory_value"),
+                        "dependent_state_count": row.get("dependent_state_count"),
+                    }
+                    for row in sorted(
+                        rows, key=lambda item: str(item.get("trajectory_id"))
+                    )
+                ],
+                "inferential_status": (
+                    "descriptive_only; no state-level pseudo-replication; "
+                    "no confidence interval or hypothesis test"
+                ),
+            }
+        )
+
+    states_per_trajectory: Dict[str, int] = {}
+    identity_sources: Dict[str, set[str]] = {}
+    for row in state_metrics:
+        trajectory_id = str(row.get("trajectory_id"))
+        identity_sources.setdefault(trajectory_id, set()).add(
+            str(row.get("trajectory_identity_source"))
+        )
+    state_sets: Dict[str, set[Any]] = {}
+    for row in state_metrics:
+        state_sets.setdefault(str(row.get("trajectory_id")), set()).add(
+            row.get("state_step")
+        )
+    states_per_trajectory = {
+        trajectory_id: len(states) for trajectory_id, states in state_sets.items()
+    }
+    trajectory_ids = sorted(states_per_trajectory)
+    summary = {
+        "schema_version": 1,
+        "reduction_order": [
+            "within_frozen_state_over_simulation_or_candidate_rows",
+            "equal_weight_over_dependent_states_within_trajectory",
+            "descriptive_summary_over_independent_trajectory_rows",
+        ],
+        "independent_scientific_unit": "randomized_training_trajectory",
+        "independent_trajectory_count": len(trajectory_ids),
+        "trajectory_ids": trajectory_ids,
+        "states_per_trajectory": states_per_trajectory,
+        "trajectory_identity_sources": {
+            key: sorted(values) for key, values in identity_sources.items()
+        },
+        "state_metric_row_count": len(state_metrics),
+        "trajectory_metric_row_count": len(trajectory_metrics),
+        "ensemble_metric_row_count": len(ensemble_metrics),
+        "inferential_scope": (
+            "descriptive trajectory-level variability only; with n=4 in the "
+            "full H200 design, no population confidence interval, p-value, or "
+            "independent-state claim is made"
+        ),
+    }
+    return {
+        "trajectory_state_metrics": state_metrics,
+        "trajectory_metrics": trajectory_metrics,
+        "trajectory_ensemble_metrics": ensemble_metrics,
+    }, summary
+
+
 def _csv_cell(value: Any) -> Any:
     if value is None:
         return ""
@@ -2784,6 +3244,7 @@ def analyze(
                 "sha256": _sha256_file(report_path),
             }
         )
+    _validate_trajectory_contexts(records)
 
     loss_rows = _loss_replicate_rows(records, issues)
     reconstruction_rows, reconstruction_by_source = _reconstruction_rows(records, issues)
@@ -2803,6 +3264,8 @@ def analyze(
         records, reconstruction_by_source
     )
     tables.update(scientific_tables)
+    trajectory_tables, trajectory_summary = _build_trajectory_tables(tables)
+    tables.update(trajectory_tables)
 
     old_umask = os.umask(0o077)
     staging: Optional[Path] = None
@@ -2862,6 +3325,30 @@ def analyze(
             "quadratic_validity": COMMON_FIELDS
             + ("objective", "step_mode", "geometry_path"),
             "aggregate_metrics": ("metric_family", "method", "comparison", "eta_policy", "metric"),
+            "trajectory_state_metrics": COMMON_FIELDS
+            + (
+                "metric_family",
+                *TRAJECTORY_METRIC_GROUP_FIELDS,
+                "metric",
+                "state_value",
+            ),
+            "trajectory_metrics": (
+                "run_id",
+                "trajectory_id",
+                "lane",
+                "metric_family",
+                *TRAJECTORY_METRIC_GROUP_FIELDS,
+                "metric",
+                "trajectory_value",
+                "dependent_state_count",
+            ),
+            "trajectory_ensemble_metrics": (
+                "metric_family",
+                *TRAJECTORY_METRIC_GROUP_FIELDS,
+                "metric",
+                "independent_trajectory_count",
+                "mean_across_trajectories",
+            ),
         }
         for table_name, preferred_fields in scientific_csv_fields.items():
             _write_csv(
@@ -2905,6 +3392,7 @@ def analyze(
             ],
             "table_rows": {name: len(rows) for name, rows in tables.items()},
             "scientific_metrics": scientific_summary,
+            "trajectory_analysis": trajectory_summary,
             "output_files": [
                 "loss_replicates.csv",
                 "per_c.csv",
@@ -2920,6 +3408,9 @@ def analyze(
                 "right_censoring_metrics.csv",
                 "quadratic_validity.csv",
                 "aggregate_metrics.csv",
+                "trajectory_state_metrics.csv",
+                "trajectory_metrics.csv",
+                "trajectory_ensemble_metrics.csv",
                 "analysis_summary.json",
             ]
             + [
@@ -2941,6 +3432,8 @@ def analyze(
             "interpretation_guardrails": [
                 "Missing/invalid values are skipped, never replaced with zero.",
                 "Checkpoint rows from one training trajectory are dependent descriptive states, not independent replicates.",
+                "Ensemble summaries first reduce dependent states within trajectory; only trajectory rows are independent units.",
+                "The four-trajectory H200 ensemble is reported descriptively without confidence intervals or hypothesis tests.",
                 "Exact raw-batch diagnostics and oracle losses make this output NON-PRIVATE.",
                 "A finite-K or noisy reconstruction is not labeled exact.",
             ],
