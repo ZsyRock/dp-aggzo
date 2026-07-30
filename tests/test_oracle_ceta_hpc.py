@@ -45,6 +45,9 @@ def test_a100_profile_is_one_legal_two_gpu_allocation() -> None:
         "scripts/analyze_oracle_ceta.py",
         "scripts/analyze_signed_oracle_feasibility.py",
         "analyze_signed_snapshots",
+        'ATTEMPTS_ROOT=$OUTPUT_ROOT/attempts',
+        'install -d -m 700 "$ATTEMPTS_ROOT"',
+        'ATTEMPT_ROOT=$ATTEMPTS_ROOT/${SLURM_JOB_ID:?}',
     ):
         assert token in source
     active = "\n".join(
@@ -53,6 +56,9 @@ def test_a100_profile_is_one_legal_two_gpu_allocation() -> None:
     assert "sbatch " not in active
     assert "#SBATCH --exclusive" not in source
     assert source.count("srun --exact --exclusive") == 1
+    assert source.index('install -d -m 700 "$ATTEMPTS_ROOT"') < source.index(
+        'mkdir -m 700 "$ATTEMPT_ROOT"'
+    )
 
 
 def test_runner_uses_real_signed_release_and_actual_ceta_interface() -> None:

@@ -49,7 +49,9 @@ for gpu_name in "${GPU_NAMES[@]}"; do
     fi
 done
 
-ATTEMPT_ROOT=$OUTPUT_ROOT/attempts/${SLURM_JOB_ID:?}
+ATTEMPTS_ROOT=$OUTPUT_ROOT/attempts
+install -d -m 700 "$ATTEMPTS_ROOT"
+ATTEMPT_ROOT=$ATTEMPTS_ROOT/${SLURM_JOB_ID:?}
 if ! mkdir -m 700 "$ATTEMPT_ROOT"; then
     echo "Refusing to reuse attempt directory: $ATTEMPT_ROOT" >&2
     exit 2
