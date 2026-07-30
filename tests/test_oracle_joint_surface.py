@@ -192,6 +192,43 @@ def test_joint_surface_non_antithetic_draws_and_expected_batch_reference() -> No
         ] == pytest.approx(sum(regrets) / len(regrets))
 
 
+def test_joint_surface_allows_zero_eta_as_no_update_and_grid_optimum() -> None:
+    loss_before = 5.0
+
+    def loss_callback(update, eta, _context):
+        # Every positive eta is strictly worse, while eta=0 is independent of
+        # both the clipped aggregate and its Gaussian draw.
+        return float(loss_before + eta + (eta * update).square().sum().item())
+
+    result = run_c_eta_loss_surface(
+        torch.tensor([[1.0, -0.25]], dtype=torch.float64),
+        thresholds=(0.5, 1.0),
+        learning_rates=(0.0, 0.25),
+        expected_batch_size=2,
+        noise_multiplier=0.5,
+        num_noise_repeats=4,
+        noise_seed=91,
+        loss_callback=loss_callback,
+        antithetic=True,
+        loss_before=loss_before,
+    )
+
+    report = result.report
+    assert result.learning_rates.tolist() == pytest.approx([0.0, 0.25])
+    assert report["design"]["zero_learning_rate_is_no_update_candidate"] is True
+    zero_rows = [
+        row for row in report["draw_rows"] if row["learning_rate"] == 0.0
+    ]
+    assert zero_rows
+    assert all(row["loss_after"] == pytest.approx(loss_before) for row in zero_rows)
+    assert all(row["loss_delta"] == pytest.approx(0.0) for row in zero_rows)
+    assert report["empirical_joint_optimum"]["learning_rate"] == pytest.approx(0.0)
+    assert all(
+        row["learning_rate"] == pytest.approx(0.0)
+        for row in report["empirical_eta_optimum_per_threshold"]
+    )
+
+
 @pytest.mark.parametrize(
     ("input_dtype", "expected_work_dtype"),
     (
@@ -586,8 +623,16 @@ def test_selected_pair_configuration_validation_is_explicit() -> None:
         run_selected_c_eta_pairs(named_pairs={}, **common)
     with pytest.raises(ValueError, match="two-item"):
         run_selected_c_eta_pairs(named_pairs={"bad": (1.0,)}, **common)
-    with pytest.raises(ValueError, match="strictly positive"):
-        run_selected_c_eta_pairs(named_pairs={"bad": (1.0, 0.0)}, **common)
+    zero = run_selected_c_eta_pairs(
+        named_pairs={"no_update": (1.0, 0.0)}, **common
+    ).report
+    assert zero["design"]["zero_learning_rate_is_no_update_candidate"] is True
+    assert zero["joint_best_pair"]["learning_rate"] == pytest.approx(0.0)
+    assert all(row["loss_after"] == pytest.approx(0.0) for row in zero["draw_rows"])
+    with pytest.raises(ValueError, match="positive C and non-negative eta"):
+        run_selected_c_eta_pairs(named_pairs={"bad": (1.0, -0.1)}, **common)
+    with pytest.raises(ValueError, match="positive C and non-negative eta"):
+        run_selected_c_eta_pairs(named_pairs={"bad": (0.0, 0.0)}, **common)
     with pytest.raises(ValueError, match="requires use_paired_noise"):
         run_selected_c_eta_pairs(
             named_pairs={"one": (1.0, 0.1)},

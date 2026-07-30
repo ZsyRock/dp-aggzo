@@ -1,5 +1,8 @@
 import ast
 from pathlib import Path
+from typing import Optional
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN_PATH = ROOT / "opt" / "run_dpaggzo.py"
@@ -41,6 +44,7 @@ def test_opt_arguments_expose_the_shared_dp_contract() -> None:
     assert {
         "method",
         "expected_batch_size",
+        "dp_accounting_horizon_steps",
         "accountant",
         "adjacency",
         "num_slack_bins",
@@ -80,6 +84,39 @@ def test_opt_arguments_expose_the_shared_dp_contract() -> None:
         "args.dpzero and args.dp_epsilon > 0 and args.linear_probing"
         in validation_source
     )
+    assert (
+        "resolve_dp_accounting_horizon_steps("
+        in validation_source
+    )
+
+
+def test_dp_accounting_horizon_resolution_and_validation() -> None:
+    source = _source(RUN_PATH)
+    tree = ast.parse(source, filename=str(RUN_PATH))
+    helper = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "resolve_dp_accounting_horizon_steps"
+    )
+    module = ast.Module(body=[helper], type_ignores=[])
+    ast.fix_missing_locations(module)
+    namespace = {"Optional": Optional}
+    exec(compile(module, str(RUN_PATH), "exec"), namespace)
+    resolve = namespace["resolve_dp_accounting_horizon_steps"]
+
+    assert resolve(100, None) == 100
+    assert resolve(100, 0) == 100
+    assert resolve(100, 100) == 100
+    assert resolve(100, 250) == 250
+
+    for invalid in (True, 1.5, "100"):
+        with pytest.raises(TypeError):
+            resolve(100, invalid)
+    with pytest.raises(ValueError, match="non-negative"):
+        resolve(100, -1)
+    with pytest.raises(ValueError, match="must be >="):
+        resolve(100, 99)
 
 
 def test_opt_trainer_uses_the_shared_release_and_independent_rngs() -> None:
@@ -219,3 +256,26 @@ def test_opt_launcher_separates_methods_and_preserves_outputs() -> None:
     assert "umask 077" in source
     assert "SIGNED_SLACLIP_NUM_BINS=${SIGNED_SLACLIP_NUM_BINS:-40}" in source
     assert "--signed_slaclip_enabled" in source
+
+
+def test_oracle_ceta_is_never_labelled_as_a_private_artifact() -> None:
+    source = _source(TRAINER_PATH)
+
+    assert (
+        '"clipping_threshold_and_learning_rate_selected_from_"\n'
+        '                    "unreleased_prior_batch_coefficients"'
+    ) in source
+    assert source.count(
+        "self.args.oracle_mse_training_controller\n"
+        "                    or self.args.oracle_ceta_enabled"
+    ) >= 3
+    eligibility = source[
+        source.index('"training_event_artifact_claim_eligible": (') :
+        source.index('"whole_output_artifact_dp_status"', source.index(
+            '"training_event_artifact_claim_eligible": ('
+        ))
+    ]
+    assert "not self.args.oracle_ceta_enabled" in eligibility
+    assert (
+        "NON-PRIVATE ORACLE C/ETA CONTROLLER is enabled"
+    ) in source

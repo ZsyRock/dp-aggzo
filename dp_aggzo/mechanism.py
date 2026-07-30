@@ -366,7 +366,10 @@ class DPAggZOMechanism:
         The method deliberately changes no random-generator or controller
         state.  Consequently the following :meth:`release` consumes the same
         next Gaussian draw as the fixed-threshold baseline, scaled by the
-        supplied threshold.
+        supplied threshold.  It is also permitted for a Signed-SlaClip shadow
+        release when that mechanism's private MSE controller is disabled.  In
+        that research mode the main coordinate remains the model update and
+        the signed coordinates are observed only as lag-one policy shadows.
         """
 
         value = _finite_real("non-private oracle clip threshold", threshold)
@@ -374,10 +377,16 @@ class DPAggZOMechanism:
             raise ValueError(
                 "non-private oracle clip threshold must lie within [c_min, c_max]"
             )
-        if self.method != "baseline" or self.signed_slaclip.enabled:
+        signed_shadow_release = (
+            self.method == "slaclip"
+            and self.signed_slaclip.enabled
+            and not self.signed_slaclip.controller_enabled
+        )
+        if self.method != "baseline" and not signed_shadow_release:
             raise RuntimeError(
-                "non-private oracle threshold override is restricted to the "
-                "fixed baseline mechanism"
+                "non-private oracle threshold override requires either the "
+                "fixed baseline mechanism or Signed SlaClip with its private "
+                "MSE controller disabled"
             )
         self._clip_threshold = value
         self._non_private_oracle_override_count += 1

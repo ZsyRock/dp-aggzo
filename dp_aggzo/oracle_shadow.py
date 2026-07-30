@@ -1084,6 +1084,35 @@ def _strictly_positive_grid(name: str, values: Sequence[Real]) -> Tuple[float, .
     return tuple(resolved)
 
 
+def _nonnegative_grid(name: str, values: Sequence[Real]) -> Tuple[float, ...]:
+    """Return a finite, unique grid whose values may include zero.
+
+    Clipping thresholds and finite-difference radii remain strictly positive.
+    This separate validator exists for learning rates because ``eta=0`` is the
+    required no-update candidate in an empirical one-step-loss oracle.
+    """
+
+    if isinstance(values, torch.Tensor):
+        if values.ndim != 1:
+            raise ValueError(f"{name} must be one-dimensional")
+        candidates = tuple(float(value) for value in values.detach().cpu().tolist())
+    else:
+        candidates = tuple(values)
+    if not candidates:
+        raise ValueError(f"{name} must not be empty")
+    resolved = []
+    for value in candidates:
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise TypeError(f"{name} values must be real numbers")
+        number = float(value)
+        if not math.isfinite(number) or number < 0.0:
+            raise ValueError(f"{name} values must be finite and non-negative")
+        resolved.append(number)
+    if len(set(resolved)) != len(resolved):
+        raise ValueError(f"{name} values must be unique")
+    return tuple(resolved)
+
+
 def _surface_finite_real(name: str, value: Real) -> float:
     if isinstance(value, bool) or not isinstance(value, Real):
         raise TypeError(f"{name} must be a real number")
@@ -1114,9 +1143,9 @@ def _validated_named_c_eta_pairs(
         learning_rate = _surface_finite_real(
             f"named_pairs[{name!r}].learning_rate", pair[1]
         )
-        if threshold <= 0.0 or learning_rate <= 0.0:
+        if threshold <= 0.0 or learning_rate < 0.0:
             raise ValueError(
-                f"selected pair {name!r} must have strictly positive C and eta"
+                f"selected pair {name!r} must have positive C and non-negative eta"
             )
         resolved.append((name, threshold, learning_rate))
     return tuple(resolved)
@@ -1313,9 +1342,11 @@ def run_c_eta_loss_surface(
     standard errors use the pair averages as independent Monte Carlo units.
     With ``use_paired_noise=True``, one standard normal is shared by every C.
     Otherwise every C receives a domain-separated independent stream, while a
-    fixed ``(C, draw)`` release remains shared by every eta.  Eta is the standard
-    learning rate in ``theta <- theta-eta*update*z``; it is never multiplied by
-    an additional C inside this module.  ``emulate_mechanism_dtype=True``
+    fixed ``(C, draw)`` release remains shared by every eta.  Eta is the
+    non-negative standard learning rate in
+    ``theta <- theta-eta*update*z``; ``eta=0`` is the explicit no-update
+    candidate, and eta is never multiplied by an additional C inside this
+    module.  ``emulate_mechanism_dtype=True``
     performs clip, sum, Gaussian scaling, and addition in the baseline
     mechanism's dtype rule (float64 iff the original coefficients are float64,
     otherwise float32).  Its supplied float64 CRN draws are cast to that dtype
@@ -1371,7 +1402,7 @@ def run_c_eta_loss_surface(
     context_payload = _json_safe_context(objective_context)
     callback_context = MappingProxyType(dict(context_payload))
     threshold_values = _strictly_positive_grid("thresholds", thresholds)
-    eta_values = _strictly_positive_grid("learning_rates", learning_rates)
+    eta_values = _nonnegative_grid("learning_rates", learning_rates)
     batch0 = _surface_finite_real(
         "expected_batch_size", expected_batch_size
     )
@@ -1787,6 +1818,7 @@ def run_c_eta_loss_surface(
             "learning_rate_parameterization": (
                 "standard_eta_multiplies_released_scale_without_extra_C"
             ),
+            "zero_learning_rate_is_no_update_candidate": True,
             "release_formula": (
                 "sum_i clip_C(Delta_i)/B0 + (noise_multiplier*C/B0)*zeta"
             ),
@@ -1875,6 +1907,9 @@ def run_selected_c_eta_pairs(
     :func:`run_c_eta_loss_surface`, this function never forms the Cartesian
     product of its thresholds and learning rates: each pair receives exactly
     ``num_noise_repeats`` noisy loss evaluations.
+
+    Thresholds must be positive and learning rates must be non-negative.
+    ``eta=0`` is the explicit no-update policy candidate.
 
     With ``use_paired_noise=True`` (the default), every pair uses the same
     standard-normal draw at a given draw index, scaled by its own threshold.
@@ -2295,6 +2330,7 @@ def run_selected_c_eta_pairs(
             "learning_rate_parameterization": (
                 "standard_eta_multiplies_released_scale_without_extra_C"
             ),
+            "zero_learning_rate_is_no_update_candidate": True,
             "release_formula": (
                 "sum_i clip_C(Delta_i)/B0 + (noise_multiplier*C/B0)*zeta"
             ),

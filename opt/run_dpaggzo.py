@@ -125,6 +125,10 @@ class OurArguments(TrainingArguments):
     n: int = 64
 
     expected_batch_size: Optional[float] = None
+    # Optional privacy-accounting horizon.  None/0 means the configured
+    # training max_steps; a positive override may reserve privacy budget for a
+    # longer continuation but must never be shorter than max_steps.
+    dp_accounting_horizon_steps: Optional[int] = None
     accountant: str = "rdp"
     adjacency: str = "add_remove"
     random_direction_seed: int = -1
@@ -243,7 +247,7 @@ class OurArguments(TrainingArguments):
         "0.3333333333333333,0.5,0.6666666666666666,"
         "1,1.5,2,3,4,6,8"
     )
-    signed_oracle_eta_multipliers: str = "0.0625,0.125,0.25,0.5,1,2,4,8,16"
+    signed_oracle_eta_multipliers: str = "0,0.0625,0.125,0.25,0.5,1,2,4,8,16"
     signed_oracle_num_noise_repeats: int = 32
     signed_oracle_eval_num_batches: int = 1
     # Confirmatory selected-policy pairs use a disjoint Gaussian stream and a
@@ -270,6 +274,30 @@ class OurArguments(TrainingArguments):
     # multiplier four audits C_obs=40 without adding model-loss branches.
     signed_oracle_observation_sensitivity_multipliers: str = "1,4"
 
+    # OWNER-ONLY/NON-PRIVATE causal C--eta pilot.  Raw current-batch moments
+    # select the pair installed at the *next* mechanism step.  The fixed mode
+    # keeps the live pair unchanged while producing the same raw/noiseless/
+    # noisy-Signed policy shadows for a paired control trajectory.
+    oracle_ceta_enabled: bool = False
+    oracle_ceta_mode: str = "fixed"
+    oracle_ceta_candidate_multipliers: str = (
+        "0.25,0.375,0.5,0.625,0.75,0.875,1,"
+        "1.25,1.5,2,3,4"
+    )
+    oracle_ceta_absolute_candidates: str = ""
+    oracle_ceta_num_bins: int = 40
+    oracle_ceta_c_min: float = 0.25
+    oracle_ceta_c_max: float = 40.0
+    oracle_ceta_eta_min: float = 0.0
+    oracle_ceta_eta_max: float = 1e-4
+    oracle_ceta_c_ema_rate: float = 0.5
+    oracle_ceta_eta_ema_rate: float = 0.5
+    oracle_ceta_c_max_relative_change: float = 0.25
+    oracle_ceta_eta_max_relative_change: float = 1.0
+    oracle_ceta_weak_signal_tolerance: float = 1e-12
+    oracle_ceta_visible_only_live: bool = False
+    oracle_ceta_save_raw_scales: bool = False
+
 
 def _oracle_grid_values(name: str, value: str, *, allow_empty: bool) -> tuple:
     if not isinstance(value, str):
@@ -292,6 +320,27 @@ def _signed_oracle_strict_positive_grid(name: str, value: str) -> tuple:
     """Parse a nonempty, strictly increasing positive oracle grid."""
 
     values = _oracle_grid_values(name, value, allow_empty=False)
+    if values != tuple(sorted(values)):
+        raise ValueError(f"--{name} values must be strictly increasing")
+    return values
+
+
+def _signed_oracle_nonnegative_grid(name: str, value: str) -> tuple:
+    """Parse a nonempty, strictly increasing grid that may include zero."""
+
+    if not isinstance(value, str):
+        raise TypeError(f"--{name} must be a comma-separated string")
+    tokens = [token.strip() for token in value.split(",") if token.strip()]
+    if not tokens:
+        raise ValueError(f"--{name} must not be empty")
+    try:
+        values = tuple(float(token) for token in tokens)
+    except ValueError as exc:
+        raise ValueError(f"--{name} contains a non-numeric value") from exc
+    if any(not math.isfinite(item) or item < 0.0 for item in values):
+        raise ValueError(f"--{name} values must be finite and non-negative")
+    if len(set(values)) != len(values):
+        raise ValueError(f"--{name} values must be unique")
     if values != tuple(sorted(values)):
         raise ValueError(f"--{name} values must be strictly increasing")
     return values
@@ -347,6 +396,35 @@ def _signed_oracle_fraction_values(value: str) -> tuple:
     return fractions
 
 
+def resolve_dp_accounting_horizon_steps(
+    max_steps: int, configured_horizon: Optional[int]
+) -> int:
+    """Resolve the accountant horizon without changing the training horizon.
+
+    ``None`` and zero retain the existing behavior and use ``max_steps``.
+    Positive values permit accounting for a planned continuation, but a
+    horizon shorter than the configured training run is invalid.
+    """
+
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int):
+        raise TypeError("--max_steps must be an integer")
+    if configured_horizon is None:
+        return max_steps
+    if isinstance(configured_horizon, bool) or not isinstance(
+        configured_horizon, int
+    ):
+        raise TypeError("--dp_accounting_horizon_steps must be an integer or None")
+    if configured_horizon < 0:
+        raise ValueError("--dp_accounting_horizon_steps must be non-negative")
+    if configured_horizon == 0:
+        return max_steps
+    if configured_horizon < max_steps:
+        raise ValueError(
+            "--dp_accounting_horizon_steps must be >= --max_steps when positive"
+        )
+    return configured_horizon
+
+
 def validate_dp_aggzo_args(args: OurArguments) -> None:
     """Fail fast on configurations that invalidate a paired DP experiment."""
 
@@ -354,6 +432,9 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         raise ValueError("--method must be exactly one of: baseline, slaclip")
     if args.n <= 0:
         raise ValueError("--n/num_directions must be a positive integer")
+    resolve_dp_accounting_horizon_steps(
+        args.max_steps, args.dp_accounting_horizon_steps
+    )
     if not 0 < args.dp_sample_rate <= 1:
         raise ValueError("--dp_sample_rate must be in (0, 1]")
     if not 0 < args.dp_delta < 1:
@@ -676,7 +757,7 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         "signed_oracle_loss_c_multipliers",
         args.signed_oracle_loss_c_multipliers,
     )
-    signed_oracle_eta_multipliers = _signed_oracle_strict_positive_grid(
+    signed_oracle_eta_multipliers = _signed_oracle_nonnegative_grid(
         "signed_oracle_eta_multipliers", args.signed_oracle_eta_multipliers
     )
     signed_oracle_fd_radii = _signed_oracle_strict_positive_grid(
@@ -788,6 +869,89 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         if "\x00" in args.signed_oracle_output_dir:
             raise ValueError("--signed_oracle_output_dir must not contain NUL")
 
+    oracle_ceta_multipliers = _signed_oracle_strict_positive_grid(
+        "oracle_ceta_candidate_multipliers",
+        args.oracle_ceta_candidate_multipliers,
+    )
+    _oracle_grid_values(
+        "oracle_ceta_absolute_candidates",
+        args.oracle_ceta_absolute_candidates,
+        allow_empty=True,
+    )
+    if sum(
+        math.isclose(value, 1.0, rel_tol=0.0, abs_tol=1e-12)
+        for value in oracle_ceta_multipliers
+    ) != 1:
+        raise ValueError(
+            "--oracle_ceta_candidate_multipliers must contain exactly one 1.0 anchor"
+        )
+    if args.oracle_ceta_mode not in {"fixed", "joint", "c_only"}:
+        raise ValueError("--oracle_ceta_mode must be fixed, joint, or c_only")
+    if args.oracle_ceta_num_bins <= 0:
+        raise ValueError("--oracle_ceta_num_bins must be positive")
+    if not 0.0 < args.oracle_ceta_c_min <= args.dpzero_clip_threshold:
+        raise ValueError(
+            "--oracle_ceta_c_min must be positive and no greater than C0"
+        )
+    if args.oracle_ceta_c_max < args.dpzero_clip_threshold:
+        raise ValueError("--oracle_ceta_c_max must contain C0")
+    if not 0.0 <= args.oracle_ceta_eta_min <= args.learning_rate:
+        raise ValueError(
+            "--oracle_ceta_eta_min must be non-negative and no greater than eta0"
+        )
+    if args.oracle_ceta_eta_max < args.learning_rate:
+        raise ValueError("--oracle_ceta_eta_max must contain eta0")
+    for name in ("oracle_ceta_c_ema_rate", "oracle_ceta_eta_ema_rate"):
+        value = float(getattr(args, name))
+        if not 0.0 < value <= 1.0:
+            raise ValueError(f"--{name} must lie in (0, 1]")
+    for name in (
+        "oracle_ceta_c_max_relative_change",
+        "oracle_ceta_eta_max_relative_change",
+        "oracle_ceta_weak_signal_tolerance",
+    ):
+        value = float(getattr(args, name))
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"--{name} must be finite and non-negative")
+    if args.oracle_ceta_enabled:
+        if (
+            not args.dpzero
+            or args.dp_epsilon <= 0
+            or args.trainer != "zo"
+            or args.n != 1
+            or args.max_steps <= 0
+        ):
+            raise ValueError(
+                "oracle C-eta pilot requires private-mechanism scalar DP-ZO "
+                "with positive max_steps"
+            )
+        if (
+            args.logging_mode != "diagnostic_non_private"
+            or args.privacy_rng_mode != "reproducible_non_private"
+            or args.random_direction_seed < 0
+        ):
+            raise ValueError(
+                "oracle C-eta pilot requires owner-only diagnostics and "
+                "persisted reproducible research RNG streams"
+            )
+        if (
+            args.method != "slaclip"
+            or not args.signed_slaclip_enabled
+            or args.signed_slaclip_controller_enabled
+        ):
+            raise ValueError(
+                "oracle C-eta pilot requires a real Signed-SlaClip joint release "
+                "with its legacy MSE controller disabled"
+            )
+        if args.signed_slaclip_num_bins != args.oracle_ceta_num_bins:
+            raise ValueError(
+                "Signed release and oracle C-eta shadow must use the same K"
+            )
+        if args.oracle_mse_training_controller:
+            raise ValueError(
+                "legacy MSE and oracle C-eta live controllers are mutually exclusive"
+            )
+
     if args.signed_oracle_enabled:
         if (
             not args.dpzero
@@ -823,16 +987,30 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
                 "signed oracle feasibility analysis requires a persisted "
                 "random-direction seed"
             )
-        if args.method != "baseline":
-            raise ValueError(
-                "signed oracle feasibility analysis must run the reproduced "
-                "baseline mechanism; online SlaClip is outside this study"
-            )
-        if args.signed_slaclip_enabled or args.signed_slaclip_controller_enabled:
-            raise ValueError(
-                "signed oracle feasibility analysis simulates Signed SlaClip "
-                "offline and cannot enable the production signed controller"
-            )
+        if args.oracle_ceta_enabled:
+            if (
+                args.method != "slaclip"
+                or not args.signed_slaclip_enabled
+                or args.signed_slaclip_controller_enabled
+            ):
+                raise ValueError(
+                    "C-eta snapshots require the same controller-disabled joint "
+                    "Signed release as the live pilot"
+                )
+        else:
+            if args.method != "baseline":
+                raise ValueError(
+                    "standalone signed oracle feasibility analysis must run the "
+                    "reproduced baseline mechanism"
+                )
+            if (
+                args.signed_slaclip_enabled
+                or args.signed_slaclip_controller_enabled
+            ):
+                raise ValueError(
+                    "standalone signed oracle feasibility analysis simulates "
+                    "Signed SlaClip offline"
+                )
         if args.oracle_mse_training_controller:
             raise ValueError(
                 "signed oracle feasibility analysis requires a fixed baseline C; "

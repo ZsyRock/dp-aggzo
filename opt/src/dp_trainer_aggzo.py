@@ -161,8 +161,16 @@ from opacus.accountants.utils import get_noise_multiplier
 from dp_aggzo.mechanism import DPAggZOMechanism
 from dp_aggzo.oracle_every_step import EveryStepShadowWriter
 from dp_aggzo.oracle_mse import realized_batch_oracle_step
+from dp_aggzo.oracle_ceta_controller import (
+    CetaControllerConfig,
+    OracleCetaController,
+    poisson_plugin_from_estimated_moments,
+    poisson_plugin_from_raw_scales,
+    select_ceta_policy,
+)
 from dp_aggzo.signed_oracle_feasibility import (
     apply_raw_linear_moment_operator,
+    build_raw_linear_moment_operator,
     direction_reliability,
     empirical_eta_optimized_loss_right_censoring_summary,
     noiseless_bin_empirical_b,
@@ -306,6 +314,7 @@ class OurTrainer(Trainer):
         "update_generator_state",
         "slack_generator_state",
     )
+    _ORACLE_CETA_STATE_KEY = "non_private_oracle_ceta_controller_state"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -316,6 +325,721 @@ class OurTrainer(Trainer):
         self._oracle_probe_batches_cache = None
         self._oracle_every_step_writer = None
         self._signed_oracle_probe_batches_cache = None
+        self._oracle_ceta_controller = None
+        self._oracle_ceta_step_report = None
+
+    def _current_mezo_learning_rate(self) -> float:
+        """Return the LR installed for the current mechanism step.
+
+        The ordinary path remains the Hugging Face constant/scheduled learning
+        rate.  A NON-PRIVATE C--eta oracle pilot owns an explicit lag-one
+        controller state instead; its pair for ``global_step`` is the only LR
+        allowed to reach the actual parameter update.
+        """
+
+        controller = getattr(self, "_oracle_ceta_controller", None)
+        if controller is None:
+            return float(self._get_learning_rate())
+        pair = controller.control_for_step(int(self.state.global_step))
+        value = float(pair.learning_rate)
+        if not math.isfinite(value) or value < 0.0:
+            raise RuntimeError("oracle C-eta controller produced an invalid LR")
+        return value
+
+    def _oracle_ceta_config(self) -> CetaControllerConfig:
+        """Build the owner-only coupled-controller configuration from CLI args."""
+
+        return CetaControllerConfig(
+            initial_c=float(self.args.dpzero_clip_threshold),
+            initial_eta=float(self.args.learning_rate),
+            mode=str(self.args.oracle_ceta_mode),
+            live_scope=(
+                "visible"
+                if bool(self.args.oracle_ceta_visible_only_live)
+                else "unrestricted"
+            ),
+            candidate_multipliers=self._signed_oracle_csv_floats(
+                self.args, "oracle_ceta_candidate_multipliers"
+            ),
+            absolute_candidates=self._signed_oracle_csv_floats(
+                self.args, "oracle_ceta_absolute_candidates"
+            ),
+            c_min=float(self.args.oracle_ceta_c_min),
+            c_max=float(self.args.oracle_ceta_c_max),
+            eta_min=float(self.args.oracle_ceta_eta_min),
+            eta_max=float(self.args.oracle_ceta_eta_max),
+            c_log_ema_rate=float(self.args.oracle_ceta_c_ema_rate),
+            eta_log_ema_rate=float(self.args.oracle_ceta_eta_ema_rate),
+            c_max_relative_change=float(
+                self.args.oracle_ceta_c_max_relative_change
+            ),
+            eta_max_relative_change=float(
+                self.args.oracle_ceta_eta_max_relative_change
+            ),
+            weak_signal_tolerance=float(
+                self.args.oracle_ceta_weak_signal_tolerance
+            ),
+            weak_signal_policy="freeze",
+        )
+
+    def _setup_oracle_ceta_controller(self) -> None:
+        """Create the strict lag-one oracle controller before state restoration."""
+
+        if not bool(getattr(self.args, "oracle_ceta_enabled", False)):
+            self._oracle_ceta_controller = None
+            return
+        self._oracle_ceta_controller = OracleCetaController(
+            self._oracle_ceta_config()
+        )
+
+    @staticmethod
+    def _oracle_ceta_piecewise_survival_moments(
+        candidates: torch.Tensor,
+        *,
+        bin_lower: torch.Tensor,
+        bin_upper: torch.Tensor,
+        signed_survival: torch.Tensor,
+        absolute_survival: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Integrate piecewise-constant Signed survival, including partial bins."""
+
+        values = candidates.detach().to(
+            device=bin_lower.device, dtype=bin_lower.dtype
+        )
+        if (
+            values.ndim != 1
+            or values.numel() == 0
+            or not bool(torch.isfinite(values).all().item())
+            or bool((values <= 0.0).any().item())
+        ):
+            raise ValueError("Signed candidate thresholds must be positive")
+        if values.numel() > 1 and bool(
+            (values[1:] <= values[:-1]).any().item()
+        ):
+            raise ValueError("Signed candidate thresholds must increase")
+        maximum = float(bin_upper[-1].item())
+        tolerance = 64.0 * torch.finfo(values.dtype).eps * max(1.0, maximum)
+        if bool((values > maximum + tolerance).any().item()):
+            raise ValueError("Signed release identifies only candidates C <= C_t")
+
+        widths = bin_upper - bin_lower
+        lengths = torch.clamp(
+            values.view(-1, 1) - bin_lower.view(1, -1),
+            min=0.0,
+        )
+        lengths = torch.minimum(lengths, widths.view(1, -1))
+        first = lengths @ signed_survival
+        partial_upper = torch.minimum(
+            torch.maximum(
+                values.view(-1, 1), bin_lower.view(1, -1)
+            ),
+            bin_upper.view(1, -1),
+        )
+        squared_lengths = torch.clamp(
+            partial_upper.square() - bin_lower.view(1, -1).square(),
+            min=0.0,
+        )
+        second = squared_lengths @ absolute_survival
+        return first, second, lengths
+
+    @classmethod
+    def _oracle_ceta_curves_from_signed_cdf(
+        cls,
+        reconstruction,
+        candidates: torch.Tensor,
+        *,
+        projected: bool,
+        expected_batch_size: float,
+        sampling_probability: float,
+        noise_multiplier: float,
+        denominator_tolerance: float,
+        coordinate_noise_std: Optional[float] = None,
+        analytic_debias_raw_affine_square: bool = False,
+    ):
+        """Convert a released Signed-SlaClip CDF into clipped-moment curves.
+
+        Piecewise-constant survival is integrated exactly even when C falls
+        inside a bin.  For an unprojected affine release, the optional primary
+        path subtracts the current estimator's Poisson and derived-coordinate
+        Gaussian variance from ``A_hat**2`` before adding future-batch
+        variances. Negative corrected squares are preserved and invalidated.
+        PAVA projection is nonlinear, so its square remains explicitly naive.
+        """
+
+        if projected:
+            signed_survival = reconstruction.signed_survival_imbalance
+            absolute_survival = reconstruction.s_abs
+            semantics = "signed_joint_release_projected_cdf_piecewise_survival"
+        else:
+            raw_plus = reconstruction.raw_f_plus
+            raw_minus = reconstruction.raw_f_minus
+            signed_survival = (
+                float(reconstruction.sign_imbalance_raw)
+                - raw_plus
+                + raw_minus
+            )
+            absolute_survival = (
+                float(reconstruction.total_mass) - raw_plus - raw_minus
+            )
+            semantics = "signed_joint_release_raw_affine_piecewise_survival"
+        first_moment, second_moment, lengths = (
+            cls._oracle_ceta_piecewise_survival_moments(
+                candidates,
+                bin_lower=reconstruction.bin_lower,
+                bin_upper=reconstruction.bin_upper,
+                signed_survival=signed_survival,
+                absolute_survival=absolute_survival,
+            )
+        )
+        square = None
+        square_semantics = "naive_first_moment_squared"
+        if analytic_debias_raw_affine_square:
+            if projected:
+                raise ValueError(
+                    "analytic affine debiasing is invalid after CDF projection"
+                )
+            if coordinate_noise_std is None:
+                raise ValueError(
+                    "raw-affine debiasing requires coordinate_noise_std"
+                )
+            coordinate_variance = float(coordinate_noise_std) ** 2
+            operator = build_raw_linear_moment_operator(
+                observation_threshold=float(
+                    reconstruction.bin_upper[-1].item()
+                ),
+                num_bins=int(reconstruction.bin_upper.numel()),
+                candidates=reconstruction.bin_upper,
+                coordinate_noise_variance=coordinate_variance,
+                total_mass_assumption=float(reconstruction.total_mass),
+            )
+            mean_weights = lengths @ operator.signed_survival_weights
+            derived_gaussian_variance = (
+                coordinate_variance * mean_weights.square().sum(dim=1)
+            )
+            current_poisson_variance = (
+                (1.0 - float(sampling_probability))
+                * second_moment
+                / float(expected_batch_size)
+            )
+            square = (
+                first_moment.square()
+                - current_poisson_variance
+                - derived_gaussian_variance
+            )
+            square_semantics = (
+                "analytic_raw_affine_Ahat_squared_minus_current_Poisson_"
+                "and_derived_Gaussian_variance_unclamped"
+            )
+            semantics += ":analytic_mean_square_debiased"
+        return poisson_plugin_from_estimated_moments(
+            first_moment,
+            second_moment,
+            candidates,
+            expected_batch_size=expected_batch_size,
+            sampling_probability=sampling_probability,
+            noise_multiplier=noise_multiplier,
+            semantics=semantics,
+            denominator_tolerance=denominator_tolerance,
+            first_moment_square=square,
+            first_moment_square_semantics=square_semantics,
+        )
+
+    def _oracle_ceta_signed_shadows(
+        self,
+        scales: torch.Tensor,
+        release,
+        *,
+        used_c: float,
+        used_eta: float,
+    ) -> Dict[str, Any]:
+        """Compare raw, noiseless-K, and actual noisy-Signed visible policies."""
+
+        if release.signed_cdf is None:
+            raise RuntimeError(
+                "oracle C-eta pilot requires the actual joint Signed-SlaClip release"
+            )
+        if scales.ndim != 1 or scales.numel() == 0:
+            raise ValueError("Signed C-eta shadows require non-empty scalar scales")
+        config = self._oracle_ceta_controller.config
+        batch0 = float(self.dp_mechanism.expected_batch_size)
+        probability = float(self.args.dp_sample_rate)
+        sigma = float(self.dp_mechanism.noise_multiplier)
+        tolerance = float(config.denominator_tolerance)
+        cdf = release.signed_cdf
+        candidates = cdf.bin_upper.detach().clone()
+        # Repeated float32 bin-width addition can miss the Python-double C_t
+        # by one ulp. The last boundary is semantically C_t, so bind it to the
+        # actual threshold before the selector searches for its anchor.
+        candidates[-1] = candidates.new_tensor(float(used_c))
+
+        raw_empirical_curves = poisson_plugin_from_raw_scales(
+            scales,
+            candidates,
+            expected_batch_size=batch0,
+            sampling_probability=probability,
+            noise_multiplier=sigma,
+            denominator_tolerance=tolerance,
+        )
+
+        def exact_raw_empirical(values: torch.Tensor):
+            return poisson_plugin_from_raw_scales(
+                scales,
+                values,
+                expected_batch_size=batch0,
+                sampling_probability=probability,
+                noise_multiplier=sigma,
+                denominator_tolerance=tolerance,
+            )
+
+        realized_mass_b0 = float(scales.numel()) / batch0
+
+        def raw_b0_curves(values: torch.Tensor, *, debias_square: bool):
+            exact = raw_exact_empirical_b(
+                scales,
+                values,
+                expected_batch_size=batch0,
+                noise_multiplier=sigma,
+                tolerance=tolerance,
+            )
+            first = realized_mass_b0 * exact.clipped_mean_empirical_b
+            second = (
+                realized_mass_b0
+                * exact.clipped_second_moment_empirical_b
+            )
+            mean_square = (
+                first.square() - (1.0 - probability) * second / batch0
+                if debias_square
+                else None
+            )
+            return poisson_plugin_from_estimated_moments(
+                first,
+                second,
+                exact.candidates,
+                expected_batch_size=batch0,
+                sampling_probability=probability,
+                noise_multiplier=sigma,
+                semantics=(
+                    "raw_realized_batch_sum_over_B0_population_plugin:"
+                    + (
+                        "Poisson_mean_square_debiased"
+                        if debias_square
+                        else "naive_square"
+                    )
+                ),
+                source_batch_size=int(scales.numel()),
+                denominator_tolerance=tolerance,
+                first_moment_square=mean_square,
+                first_moment_square_semantics=(
+                    "sum_over_B0_Ahat_squared_minus_current_Poisson_"
+                    "variance_unclamped"
+                    if debias_square
+                    else "naive_sum_over_B0_Ahat_squared"
+                ),
+            )
+
+        def exact_raw_b0(values: torch.Tensor):
+            return raw_b0_curves(values, debias_square=True)
+
+        def exact_raw_b0_naive(values: torch.Tensor):
+            return raw_b0_curves(values, debias_square=False)
+
+        raw_b0_curves_primary = exact_raw_b0(candidates)
+        raw_b0_naive_curves = exact_raw_b0_naive(candidates)
+        raw_mean = float(scales.detach().to(torch.float64).mean().item())
+        raw_empirical_selection = select_ceta_policy(
+            raw_empirical_curves,
+            current_c=used_c,
+            current_eta=used_eta,
+            config=config,
+            scope="visible",
+            descent_sign_reference=raw_mean,
+            moment_evaluator=exact_raw_empirical,
+        )
+        raw_b0_selection = select_ceta_policy(
+            raw_b0_curves_primary,
+            current_c=used_c,
+            current_eta=used_eta,
+            config=config,
+            scope="visible",
+            descent_sign_reference=realized_mass_b0 * raw_mean,
+            moment_evaluator=exact_raw_b0,
+        )
+        raw_b0_naive_selection = select_ceta_policy(
+            raw_b0_naive_curves,
+            current_c=used_c,
+            current_eta=used_eta,
+            config=config,
+            scope="visible",
+            descent_sign_reference=realized_mass_b0 * raw_mean,
+            moment_evaluator=exact_raw_b0_naive,
+        )
+
+        binned = noiseless_bin_empirical_b(
+            scales,
+            observation_threshold=used_c,
+            num_bins=int(self.args.oracle_ceta_num_bins),
+            candidates=candidates,
+        )
+
+        def noiseless_curves(
+            values: torch.Tensor,
+            *,
+            normalization_scale: float,
+            label: str,
+            debias_poisson_square: bool,
+        ):
+            first, second, _lengths = (
+                self._oracle_ceta_piecewise_survival_moments(
+                    values,
+                    bin_lower=binned.reconstruction.operator.bin_lower,
+                    bin_upper=binned.reconstruction.operator.bin_upper,
+                    signed_survival=(
+                        binned.reconstruction.signed_survival_imbalance
+                    ),
+                    absolute_survival=(
+                        binned.reconstruction.absolute_survival
+                    ),
+                )
+            )
+            first = normalization_scale * first
+            second = normalization_scale * second
+            mean_square = (
+                first.square()
+                - (1.0 - probability) * second / batch0
+                if debias_poisson_square
+                else None
+            )
+            return poisson_plugin_from_estimated_moments(
+                first,
+                second,
+                values,
+                expected_batch_size=batch0,
+                sampling_probability=probability,
+                noise_multiplier=sigma,
+                semantics=label,
+                source_batch_size=int(scales.numel()),
+                denominator_tolerance=tolerance,
+                first_moment_square=mean_square,
+                first_moment_square_semantics=(
+                    "sum_over_B0_Ahat_squared_minus_current_Poisson_"
+                    "variance_unclamped"
+                    if debias_poisson_square
+                    else "empirical_B_first_moment_squared"
+                ),
+            )
+
+        noiseless_empirical_curves = noiseless_curves(
+            candidates,
+            normalization_scale=1.0,
+            label="signed_noiseless_K_bin_empirical_B_piecewise_survival",
+            debias_poisson_square=False,
+        )
+        noiseless_b0_curves = noiseless_curves(
+            candidates,
+            normalization_scale=realized_mass_b0,
+            label="signed_noiseless_K_bin_sum_over_B0_piecewise_survival",
+            debias_poisson_square=True,
+        )
+        noiseless_b0_naive_curves = noiseless_curves(
+            candidates,
+            normalization_scale=realized_mass_b0,
+            label=(
+                "signed_noiseless_K_bin_sum_over_B0_"
+                "piecewise_survival:naive_square"
+            ),
+            debias_poisson_square=False,
+        )
+        noiseless_empirical_selection = select_ceta_policy(
+            noiseless_empirical_curves,
+            current_c=used_c,
+            current_eta=used_eta,
+            config=config,
+            scope="visible",
+            moment_evaluator=lambda values: noiseless_curves(
+                values,
+                normalization_scale=1.0,
+                label=(
+                    "signed_noiseless_K_bin_empirical_B_"
+                    "piecewise_survival"
+                ),
+                debias_poisson_square=False,
+            ),
+        )
+        noiseless_b0_selection = select_ceta_policy(
+            noiseless_b0_curves,
+            current_c=used_c,
+            current_eta=used_eta,
+            config=config,
+            scope="visible",
+            moment_evaluator=lambda values: noiseless_curves(
+                values,
+                normalization_scale=realized_mass_b0,
+                label=(
+                    "signed_noiseless_K_bin_sum_over_B0_"
+                    "piecewise_survival"
+                ),
+                debias_poisson_square=True,
+            ),
+        )
+        noiseless_b0_naive_selection = select_ceta_policy(
+            noiseless_b0_naive_curves,
+            current_c=used_c,
+            current_eta=used_eta,
+            config=config,
+            scope="visible",
+            moment_evaluator=lambda values: noiseless_curves(
+                values,
+                normalization_scale=realized_mass_b0,
+                label=(
+                    "signed_noiseless_K_bin_sum_over_B0_"
+                    "piecewise_survival:naive_square"
+                ),
+                debias_poisson_square=False,
+            ),
+        )
+
+        raw_affine_curves = self._oracle_ceta_curves_from_signed_cdf(
+            cdf,
+            candidates,
+            projected=False,
+            expected_batch_size=batch0,
+            sampling_probability=probability,
+            noise_multiplier=sigma,
+            denominator_tolerance=tolerance,
+            coordinate_noise_std=float(release.noise_std),
+            analytic_debias_raw_affine_square=True,
+        )
+        raw_affine_selection = select_ceta_policy(
+            raw_affine_curves,
+            current_c=used_c,
+            current_eta=used_eta,
+            config=config,
+            scope="visible",
+            moment_evaluator=lambda values: (
+                self._oracle_ceta_curves_from_signed_cdf(
+                    cdf,
+                    values,
+                    projected=False,
+                    expected_batch_size=batch0,
+                    sampling_probability=probability,
+                    noise_multiplier=sigma,
+                    denominator_tolerance=tolerance,
+                    coordinate_noise_std=float(release.noise_std),
+                    analytic_debias_raw_affine_square=True,
+                )
+            ),
+        )
+        raw_affine_naive_curves = (
+            self._oracle_ceta_curves_from_signed_cdf(
+                cdf,
+                candidates,
+                projected=False,
+                expected_batch_size=batch0,
+                sampling_probability=probability,
+                noise_multiplier=sigma,
+                denominator_tolerance=tolerance,
+            )
+        )
+        raw_affine_naive_selection = select_ceta_policy(
+            raw_affine_naive_curves,
+            current_c=used_c,
+            current_eta=used_eta,
+            config=config,
+            scope="visible",
+            moment_evaluator=lambda values: (
+                self._oracle_ceta_curves_from_signed_cdf(
+                    cdf,
+                    values,
+                    projected=False,
+                    expected_batch_size=batch0,
+                    sampling_probability=probability,
+                    noise_multiplier=sigma,
+                    denominator_tolerance=tolerance,
+                )
+            ),
+        )
+        projected_curves = self._oracle_ceta_curves_from_signed_cdf(
+            cdf,
+            candidates,
+            projected=True,
+            expected_batch_size=batch0,
+            sampling_probability=probability,
+            noise_multiplier=sigma,
+            denominator_tolerance=tolerance,
+        )
+        projected_selection = select_ceta_policy(
+            projected_curves,
+            current_c=used_c,
+            current_eta=used_eta,
+            config=config,
+            scope="visible",
+            moment_evaluator=lambda values: (
+                self._oracle_ceta_curves_from_signed_cdf(
+                    cdf,
+                    values,
+                    projected=True,
+                    expected_batch_size=batch0,
+                    sampling_probability=probability,
+                    noise_multiplier=sigma,
+                    denominator_tolerance=tolerance,
+                )
+            ),
+        )
+
+        max_extended_norm = float(
+            binned.per_example_extended_norms.max().item()
+        )
+
+        def payload(curves, selection) -> Dict[str, Any]:
+            return {
+                "curves": curves.as_log_dict(),
+                "selection": selection.as_log_dict(),
+            }
+
+        return {
+            "comparison_grid_semantics": (
+                "positive Signed-SlaClip bin boundaries; all C <= C_t"
+            ),
+            "finite_K_second_moment_semantics": (
+                "piecewise-constant survival integrated through partial bins"
+            ),
+            "normalization_comparison": (
+                "primary raw/noiseless comparators use current sum/B0, while "
+                "empirical-B variants isolate realized batch-size normalization"
+            ),
+            "raw_common_visible": payload(
+                raw_b0_curves_primary, raw_b0_selection
+            ),
+            "raw_common_visible_b0_naive_square": payload(
+                raw_b0_naive_curves, raw_b0_naive_selection
+            ),
+            "raw_common_visible_empirical_b": payload(
+                raw_empirical_curves, raw_empirical_selection
+            ),
+            "signed_noiseless_k_bin": payload(
+                noiseless_b0_curves, noiseless_b0_selection
+            ),
+            "signed_noiseless_k_bin_b0_naive_square": payload(
+                noiseless_b0_naive_curves, noiseless_b0_naive_selection
+            ),
+            "signed_noiseless_k_bin_empirical_b": payload(
+                noiseless_empirical_curves, noiseless_empirical_selection
+            ),
+            "signed_release_raw_affine": payload(
+                raw_affine_curves, raw_affine_selection
+            ),
+            "signed_release_raw_affine_naive_square": payload(
+                raw_affine_naive_curves, raw_affine_naive_selection
+            ),
+            "signed_release_projected": payload(
+                projected_curves, projected_selection
+            ),
+            "signed_release_projected_square_warning": (
+                "PAVA is nonlinear; projected A_hat squared is a naive "
+                "plug-in sensitivity analysis, not an unbiased A^2 estimate"
+            ),
+            "signed_release_cdf": cdf.as_log_dict(),
+            "max_non_private_extended_vector_norm": max_extended_norm,
+            "certified_extended_vector_norm_bound": float(used_c),
+        }
+
+    def _complete_oracle_ceta_source_step(
+        self,
+        stacked_grads: torch.Tensor,
+        release,
+        *,
+        learning_rate_used: float,
+    ) -> Optional[Dict[str, Any]]:
+        """Observe source step ``t`` and install only the pair for ``t+1``."""
+
+        controller = self._oracle_ceta_controller
+        if controller is None:
+            return None
+        if release is None:
+            raise RuntimeError("oracle C-eta control requires a Gaussian release")
+        source_step = int(self.state.global_step)
+        used = controller.control_for_step(source_step)
+        if not math.isclose(
+            float(release.threshold_used),
+            float(used.clipping_threshold),
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ):
+            raise RuntimeError("lag-one oracle C was not used by the source release")
+        if not math.isclose(
+            float(learning_rate_used),
+            float(used.learning_rate),
+            rel_tol=1e-12,
+            abs_tol=1e-18,
+        ):
+            raise RuntimeError("lag-one oracle eta was not used by the source update")
+
+        if stacked_grads.shape[1] == 0:
+            shadows = None
+            observation = controller.observe_empty(source_step)
+            scales = None
+        else:
+            if stacked_grads.shape[0] != 1:
+                raise RuntimeError("oracle C-eta pilot supports scalar DP-ZO only")
+            scales = stacked_grads[0].detach()
+            shadows = self._oracle_ceta_signed_shadows(
+                scales,
+                release,
+                used_c=float(used.clipping_threshold),
+                used_eta=float(used.learning_rate),
+            )
+            observation = controller.observe(
+                source_step,
+                scales,
+                expected_batch_size=float(
+                    self.dp_mechanism.expected_batch_size
+                ),
+                sampling_probability=float(self.args.dp_sample_rate),
+                noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+            )
+
+        target = observation.target_control
+        if str(self.args.oracle_ceta_mode) != "fixed":
+            self.dp_mechanism.set_non_private_oracle_clip_threshold(
+                float(target.clipping_threshold)
+            )
+        if not math.isclose(
+            float(self.dp_mechanism.clip_threshold),
+            float(target.clipping_threshold),
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ):
+            raise RuntimeError("oracle C for target step was not installed")
+
+        report: Dict[str, Any] = {
+            "schema_version": 1,
+            "privacy_classification": (
+                "OWNER_ONLY_NON_PRIVATE_RAW_SCALE_ORACLE_INVALIDATES_DP_CLAIM"
+            ),
+            "causal_semantics": (
+                "source_step_t_statistics_select_only_target_step_t_plus_1"
+            ),
+            "source_step": source_step,
+            "target_step": int(target.step),
+            "used_control": used.as_log_dict(),
+            "target_control": target.as_log_dict(),
+            "raw_oracle": observation.as_log_dict(),
+            "shadows": shadows,
+            "next_control_installed": {
+                "step": int(target.step),
+                "C": float(self.dp_mechanism.clip_threshold),
+                "eta": float(target.learning_rate),
+            },
+            "raw_scales_saved": bool(
+                self.args.oracle_ceta_save_raw_scales and scales is not None
+            ),
+        }
+        if bool(self.args.oracle_ceta_save_raw_scales) and scales is not None:
+            report["raw_scales"] = [
+                float(value)
+                for value in scales.detach().to(torch.float32).cpu().tolist()
+            ]
+        return report
 
     @staticmethod
     def _oracle_steps(args) -> Tuple[int, ...]:
@@ -791,7 +1515,7 @@ class OurTrainer(Trainer):
                 confirmatory_probes
             ),
             "training_clip_threshold": float(self.dp_mechanism.clip_threshold),
-            "learning_rate": float(self._get_learning_rate()),
+            "learning_rate": self._current_mezo_learning_rate(),
             "expected_batch_size": float(self.dp_mechanism.expected_batch_size),
             "noise_multiplier": float(self.dp_mechanism.noise_multiplier),
             "privacy_accountant_steps": int(self.privacy_tracker.steps),
@@ -1207,6 +1931,13 @@ class OurTrainer(Trainer):
                 if self.privacy_tracker is None
                 else copy.deepcopy(self.privacy_tracker.state_dict())
             ),
+            "oracle_ceta_controller": (
+                None
+                if getattr(self, "_oracle_ceta_controller", None) is None
+                else copy.deepcopy(
+                    self._oracle_ceta_controller.state_dict()
+                )
+            ),
         }
 
     def _signed_oracle_restore_guard_state(
@@ -1255,6 +1986,17 @@ class OurTrainer(Trainer):
                 self.privacy_tracker.load_state_dict(
                     copy.deepcopy(frozen["privacy"])
                 )
+        if (
+            getattr(self, "_oracle_ceta_controller", None) is not None
+            and frozen["oracle_ceta_controller"] is not None
+            and not self._oracle_states_equal(
+                self._oracle_ceta_controller.state_dict(),
+                frozen["oracle_ceta_controller"],
+            )
+        ):
+            self._oracle_ceta_controller.load_state_dict(
+                copy.deepcopy(frozen["oracle_ceta_controller"])
+            )
         self._oracle_restore_global_rng(frozen["global_rng"])
 
     def _signed_oracle_guard_audit(
@@ -1324,6 +2066,13 @@ class OurTrainer(Trainer):
                 frozen["privacy"] is None
                 or self._oracle_states_equal(
                     self.privacy_tracker.state_dict(), frozen["privacy"]
+                )
+            ),
+            "oracle_ceta_controller_unchanged": (
+                frozen["oracle_ceta_controller"] is None
+                or self._oracle_states_equal(
+                    self._oracle_ceta_controller.state_dict(),
+                    frozen["oracle_ceta_controller"],
                 )
             ),
             "global_rng_unchanged": self._oracle_states_equal(
@@ -1873,7 +2622,7 @@ class OurTrainer(Trainer):
         probe_policy = str(
             getattr(self.args, "oracle_mse_every_step_probe_policy", "rotating")
         )
-        learning_rate = float(self._get_learning_rate())
+        learning_rate = self._current_mezo_learning_rate()
         seed_domain = "oracle-mse-every-step-antithetic-v1"
         seed_digest = hashlib.blake2b(
             (
@@ -2155,7 +2904,7 @@ class OurTrainer(Trainer):
             "expected_batch_size": float(self.dp_mechanism.expected_batch_size),
             "noise_multiplier": float(self.dp_mechanism.noise_multiplier),
             "training_clip_threshold": float(self.dp_mechanism.clip_threshold),
-            "learning_rate": float(self._get_learning_rate()),
+            "learning_rate": self._current_mezo_learning_rate(),
             "zo_eps": float(self.args.zo_eps),
             "weight_decay": float(self.args.weight_decay),
             "model_update_dtype": "float32_coefficient_release_into_model_parameter_dtype",
@@ -2274,7 +3023,7 @@ class OurTrainer(Trainer):
                     "disjoint confirmatory segment"
                 )
             observation_threshold = float(self.dp_mechanism.clip_threshold)
-            anchor_learning_rate = float(self._get_learning_rate())
+            anchor_learning_rate = self._current_mezo_learning_rate()
             expected_batch_size = float(self.dp_mechanism.expected_batch_size)
             noise_multiplier = float(self.dp_mechanism.noise_multiplier)
             realized_batch_size = int(coefficients.shape[1])
@@ -4771,7 +5520,7 @@ class OurTrainer(Trainer):
             for _name, parameter in named_parameters
         ]
         probe_batches = self._oracle_probe_batches()
-        learning_rate = float(self._get_learning_rate())
+        learning_rate = self._current_mezo_learning_rate()
         seed_digest = hashlib.blake2b(
             f"{int(self.args.oracle_mse_seed)}:state:{state_step}".encode("utf-8"),
             digest_size=8,
@@ -5203,6 +5952,10 @@ class OurTrainer(Trainer):
 
     def _mechanism_state_for_artifact(self) -> Dict[str, Any]:
         state = dict(self.dp_mechanism.state_dict())
+        if self._oracle_ceta_controller is not None:
+            state[self._ORACLE_CETA_STATE_KEY] = (
+                self._oracle_ceta_controller.state_dict()
+            )
         if self.args.privacy_rng_mode == "system":
             for key in self._DP_GENERATOR_STATE_KEYS:
                 state.pop(key, None)
@@ -5210,6 +5963,15 @@ class OurTrainer(Trainer):
 
     def _restore_mechanism_state(self, saved_state: Dict[str, Any]) -> None:
         mechanism_state = dict(saved_state)
+        oracle_ceta_state = mechanism_state.pop(
+            self._ORACLE_CETA_STATE_KEY, None
+        )
+        if (self._oracle_ceta_controller is None) != (
+            oracle_ceta_state is None
+        ):
+            raise RuntimeError(
+                "oracle C-eta controller state does not match this invocation"
+            )
         if self.args.privacy_rng_mode == "system":
             if any(key in mechanism_state for key in self._DP_GENERATOR_STATE_KEYS):
                 raise RuntimeError(
@@ -5222,6 +5984,8 @@ class OurTrainer(Trainer):
             for key in self._DP_GENERATOR_STATE_KEYS:
                 mechanism_state[key] = fresh_state[key]
         self.dp_mechanism.load_state_dict(mechanism_state)
+        if self._oracle_ceta_controller is not None:
+            self._oracle_ceta_controller.load_state_dict(oracle_ceta_state)
 
     def _setup_private_runtime(self, total_steps: int) -> None:
         if not self.args.dpzero or self.args.dp_epsilon <= 0:
@@ -5234,10 +5998,18 @@ class OurTrainer(Trainer):
         if expected_batch_size <= 0:
             raise ValueError("The public expected batch size must be positive")
 
+        configured_horizon = int(
+            getattr(self.args, "dp_accounting_horizon_steps", 0) or total_steps
+        )
+        if configured_horizon < int(total_steps):
+            raise ValueError(
+                "dp_accounting_horizon_steps must be at least the executed "
+                "training max_steps"
+            )
         noise_multiplier = get_noise_multiplier(
             target_epsilon=self.args.dp_epsilon,
             target_delta=self.args.dp_delta,
-            steps=total_steps,
+            steps=configured_horizon,
             sample_rate=self.args.dp_sample_rate,
             accountant=self.args.accountant,
         )
@@ -5261,6 +6033,7 @@ class OurTrainer(Trainer):
             slack_generator=slack_generator,
             signed_slaclip=signed_config,
         )
+        self._setup_oracle_ceta_controller()
         self.privacy_tracker = PrivacyTracker(
             noise_multiplier=noise_multiplier,
             sample_rate=self.args.dp_sample_rate,
@@ -5291,6 +6064,11 @@ class OurTrainer(Trainer):
             "expected_batch_size": expected_batch_size,
             "noise_multiplier": float(noise_multiplier),
             "total_steps": int(total_steps),
+            "accounting_horizon_steps": configured_horizon,
+            "accounting_horizon_semantics": (
+                "noise calibrated for this many Poisson mechanism steps; "
+                "a shorter pilot executes only a prefix of that mechanism"
+            ),
             "pair_id": os.environ.get("DPAGGZO_PAIR_ID"),
             "pair_config_hash": os.environ.get("DPAGGZO_CONFIG_HASH"),
             "run_id": os.environ.get("DPAGGZO_RUN_ID"),
@@ -5334,6 +6112,39 @@ class OurTrainer(Trainer):
                 "compact_jsonl": "oracle_mse_every_step.jsonl",
                 "owner_full_jsonl": "oracle_mse_every_step_owner_full.jsonl",
                 "raw_coefficients_only_in_owner_full": True,
+            },
+            "oracle_ceta": {
+                "enabled": bool(self.args.oracle_ceta_enabled),
+                "privacy_classification": (
+                    "OWNER_ONLY_NON_PRIVATE_RAW_SCALE_ORACLE_INVALIDATES_DP_CLAIM"
+                    if self.args.oracle_ceta_enabled
+                    else "disabled"
+                ),
+                "causal_semantics": (
+                    "source_step_t_statistics_select_only_target_step_t_plus_1"
+                ),
+                "objective": (
+                    "Poisson_future_batch_local_quadratic_loss_surrogate"
+                ),
+                "Q_formula": (
+                    "A(C)^2 + (1-q)*nu(C)/B0 + "
+                    "(noise_multiplier*C/B0)^2"
+                ),
+                "controller": (
+                    None
+                    if self._oracle_ceta_controller is None
+                    else self._oracle_ceta_controller.config.state_dict()
+                ),
+                "signed_shadow_levels": [
+                    "raw_common_visible",
+                    "signed_noiseless_k_bin",
+                    "signed_release_raw_affine",
+                    "signed_release_projected",
+                ],
+                "raw_scales_saved": bool(
+                    self.args.oracle_ceta_save_raw_scales
+                ),
+                "online_signed_controller": False,
             },
         }
         if signed_config.enabled:
@@ -5396,7 +6207,10 @@ class OurTrainer(Trainer):
                 "num_bins": int(self.args.signed_oracle_num_bins),
                 "step_mode": str(self.args.signed_oracle_step_mode),
                 "accountant_invocations_per_counterfactual_branch": 0,
-                "online_controller": False,
+                "signed_mse_online_controller": False,
+                "oracle_ceta_live_controller": bool(
+                    self.args.oracle_ceta_enabled
+                ),
             }
 
         saved_state = self.dp_artifacts.load_state()
@@ -5450,22 +6264,40 @@ class OurTrainer(Trainer):
                     }
                 )
 
+        if self._oracle_ceta_controller is not None:
+            resumed_control = self._oracle_ceta_controller.control_for_step(
+                current_step
+            )
+            if not math.isclose(
+                float(self.dp_mechanism.clip_threshold),
+                float(resumed_control.clipping_threshold),
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            ):
+                raise RuntimeError(
+                    "resumed oracle C-eta controller and mechanism thresholds differ"
+                )
+
         metadata = {
             "schema_version": 2,
             "method": self.args.method,
             "method_label": (
-                "NON-PRIVATE Oracle-MSE-controlled DPZero"
-                if self.args.oracle_mse_training_controller
+                "NON-PRIVATE Oracle-Ceta-controlled SignedSlaClip+DPZero"
+                if self.args.oracle_ceta_enabled
                 else (
-                    ("DPZero" if self.args.n == 1 else "DP-AggZO")
-                    if self.args.method == "baseline"
+                    "NON-PRIVATE Oracle-MSE-controlled DPZero"
+                    if self.args.oracle_mse_training_controller
                     else (
-                        "SignedSlaClip+DPZero"
-                        if signed_config.enabled
+                        ("DPZero" if self.args.n == 1 else "DP-AggZO")
+                        if self.args.method == "baseline"
                         else (
-                            "SlaClip+DPZero"
-                            if self.args.n == 1
-                            else "SlaClip+DP-AggZO"
+                            "SignedSlaClip+DPZero"
+                            if signed_config.enabled
+                            else (
+                                "SlaClip+DPZero"
+                                if self.args.n == 1
+                                else "SlaClip+DP-AggZO"
+                            )
                         )
                     )
                 )
@@ -5490,11 +6322,15 @@ class OurTrainer(Trainer):
             "logging_mode": self.args.logging_mode,
             "model_update_mechanism_accounted": not bool(
                 self.args.oracle_mse_training_controller
+                or self.args.oracle_ceta_enabled
             ),
             "nominal_accountant_updates_recorded": True,
             "accountant_is_privacy_guarantee": not bool(
                 self.args.oracle_mse_training_controller
+                or self.args.oracle_ceta_enabled
             ),
+            "oracle_ceta_enabled": bool(self.args.oracle_ceta_enabled),
+            "oracle_ceta_mode": str(self.args.oracle_ceta_mode),
             "oracle_mse_training_controller_enabled": bool(
                 self.args.oracle_mse_training_controller
             ),
@@ -5551,34 +6387,51 @@ class OurTrainer(Trainer):
                 self.args.oracle_mse_every_step_probe_policy
             ),
             "privacy_claim_invalid_reason": (
-                "threshold_selected_from_unreleased_current_batch_coefficients"
-                if self.args.oracle_mse_training_controller
-                else None
+                (
+                    "clipping_threshold_and_learning_rate_selected_from_"
+                    "unreleased_prior_batch_coefficients"
+                )
+                if self.args.oracle_ceta_enabled
+                else (
+                    "threshold_selected_from_unreleased_current_batch_coefficients"
+                    if self.args.oracle_mse_training_controller
+                    else None
+                )
             ),
             "contains_non_private_data": (
                 self.args.logging_mode == "diagnostic_non_private"
             ),
             "training_event_artifact_claim_eligible": (
                 not self.args.oracle_mse_training_controller
+                and not self.args.oracle_ceta_enabled
                 and self.args.privacy_rng_mode == "system"
                 and self.args.logging_mode == "dp_safe"
             ),
             "whole_output_artifact_dp_status": "not_established",
             "accountant_scope": (
                 "nominal_only_not_a_privacy_guarantee"
-                if self.args.oracle_mse_training_controller
+                if (
+                    self.args.oracle_mse_training_controller
+                    or self.args.oracle_ceta_enabled
+                )
                 else "per_arm_training_update_and_slack_releases"
             ),
             "epsilon_semantics": (
                 "nominal_counter_only_non_private_oracle_controller"
-                if self.args.oracle_mse_training_controller
+                if (
+                    self.args.oracle_mse_training_controller
+                    or self.args.oracle_ceta_enabled
+                )
                 else "cumulative_per_arm_through_mechanism_step"
             ),
             "evaluation_data_assumption": "public_required_not_verified",
             "joint_pair_release_requires_composition": True,
             "training_event_artifact_status": (
                 "ineligible_data_dependent_non_private_oracle_controller"
-                if self.args.oracle_mse_training_controller
+                if (
+                    self.args.oracle_mse_training_controller
+                    or self.args.oracle_ceta_enabled
+                )
                 else (
                     "eligible_under_stated_rng_and_data_assumptions"
                     if self.args.privacy_rng_mode == "system"
@@ -5622,6 +6475,14 @@ class OurTrainer(Trainer):
                 "non-empty step selects C from exact unreleased coefficients. "
                 "The reported accountant/epsilon values are nominal diagnostics "
                 "and provide no DP guarantee for this trajectory."
+            )
+        if self.args.oracle_ceta_enabled:
+            logger.warning(
+                "NON-PRIVATE ORACLE C/ETA CONTROLLER is enabled: exact "
+                "unreleased coefficients from step t select the clipping "
+                "threshold and learning rate used at step t+1. Accountant and "
+                "epsilon values are nominal diagnostics and provide no DP "
+                "guarantee for this trajectory."
             )
         if self.args.oracle_mse_every_step_enabled:
             logger.warning(
@@ -6205,6 +7066,9 @@ class OurTrainer(Trainer):
                         train_dataloader.batch_sampler,
                     )
 
+                # Capture the pair for source step t before the strict lag-one
+                # controller is advanced to t+1.
+                learning_rate = self._current_mezo_learning_rate()
                 release = None
                 if self.args.dp_epsilon > 0:
                     if self.dp_mechanism is None or self.privacy_tracker is None:
@@ -6237,7 +7101,19 @@ class OurTrainer(Trainer):
                             int(self.state.global_step) + 1,
                             release.signed_controller_step.fallback_reason,
                         )
+                    self._oracle_ceta_step_report = (
+                        self._complete_oracle_ceta_source_step(
+                            stacked_grads,
+                            release,
+                            learning_rate_used=learning_rate,
+                        )
+                    )
                 else:
+                    if self._oracle_ceta_controller is not None:
+                        raise RuntimeError(
+                            "oracle C-eta pilot requires the configured Gaussian "
+                            "DP-ZO mechanism"
+                        )
                     if stacked_grads.shape[1] == 0:
                         noisy_mean_grad = torch.zeros(
                             self.args.n, device=self.args.device
@@ -6250,7 +7126,6 @@ class OurTrainer(Trainer):
                     steps_in_epoch <= args.gradient_accumulation_steps
                     and (step + 1) == steps_in_epoch
                 ):
-                    learning_rate = float(self._get_learning_rate())
                     for j in range(self.args.n):
                         random_seed = int(all_random_seeds[j])
                         scalar = learning_rate * noisy_mean_grad[j]
@@ -6341,12 +7216,18 @@ class OurTrainer(Trainer):
                         "model_update_mechanism_accounted": (
                             release is not None
                             and not self.args.oracle_mse_training_controller
+                            and not self.args.oracle_ceta_enabled
                         ),
                         "nominal_accountant_update_recorded": release is not None,
                         "accountant_is_privacy_guarantee": (
                             release is not None
                             and not self.args.oracle_mse_training_controller
+                            and not self.args.oracle_ceta_enabled
                         ),
+                        "oracle_ceta_enabled": bool(
+                            self.args.oracle_ceta_enabled
+                        ),
+                        "oracle_ceta_mode": str(self.args.oracle_ceta_mode),
                         "oracle_mse_training_controller_enabled": bool(
                             self.args.oracle_mse_training_controller
                         ),
@@ -6377,6 +7258,7 @@ class OurTrainer(Trainer):
                         "training_event_artifact_claim_eligible": (
                             release is not None
                             and not self.args.oracle_mse_training_controller
+                            and not self.args.oracle_ceta_enabled
                             and self.args.privacy_rng_mode == "system"
                             and self.args.logging_mode == "dp_safe"
                         ),
@@ -6386,7 +7268,12 @@ class OurTrainer(Trainer):
                         event.update(
                             {
                                 "clip_threshold_used": float(release.threshold_used),
-                                "clip_threshold_next": float(release.threshold_next),
+                                "clip_threshold_next": float(
+                                    self.dp_mechanism.clip_threshold
+                                ),
+                                "mechanism_threshold_next_before_non_private_oracle": (
+                                    float(release.threshold_next)
+                                ),
                                 "noise_std": float(release.noise_std),
                                 "noise_multiplier": float(
                                     self.dp_mechanism.noise_multiplier
@@ -6394,12 +7281,18 @@ class OurTrainer(Trainer):
                                 "epsilon": float(self.privacy_tracker.epsilon()),
                                 "epsilon_semantics": (
                                     "nominal_counter_only_non_private_oracle_controller"
-                                    if self.args.oracle_mse_training_controller
+                                    if (
+                                        self.args.oracle_mse_training_controller
+                                        or self.args.oracle_ceta_enabled
+                                    )
                                     else "cumulative_per_arm_through_mechanism_step"
                                 ),
                                 "accountant_scope": (
                                     "nominal_only_not_a_privacy_guarantee"
-                                    if self.args.oracle_mse_training_controller
+                                    if (
+                                        self.args.oracle_mse_training_controller
+                                        or self.args.oracle_ceta_enabled
+                                    )
                                     else "per_arm_training_update_and_slack_releases"
                                 ),
                                 "delta": float(self.args.dp_delta),
@@ -6424,6 +7317,17 @@ class OurTrainer(Trainer):
                     if oracle_mse_training_step is not None:
                         event["oracle_mse_training_non_private"] = (
                             oracle_mse_training_step
+                        )
+                    if self._oracle_ceta_step_report is not None:
+                        if (
+                            int(self._oracle_ceta_step_report["source_step"]) + 1
+                            != int(self.state.global_step)
+                        ):
+                            raise RuntimeError(
+                                "oracle C-eta report does not match committed step"
+                            )
+                        event["oracle_ceta_non_private"] = (
+                            self._oracle_ceta_step_report
                         )
 
                     if self.args.logging_mode == "diagnostic_non_private":
