@@ -77,6 +77,9 @@ def test_runner_uses_real_signed_release_and_actual_ceta_interface() -> None:
         "ORACLE_CETA_ENABLED=true",
         'ORACLE_CETA_MODE="$CETA_MODE"',
         "ORACLE_CETA_SAVE_RAW_SCALES=true",
+        'EVAL_STEPS="$EVAL_STEPS"',
+        "SAVE_STEPS=${ORACLE_CETA_SAVE_STEPS:-10}",
+        "SAVE_STEPS % EVAL_STEPS",
         "privacy_events.jsonl",
         "--save_on_interrupt",
     ):
@@ -101,6 +104,8 @@ def test_manifest_preregisters_horizon_surfaces_and_paired_modes(
     assert design["accounting_horizon_steps"] == 1000
     assert design["pilot_committed_steps"] == 30
     assert design["snapshot_state_steps"] == [0, 5, 10, 20, 29]
+    assert design["eval_steps"] == 10
+    assert design["save_steps"] == 10
     assert design["signed_slaclip_num_bins"] == 40
     assert design["surface_eta_multipliers"][0] == 0
     assert design["legacy_mse_controller_enabled"] is False
@@ -108,6 +113,21 @@ def test_manifest_preregisters_horizon_surfaces_and_paired_modes(
     assert seeds["fixed_dpzo"] == seeds[
         "raw_loss_surrogate_lag_one_rolling"
     ]
+
+
+def test_manifest_rejects_incompatible_save_and_eval_steps(monkeypatch) -> None:
+    module = _module()
+    for name in tuple(os.environ):
+        if name.startswith("ORACLE_CETA_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ORACLE_CETA_EVAL_STEPS", "10")
+    monkeypatch.setenv("ORACLE_CETA_SAVE_STEPS", "5")
+    try:
+        module.resolved_design()
+    except ValueError as exc:
+        assert "integer multiple" in str(exc)
+    else:
+        raise AssertionError("incompatible save/eval cadence was accepted")
 
 
 def test_submitter_snapshots_source_and_restores_manifest_environment() -> None:
@@ -125,6 +145,8 @@ def test_submitter_snapshots_source_and_restores_manifest_environment() -> None:
         "--record-submission",
         "git -C \"$DPAGGZO_REPO\" ls-files -co --exclude-standard -z",
         "chmod -R go-rwx,u-w \"$SOURCE_SNAPSHOT\"",
+        "ORACLE_CETA_EVAL_STEPS=${ORACLE_CETA_EVAL_STEPS:-10}",
+        "ORACLE_CETA_SAVE_STEPS=${ORACLE_CETA_SAVE_STEPS:-10}",
     ):
         assert token in source
 

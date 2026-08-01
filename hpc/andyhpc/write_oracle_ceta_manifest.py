@@ -168,7 +168,13 @@ def resolved_design() -> dict[str, Any]:
     snapshot_steps = _csv_steps(
         "ORACLE_CETA_SNAPSHOT_STEPS", "0,5,10,20,29", pilot_steps
     )
-    save_steps = _env_int("ORACLE_CETA_SAVE_STEPS", 5, minimum=1)
+    eval_steps = _env_int("ORACLE_CETA_EVAL_STEPS", 10, minimum=1)
+    save_steps = _env_int("ORACLE_CETA_SAVE_STEPS", 10, minimum=1)
+    if save_steps % eval_steps != 0:
+        raise ValueError(
+            "ORACLE_CETA_SAVE_STEPS must be an integer multiple of "
+            "ORACLE_CETA_EVAL_STEPS because load_best_model_at_end is enabled"
+        )
     save_total_limit = _env_int(
         "ORACLE_CETA_SAVE_TOTAL_LIMIT", 8, minimum=1
     )
@@ -234,6 +240,7 @@ def resolved_design() -> dict[str, Any]:
         "visible_only_live": _env_bool(
             "ORACLE_CETA_VISIBLE_ONLY_LIVE", False
         ),
+        "eval_steps": eval_steps,
         "save_steps": save_steps,
         "save_total_limit": save_total_limit,
         "run_optional_c_only": run_c_only,
@@ -341,6 +348,7 @@ def _resume_environment(
         "ORACLE_CETA_VISIBLE_ONLY_LIVE": int(
             bool(design["visible_only_live"])
         ),
+        "ORACLE_CETA_EVAL_STEPS": design["eval_steps"],
         "ORACLE_CETA_SAVE_STEPS": design["save_steps"],
         "ORACLE_CETA_SAVE_TOTAL_LIMIT": design["save_total_limit"],
         "ORACLE_CETA_RUN_C_ONLY": int(bool(design["run_optional_c_only"])),
