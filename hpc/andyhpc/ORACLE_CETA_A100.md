@@ -101,7 +101,8 @@ progress_status.json
 completion_status.json
 ```
 
-Normal checkpoints are saved every five committed steps, with at most eight
+Normal checkpoints are saved every ten committed steps (the same cadence as
+evaluation, as required by `load_best_model_at_end`), with at most eight
 retained per lane. A signal checkpoint also saves the exact current step.
 Raw per-example scales must never be printed to Slurm stdout/stderr; they may
 only appear in the owner-readable oracle output.
