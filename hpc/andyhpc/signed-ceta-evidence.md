@@ -69,14 +69,16 @@ Failure is preserved as a valid negative result and prevents a longer live or
 online claim.  The 40-step live gate additionally checks that the actual
 raw-affine Signed shadow reconstructs the raw common-visible **joint**
 `(C,eta)` proposal: at least 60% valid pairs, at least 60% C agreement,
-at least 60% eta-zero-pattern agreement, at least 80% defined joint-distance
-coverage, median joint log-distance at most `log(1.25)`, and mean distance at
-most `log(1.5)`.  Both-zero eta selections have zero eta distance; exactly one
+at least 60% eta-zero-pattern agreement, and defined joint distances for at
+least 60% of all available pairs. Median joint log-distance must be at most
+`log(1.25)`, and mean distance at most `log(1.5)`. Both-zero eta selections
+have zero eta distance; exactly one
 zero is an explicit disagreement with undefined log distance.  The
 corresponding noiseless K=40 comparison requires at least 75% valid pairs,
-75% eta-zero-pattern agreement, 95% defined-distance coverage, and median
-joint log-distance at most 0.05.  The live joint trajectory must also be
-non-inferior in AUC, final loss, and paired step-win rate to fixed, C-only,
+75% eta-zero-pattern agreement, defined joint distances for at least 75% of
+all available pairs, and median joint log-distance at most 0.05. The live
+joint trajectory must also be non-inferior in AUC, final loss, and paired
+step-win rate to fixed, C-only,
 and eta-component lanes. Thus a passing status cannot be produced from C
 ranking alone or by silently omitting zero-eta mismatches.
 
