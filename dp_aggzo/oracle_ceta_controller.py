@@ -39,8 +39,8 @@ import torch
 from .signed_oracle_feasibility import raw_exact_empirical_b
 
 
-_CONTROLLER_STATE_VERSION = 1
-_MODES = {"joint", "c_only", "fixed"}
+_CONTROLLER_STATE_VERSION = 2
+_MODES = {"joint", "c_only", "eta_only", "fixed"}
 _LIVE_SCOPES = {"unrestricted", "visible"}
 _WEAK_SIGNAL_POLICIES = {"freeze", "zero_eta"}
 
@@ -72,6 +72,21 @@ def _optional_nonnegative(name: str, value: Optional[Real]) -> Optional[float]:
     if value is None:
         return None
     return _nonnegative(name, value)
+
+
+def _nonnegative_integer(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer")
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return value
+
+
+def _positive_integer(name: str, value: int) -> int:
+    result = _nonnegative_integer(name, value)
+    if result == 0:
+        raise ValueError(f"{name} must be positive")
+    return result
 
 
 def _float_tuple(
@@ -116,6 +131,10 @@ class CetaControllerConfig:
     ``mode='fixed'`` still computes unrestricted and Signed-visible proposals;
     only the live pair is held at ``(initial_c, initial_eta)``.  ``c_only``
     applies the selected threshold while retaining the initial learning rate.
+    ``eta_only`` is an attribution ablation: it applies the learning-rate
+    component of the joint proposal while retaining the current clipping
+    threshold.  The relative theory does not make this an independently
+    optimal fixed-C learning rate.
     """
 
     initial_c: float
@@ -143,7 +162,14 @@ class CetaControllerConfig:
     eta_max_relative_change: Optional[float] = 0.25
     weak_signal_tolerance: float = 1e-12
     denominator_tolerance: float = 1e-15
+    # Dimensionless tolerances.  In particular, ``tie_tolerance`` is applied
+    # to J after dividing by max(|J_min|, |J_current|, tiny); it is not an
+    # absolute tolerance in the physical units of J.
     tie_tolerance: float = 1e-12
+    min_relative_improvement: float = 1e-2
+    flat_objective_tolerance: float = 1e-2
+    warmup_steps: int = 0
+    update_frequency: int = 1
     weak_signal_policy: str = "freeze"
 
     def __post_init__(self) -> None:
@@ -160,6 +186,16 @@ class CetaControllerConfig:
             "denominator_tolerance", self.denominator_tolerance
         )
         tie = _nonnegative("tie_tolerance", self.tie_tolerance)
+        min_improvement = _nonnegative(
+            "min_relative_improvement", self.min_relative_improvement
+        )
+        flat = _nonnegative(
+            "flat_objective_tolerance", self.flat_objective_tolerance
+        )
+        warmup = _nonnegative_integer("warmup_steps", self.warmup_steps)
+        frequency = _positive_integer(
+            "update_frequency", self.update_frequency
+        )
         c_relative = _optional_nonnegative(
             "c_max_relative_change", self.c_max_relative_change
         )
@@ -210,6 +246,12 @@ class CetaControllerConfig:
         object.__setattr__(self, "weak_signal_tolerance", weak)
         object.__setattr__(self, "denominator_tolerance", denominator)
         object.__setattr__(self, "tie_tolerance", tie)
+        object.__setattr__(
+            self, "min_relative_improvement", min_improvement
+        )
+        object.__setattr__(self, "flat_objective_tolerance", flat)
+        object.__setattr__(self, "warmup_steps", warmup)
+        object.__setattr__(self, "update_frequency", frequency)
 
     def state_dict(self) -> Dict[str, Any]:
         return {
@@ -230,6 +272,10 @@ class CetaControllerConfig:
             "weak_signal_tolerance": self.weak_signal_tolerance,
             "denominator_tolerance": self.denominator_tolerance,
             "tie_tolerance": self.tie_tolerance,
+            "min_relative_improvement": self.min_relative_improvement,
+            "flat_objective_tolerance": self.flat_objective_tolerance,
+            "warmup_steps": self.warmup_steps,
+            "update_frequency": self.update_frequency,
             "weak_signal_policy": self.weak_signal_policy,
         }
 
@@ -660,6 +706,26 @@ def _index_for_threshold(candidates: torch.Tensor, threshold: float) -> int:
     return int(torch.nonzero(match, as_tuple=False)[0].item())
 
 
+def _joint_log_movement(
+    candidate_c: float,
+    candidate_eta: float,
+    current_c: float,
+    current_eta: float,
+) -> float:
+    """Dimensionless trust-region distance used only for deterministic ties."""
+
+    if candidate_c <= 0.0 or current_c <= 0.0:
+        return float("inf")
+    c_distance = math.log(candidate_c / current_c)
+    if candidate_eta == current_eta == 0.0:
+        eta_distance = 0.0
+    elif candidate_eta <= 0.0 or current_eta <= 0.0:
+        return float("inf")
+    else:
+        eta_distance = math.log(candidate_eta / current_eta)
+    return math.hypot(c_distance, eta_distance)
+
+
 @dataclass(frozen=True)
 class PolicySelection:
     """One unrestricted or Signed-visible coupled-control proposal."""
@@ -683,6 +749,21 @@ class PolicySelection:
     unconstrained_eta: torch.Tensor
     stabilized_eta: torch.Tensor
     local_surrogate_j: torch.Tensor
+    normalized_regret: torch.Tensor
+    near_tie_mask: torch.Tensor
+    objective_scale: Optional[float]
+    objective_relative_range: Optional[float]
+    best_vs_second_relative_gap: Optional[float]
+    flat_objective: bool
+    relative_tie_tolerance: float
+    min_relative_improvement: float
+    flat_objective_tolerance: float
+    exact_min_index: Optional[int]
+    exact_min_c: Optional[float]
+    current_index: Optional[int]
+    relative_improvement_over_current: Optional[float]
+    deadband_applied: bool
+    selection_reason: str
     selected_index: Optional[int]
     selected_c: float
     selected_eta: float
@@ -720,6 +801,34 @@ class PolicySelection:
                 "stabilized_eta": self.stabilized_eta,
                 "local_surrogate_J": self.local_surrogate_j,
                 "surrogate_formula": "-kappa*A*eta + 0.5*Q*eta^2",
+                "objective_normalization": (
+                    "J_regret / max(abs(J_min), abs(J_current)); "
+                    "dimensionless"
+                ),
+                "normalized_regret": self.normalized_regret,
+                "near_tie_mask": self.near_tie_mask,
+                "objective_scale": self.objective_scale,
+                "objective_relative_range": self.objective_relative_range,
+                "best_vs_second_relative_gap": (
+                    self.best_vs_second_relative_gap
+                ),
+                "flat_objective": self.flat_objective,
+                "relative_tie_tolerance": self.relative_tie_tolerance,
+                "min_relative_improvement": self.min_relative_improvement,
+                "flat_objective_tolerance": (
+                    self.flat_objective_tolerance
+                ),
+                "exact_min_index": self.exact_min_index,
+                "exact_min_C": self.exact_min_c,
+                "current_index": self.current_index,
+                "relative_improvement_over_current": (
+                    self.relative_improvement_over_current
+                ),
+                "deadband_applied": self.deadband_applied,
+                "selection_reason": self.selection_reason,
+                "tie_break_policy": (
+                    "prefer_current_pair_then_minimum_joint_log_movement"
+                ),
                 "selected_index": self.selected_index,
                 "selected_C": self.selected_c,
                 "selected_eta": self.selected_eta,
@@ -753,8 +862,10 @@ def _invalid_selection(
     anchor_q: Optional[float],
     anchor_factor: Optional[float],
     kappa: Optional[float],
+    config: CetaControllerConfig,
 ) -> PolicySelection:
     nan = torch.full_like(feasible.candidates, float("nan"))
+    false = torch.zeros_like(feasible.candidates, dtype=torch.bool)
     return PolicySelection(
         scope=scope,
         valid=False,
@@ -775,6 +886,21 @@ def _invalid_selection(
         unconstrained_eta=nan,
         stabilized_eta=nan.clone(),
         local_surrogate_j=nan.clone(),
+        normalized_regret=nan.clone(),
+        near_tie_mask=false,
+        objective_scale=None,
+        objective_relative_range=None,
+        best_vs_second_relative_gap=None,
+        flat_objective=False,
+        relative_tie_tolerance=config.tie_tolerance,
+        min_relative_improvement=config.min_relative_improvement,
+        flat_objective_tolerance=config.flat_objective_tolerance,
+        exact_min_index=None,
+        exact_min_c=None,
+        current_index=None,
+        relative_improvement_over_current=None,
+        deadband_applied=False,
+        selection_reason=f"fallback:{reason}",
         selected_index=None,
         selected_c=current_c,
         selected_eta=current_eta,
@@ -827,7 +953,11 @@ def select_ceta_policy(
 
     _index_for_threshold(curves.candidates, clip)
     if scope == "visible":
-        mask = curves.candidates <= clip + config.tie_tolerance * max(1.0, clip)
+        # Policy near-tie tolerance has objective units only; it must never
+        # enlarge the Signed observation domain beyond C_t.  Permit solely
+        # dtype-level roundoff around the explicitly included anchor.
+        visibility_rtol = 64.0 * torch.finfo(curves.candidates.dtype).eps
+        mask = curves.candidates <= clip * (1.0 + visibility_rtol)
     else:
         mask = torch.ones_like(curves.candidates, dtype=torch.bool)
     requested = _subset_curves(curves, mask)
@@ -969,10 +1099,18 @@ def select_ceta_policy(
             anchor_q=anchor_q,
             anchor_factor=anchor_factor,
             kappa=None,
+            config=config,
         )
 
+    # All policy arithmetic is deliberately performed in float64.  J is
+    # commonly O(1e-10) or smaller in real runs, so carrying the model dtype
+    # into policy selection can make a numerically flat surface determine the
+    # control trajectory.
+    first64 = feasible.first_moment.to(dtype=torch.float64)
+    q64 = feasible.q_poisson_plugin.to(dtype=torch.float64)
+    factor64 = feasible.lr_factor_standard.to(dtype=torch.float64)
     kappa = eta / anchor_factor
-    unconstrained_eta = kappa * feasible.lr_factor_standard
+    unconstrained_eta = kappa * factor64
     valid = (
         feasible_sign_valid
         & torch.isfinite(unconstrained_eta)
@@ -998,12 +1136,12 @@ def select_ceta_policy(
             eta_changed.append(changed)
     stabilized_eta = torch.tensor(
         stabilized_values,
-        dtype=feasible.candidates.dtype,
+        dtype=torch.float64,
         device=feasible.candidates.device,
     )
     surrogate = (
-        -kappa * feasible.first_moment * stabilized_eta
-        + 0.5 * feasible.q_poisson_plugin * stabilized_eta.square()
+        -kappa * first64 * stabilized_eta
+        + 0.5 * q64 * stabilized_eta.square()
     )
     surrogate = torch.where(
         valid & torch.isfinite(stabilized_eta) & torch.isfinite(surrogate),
@@ -1028,14 +1166,122 @@ def select_ceta_policy(
             anchor_q=anchor_q,
             anchor_factor=anchor_factor,
             kappa=kappa,
+            config=config,
         )
 
-    minimum = float(surrogate[finite].min().item())
-    tolerance = config.tie_tolerance * max(1.0, abs(minimum))
-    near = finite & (surrogate <= minimum + tolerance)
-    selected_index = int(torch.nonzero(near, as_tuple=False)[0].item())
-    selected_c = float(feasible.candidates[selected_index].item())
-    selected_eta = float(stabilized_eta[selected_index].item())
+    finite_indices = torch.nonzero(finite, as_tuple=False).view(-1)
+    exact_min_index = int(
+        torch.argmin(
+            torch.where(
+                finite,
+                surrogate,
+                torch.full_like(surrogate, float("inf")),
+            )
+        ).item()
+    )
+    minimum = float(surrogate[exact_min_index].item())
+    maximum = float(surrogate[finite].max().item())
+    current_index = _index_for_threshold(feasible.candidates, clip)
+    current_is_finite = bool(finite[current_index].item())
+    current_absolute = (
+        abs(float(surrogate[current_index].item()))
+        if current_is_finite
+        else float(surrogate[finite].abs().max().item())
+    )
+    objective_scale = max(
+        abs(minimum),
+        current_absolute,
+        torch.finfo(torch.float64).tiny,
+    )
+    normalized_regret = torch.where(
+        finite,
+        (surrogate - minimum) / objective_scale,
+        torch.full_like(surrogate, float("nan")),
+    )
+    near = finite & (normalized_regret <= config.tie_tolerance)
+
+    relative_range = max(0.0, (maximum - minimum) / objective_scale)
+    finite_sorted = torch.sort(surrogate[finite]).values
+    if finite_sorted.numel() >= 2:
+        second_gap = max(
+            0.0,
+            float((finite_sorted[1] - finite_sorted[0]).item())
+            / objective_scale,
+        )
+        flat_objective = second_gap <= config.flat_objective_tolerance
+    else:
+        second_gap = None
+        flat_objective = False
+
+    near_indices = [
+        int(index.item())
+        for index in finite_indices
+        if bool(near[index].item())
+    ]
+    if not near_indices:
+        # This is only possible through a non-finite tolerance calculation,
+        # which validation should rule out.  Keeping the exact minimum makes
+        # the fallback deterministic and fail-safe.
+        near_indices = [exact_min_index]
+
+    current_pair_in_near = current_index in near_indices and math.isclose(
+        float(stabilized_eta[current_index].item()),
+        eta,
+        rel_tol=64.0 * torch.finfo(torch.float64).eps,
+        abs_tol=64.0 * torch.finfo(torch.float64).eps * max(1.0, eta),
+    )
+    if len(near_indices) == 1:
+        selected_index = near_indices[0]
+        selection_reason = (
+            "exact_minimum_current_pair"
+            if selected_index == current_index and current_pair_in_near
+            else "exact_minimum"
+        )
+    elif current_pair_in_near:
+        selected_index = current_index
+        selection_reason = "near_tie_current_pair"
+    else:
+        selected_index = min(
+            near_indices,
+            key=lambda index: (
+                _joint_log_movement(
+                    float(feasible.candidates[index].item()),
+                    float(stabilized_eta[index].item()),
+                    clip,
+                    eta,
+                ),
+                float(normalized_regret[index].item()),
+                index,
+            ),
+        )
+        selection_reason = "near_tie_minimum_joint_log_movement"
+
+    relative_improvement = None
+    deadband_applied = False
+    if current_is_finite:
+        current_j = float(surrogate[current_index].item())
+        relative_improvement = max(
+            0.0,
+            (current_j - minimum) / objective_scale,
+        )
+        if (
+            selected_index != current_index
+            and relative_improvement < config.min_relative_improvement
+        ):
+            selected_index = current_index
+            deadband_applied = True
+            selection_reason = "minimum_relative_improvement_deadband"
+
+    if selected_index == current_index:
+        # The deadband and near-tie policies mean "hold", not merely "select
+        # the numerically reconstructed anchor".  Preserve the exact runtime
+        # values so checkpoint/restart and equality-based regressions remain
+        # deterministic.
+        selected_c = clip
+        selected_eta = eta
+    else:
+        selected_c = float(feasible.candidates[selected_index].item())
+        selected_eta = float(stabilized_eta[selected_index].item())
     right_index = int(torch.nonzero(finite, as_tuple=False)[-1].item())
     return PolicySelection(
         scope=scope,
@@ -1057,6 +1303,21 @@ def select_ceta_policy(
         unconstrained_eta=unconstrained_eta,
         stabilized_eta=stabilized_eta,
         local_surrogate_j=surrogate,
+        normalized_regret=normalized_regret,
+        near_tie_mask=near,
+        objective_scale=objective_scale,
+        objective_relative_range=relative_range,
+        best_vs_second_relative_gap=second_gap,
+        flat_objective=flat_objective,
+        relative_tie_tolerance=config.tie_tolerance,
+        min_relative_improvement=config.min_relative_improvement,
+        flat_objective_tolerance=config.flat_objective_tolerance,
+        exact_min_index=exact_min_index,
+        exact_min_c=float(feasible.candidates[exact_min_index].item()),
+        current_index=current_index,
+        relative_improvement_over_current=relative_improvement,
+        deadband_applied=deadband_applied,
+        selection_reason=selection_reason,
         selected_index=selected_index,
         selected_c=selected_c,
         selected_eta=selected_eta,
@@ -1101,6 +1362,8 @@ class CetaObservation:
     live_selection_valid: bool
     fallback: bool
     fallback_reason: Optional[str]
+    scheduled_hold: bool
+    scheduled_hold_reason: Optional[str]
     empty_batch: bool
 
     def as_log_dict(self) -> Dict[str, Any]:
@@ -1128,6 +1391,8 @@ class CetaObservation:
             "live_selection_valid": self.live_selection_valid,
             "fallback": self.fallback,
             "fallback_reason": self.fallback_reason,
+            "scheduled_hold": self.scheduled_hold,
+            "scheduled_hold_reason": self.scheduled_hold_reason,
             "empty_batch": self.empty_batch,
         }
         safe = _json_safe(result)
@@ -1192,6 +1457,24 @@ class OracleCetaController:
         self._last_observation = observation.as_log_dict()
         return observation
 
+    def _scheduled_update_for_target(
+        self, target_step: int
+    ) -> Tuple[bool, Optional[str]]:
+        """Return whether stats at ``target_step - 1`` may update its pair.
+
+        A warm-up of ``W`` keeps optimizer steps ``0, ..., W-1`` fixed, so
+        the first eligible lag-one target is step ``W``.  Subsequent targets
+        are eligible every ``update_frequency`` steps.
+        """
+
+        if target_step < self.config.warmup_steps:
+            return False, "warmup"
+        if (
+            target_step - self.config.warmup_steps
+        ) % self.config.update_frequency != 0:
+            return False, "update_frequency"
+        return True, None
+
     def observe(
         self,
         step: int,
@@ -1236,8 +1519,7 @@ class OracleCetaController:
                 noise_multiplier=sigma,
             )
 
-        work_dtype = torch.float64 if scales.dtype == torch.float64 else torch.float32
-        work = scales.detach().to(dtype=work_dtype)
+        work = scales.detach().to(dtype=torch.float64)
         candidates = self._candidate_grid(
             used.clipping_threshold,
             dtype=work.dtype,
@@ -1284,9 +1566,14 @@ class OracleCetaController:
         live = unrestricted if self.config.live_scope == "unrestricted" else visible
         fallback = not live.valid
         fallback_reason = live.fallback_reason
+        scheduled_update, scheduled_hold_reason = (
+            self._scheduled_update_for_target(step + 1)
+        )
         if self.config.mode == "fixed":
             target_c = self.config.initial_c
             target_eta = self.config.initial_eta
+            scheduled_hold = True
+            scheduled_hold_reason = "fixed_mode"
         elif fallback:
             target_c = used.clipping_threshold
             target_eta = (
@@ -1295,13 +1582,23 @@ class OracleCetaController:
                 and self.config.eta_min == 0.0
                 else used.learning_rate
             )
+            scheduled_hold = not scheduled_update
+        elif not scheduled_update:
+            target_c = used.clipping_threshold
+            target_eta = used.learning_rate
+            scheduled_hold = True
         else:
-            target_c = live.selected_c
+            target_c = (
+                used.clipping_threshold
+                if self.config.mode == "eta_only"
+                else live.selected_c
+            )
             target_eta = (
                 self.config.initial_eta
                 if self.config.mode == "c_only"
                 else live.selected_eta
             )
+            scheduled_hold = False
         target = CetaControl(step + 1, target_c, target_eta)
         observation = CetaObservation(
             source_step=step,
@@ -1320,6 +1617,10 @@ class OracleCetaController:
             live_selection_valid=live.valid,
             fallback=fallback,
             fallback_reason=fallback_reason,
+            scheduled_hold=scheduled_hold,
+            scheduled_hold_reason=(
+                scheduled_hold_reason if scheduled_hold else None
+            ),
             empty_batch=False,
         )
         return self._advance(observation)
@@ -1335,6 +1636,13 @@ class OracleCetaController:
         sampling_probability: Optional[float],
         noise_multiplier: Optional[float],
     ) -> CetaObservation:
+        scheduled_update, scheduled_hold_reason = (
+            self._scheduled_update_for_target(step + 1)
+        )
+        scheduled_hold = not scheduled_update
+        if self.config.mode == "fixed":
+            scheduled_hold = True
+            scheduled_hold_reason = "fixed_mode"
         target_eta = (
             0.0
             if self.config.mode != "fixed"
@@ -1378,6 +1686,10 @@ class OracleCetaController:
             live_selection_valid=False,
             fallback=True,
             fallback_reason=reason,
+            scheduled_hold=scheduled_hold,
+            scheduled_hold_reason=(
+                scheduled_hold_reason if scheduled_hold else None
+            ),
             empty_batch=realized_batch_size == 0,
         )
         return self._advance(observation)
@@ -1421,9 +1733,19 @@ class OracleCetaController:
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         if not isinstance(state, Mapping):
             raise TypeError("controller state must be a mapping")
-        if state.get("version") != _CONTROLLER_STATE_VERSION:
+        saved_version = state.get("version")
+        if saved_version != _CONTROLLER_STATE_VERSION:
+            if saved_version == 1:
+                raise ValueError(
+                    "legacy oracle C-eta controller state version 1 used "
+                    "absolute-J selector semantics and cannot be resumed by "
+                    "the normalized-regret version 2 controller"
+                )
             raise ValueError("unsupported oracle C-eta controller state version")
-        if state.get("config") != self.config.state_dict():
+        saved_config = state.get("config")
+        if not isinstance(saved_config, Mapping):
+            raise ValueError("oracle C-eta controller state lacks configuration")
+        if dict(saved_config) != self.config.state_dict():
             raise ValueError("oracle C-eta controller configuration mismatch")
         next_step = state.get("next_step")
         observations = state.get("observation_count")
@@ -1456,6 +1778,11 @@ class OracleCetaController:
             raise ValueError("fixed-mode pending control differs from initial pair")
         if self.config.mode == "c_only" and current_eta != self.config.initial_eta:
             raise ValueError("C-only pending eta differs from initial_eta")
+        if (
+            self.config.mode == "eta_only"
+            and current_c != self.config.initial_c
+        ):
+            raise ValueError("eta-only pending C differs from initial_c")
         last = state.get("last_observation")
         if last is not None:
             if not isinstance(last, Mapping):

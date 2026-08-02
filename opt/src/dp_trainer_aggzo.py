@@ -379,6 +379,17 @@ class OurTrainer(Trainer):
             weak_signal_tolerance=float(
                 self.args.oracle_ceta_weak_signal_tolerance
             ),
+            tie_tolerance=float(
+                self.args.oracle_ceta_tie_tolerance
+            ),
+            min_relative_improvement=float(
+                self.args.oracle_ceta_min_relative_improvement
+            ),
+            flat_objective_tolerance=float(
+                self.args.oracle_ceta_flat_objective_tolerance
+            ),
+            warmup_steps=int(self.args.oracle_ceta_warmup_steps),
+            update_frequency=int(self.args.oracle_ceta_update_frequency),
             weak_signal_policy="freeze",
         )
 

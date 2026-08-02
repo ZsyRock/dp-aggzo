@@ -258,7 +258,10 @@ def test_two_real_signed_releases_accept_nonround_dynamic_c_anchor() -> None:
     trainer = _trainer("joint", c_log_ema_rate=0.5)
 
     first_coefficients = torch.tensor(
-        [[3.0, 1.0, -0.5]], dtype=torch.float32
+        # This fixture has a scale-meaningful (>1% normalized-J) improvement
+        # away from the current pair.  The historical fixture moved only
+        # because the old absolute near-tie bug preferred the smallest C.
+        [[10.0, 10.0, -1.0]], dtype=torch.float32
     )
     first_release = trainer.dp_mechanism.release(first_coefficients)
     first_report = trainer._complete_oracle_ceta_source_step(
@@ -269,7 +272,7 @@ def test_two_real_signed_releases_accept_nonround_dynamic_c_anchor() -> None:
     step_one = trainer._oracle_ceta_controller.control_for_step(1)
 
     assert step_one.clipping_threshold != pytest.approx(2.0)
-    assert step_one.clipping_threshold == pytest.approx(2.0**0.5, rel=1e-6)
+    assert step_one.clipping_threshold == pytest.approx(8.0**0.5, rel=1e-6)
     # The lag-one controller installs the stabilized, non-bin-aligned C before
     # the next real joint Signed release.
     assert trainer.dp_mechanism.clip_threshold == pytest.approx(

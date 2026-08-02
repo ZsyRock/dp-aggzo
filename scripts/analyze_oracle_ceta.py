@@ -2,7 +2,10 @@
 """Audit paired NON-PRIVATE oracle C--eta trajectories.
 
 The analyzer consumes the append-only mechanism ledgers produced by the
-``fixed``, ``joint``, and optional ``c_only`` oracle lanes.  It intentionally
+``fixed``, ``joint``, and optional ``c_only``/``eta_only`` oracle lanes.  The
+eta-only mode is a component-attribution ablation: it holds C while applying
+the eta component of the joint proposal; it is not a separately derived
+fixed-C optimum.  The analyzer intentionally
 fails on an incomplete or ambiguous schema: a missing per-step loss or
 selection must not be silently turned into zero or dropped from a denominator.
 
@@ -1084,6 +1087,16 @@ def load_lane(run: Path, *, lane: str, expected_mode: str) -> list[StepRecord]:
                     f"{source}:line {record.line_number} changed eta in the "
                     "C-only lane"
                 )
+    elif expected_mode == "eta_only":
+        initial_c = records[0].used.c
+        for record in records:
+            if not _close(record.used.c, initial_c) or not _close(
+                record.target.c, initial_c
+            ):
+                raise SchemaError(
+                    f"{source}:line {record.line_number} changed C in the "
+                    "eta-component lane"
+                )
     return records
 
 
@@ -1217,6 +1230,13 @@ def _selection_summary(
 def _selection_comparison(
     records: Sequence[StepRecord], candidate: str, reference: str
 ) -> Dict[str, Any]:
+    def eta_agrees(left: Selection, right: Selection) -> bool:
+        left_zero = left.selected_eta == 0.0
+        right_zero = right.selected_eta == 0.0
+        if left_zero or right_zero:
+            return left_zero and right_zero
+        return _close(left.selected_eta, right.selected_eta)
+
     available: list[tuple[Selection, Selection]] = []
     valid: list[tuple[Selection, Selection]] = []
     for record in records:
@@ -1236,24 +1256,36 @@ def _selection_comparison(
         for left, right in valid
         if left.selected_eta > 0.0 and right.selected_eta > 0.0
     ]
+    eta_both_zero = [
+        (left, right)
+        for left, right in valid
+        if left.selected_eta == 0.0 and right.selected_eta == 0.0
+    ]
+    eta_exactly_one_zero = [
+        (left, right)
+        for left, right in valid
+        if (left.selected_eta == 0.0) != (right.selected_eta == 0.0)
+    ]
+    eta_distance_defined = eta_positive + eta_both_zero
     eta_log = [
         abs(math.log(left.selected_eta / right.selected_eta))
         for left, right in eta_positive
-    ]
+    ] + [0.0] * len(eta_both_zero)
     joint_log = [
         math.hypot(
             math.log(left.selected_c / right.selected_c),
             math.log(left.selected_eta / right.selected_eta),
         )
         for left, right in eta_positive
+    ] + [
+        abs(math.log(left.selected_c / right.selected_c))
+        for left, right in eta_both_zero
     ]
     c_matches = sum(_close(left.selected_c, right.selected_c) for left, right in valid)
-    eta_matches = sum(
-        _close(left.selected_eta, right.selected_eta) for left, right in valid
-    )
+    eta_matches = sum(eta_agrees(left, right) for left, right in valid)
     joint_matches = sum(
         _close(left.selected_c, right.selected_c)
-        and _close(left.selected_eta, right.selected_eta)
+        and eta_agrees(left, right)
         for left, right in valid
     )
     return {
@@ -1266,20 +1298,41 @@ def _selection_comparison(
         "C_selection_agreement_rate": _rate(c_matches, len(valid)),
         "eta_selection_agreement_count": eta_matches,
         "eta_selection_agreement_rate": _rate(eta_matches, len(valid)),
+        "eta_zero_pattern_agreement_count": len(eta_distance_defined),
+        "eta_zero_pattern_agreement_rate": _rate(
+            len(eta_distance_defined), len(valid)
+        ),
         "joint_selection_agreement_count": joint_matches,
         "joint_selection_agreement_rate": _rate(joint_matches, len(valid)),
         "mean_absolute_log_C_ratio": _mean(c_log),
         "median_absolute_log_C_ratio": _median(c_log),
+        "eta_both_zero_pair_count": len(eta_both_zero),
+        "eta_exactly_one_zero_pair_count": len(eta_exactly_one_zero),
         "eta_positive_pair_count": len(eta_positive),
-        "eta_log_distance_undefined_zero_count": len(valid) - len(eta_positive),
+        "eta_log_distance_defined_pair_count": len(eta_distance_defined),
+        "eta_log_distance_defined_pair_rate": _rate(
+            len(eta_distance_defined), len(valid)
+        ),
+        "eta_log_distance_undefined_zero_count": len(eta_exactly_one_zero),
+        "joint_log_distance_defined_pair_count": len(eta_distance_defined),
+        "joint_log_distance_defined_pair_rate": _rate(
+            len(eta_distance_defined), len(valid)
+        ),
+        "joint_log_distance_defined_available_pair_rate": _rate(
+            len(eta_distance_defined), len(available)
+        ),
         "mean_absolute_log_eta_ratio": _mean(eta_log),
         "median_absolute_log_eta_ratio": _median(eta_log),
         "mean_joint_log_euclidean_distance": _mean(joint_log),
         "median_joint_log_euclidean_distance": _median(joint_log),
         "log_distance_definition": (
             "absolute natural-log ratio per coordinate; joint is Euclidean "
-            "distance in (log C, log eta); eta=0 pairs are explicitly excluded "
-            "from eta/joint log distances"
+            "distance in (log C, log eta); when both eta values are zero the "
+            "eta distance is defined as zero and joint distance is the log-C "
+            "distance; when exactly one eta is zero, eta/joint distance is "
+            "undefined and the pair is explicitly counted as a zero-pattern "
+            "disagreement. Exact eta agreement is descriptive; continuous "
+            "positive eta fidelity is assessed by log distance"
         ),
     }
 
@@ -1461,6 +1514,7 @@ def analyze_runs(
     adaptive_run: Path,
     *,
     c_only_run: Optional[Path] = None,
+    eta_only_run: Optional[Path] = None,
 ) -> tuple[Dict[str, Any], Dict[str, Sequence[StepRecord]]]:
     lanes: Dict[str, Sequence[StepRecord]] = {
         "fixed": load_lane(fixed_run, lane="fixed", expected_mode="fixed"),
@@ -1471,6 +1525,10 @@ def analyze_runs(
     if c_only_run is not None:
         lanes["c_only"] = load_lane(
             c_only_run, lane="c_only", expected_mode="c_only"
+        )
+    if eta_only_run is not None:
+        lanes["eta_only"] = load_lane(
+            eta_only_run, lane="eta_only", expected_mode="eta_only"
         )
     reference_steps = [record.source_step for record in lanes["fixed"]]
     reference_horizon = lanes["fixed"][0].max_steps
@@ -1489,13 +1547,14 @@ def analyze_runs(
         raise SchemaError(
             "fixed and adaptive lanes do not share the same initial (C, eta)"
         )
-    if "c_only" in lanes and (
-        not _close(lanes["fixed"][0].used.c, lanes["c_only"][0].used.c)
-        or not _close(lanes["fixed"][0].used.eta, lanes["c_only"][0].used.eta)
-    ):
-        raise SchemaError(
-            "fixed and C-only lanes do not share the same initial (C, eta)"
-        )
+    for lane in ("c_only", "eta_only"):
+        if lane in lanes and (
+            not _close(lanes["fixed"][0].used.c, lanes[lane][0].used.c)
+            or not _close(lanes["fixed"][0].used.eta, lanes[lane][0].used.eta)
+        ):
+            raise SchemaError(
+                f"fixed and {lane} lanes do not share the same initial (C, eta)"
+            )
 
     paired = {
         "adaptive_vs_fixed": _paired_loss_comparison(
@@ -1517,6 +1576,19 @@ def analyze_runs(
             lanes["c_only"],
             candidate_name="adaptive",
             reference_name="c_only",
+        )
+    if "eta_only" in lanes:
+        paired["eta_only_vs_fixed"] = _paired_loss_comparison(
+            lanes["eta_only"],
+            lanes["fixed"],
+            candidate_name="eta_only",
+            reference_name="fixed",
+        )
+        paired["adaptive_vs_eta_only"] = _paired_loss_comparison(
+            lanes["adaptive"],
+            lanes["eta_only"],
+            candidate_name="adaptive",
+            reference_name="eta_only",
         )
     summary = {
         "schema_version": 1,
@@ -1843,6 +1915,13 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         help="optional C-only arm root, model_output directory, or event JSONL",
     )
+    parser.add_argument(
+        "--eta-only-run",
+        type=Path,
+        help=(
+            "optional eta-component arm root, model_output directory, or event JSONL"
+        ),
+    )
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument(
         "--plots",
@@ -1858,6 +1937,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.fixed_run,
         args.adaptive_run,
         c_only_run=args.c_only_run,
+        eta_only_run=args.eta_only_run,
     )
     summary_path = write_analysis(
         summary, lanes, args.output_dir, plots=bool(args.plots)

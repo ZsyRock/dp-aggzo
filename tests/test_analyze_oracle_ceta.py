@@ -3,6 +3,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -188,6 +189,8 @@ def _events(
         controls = [(10.0, 2.0), (8.0, 3.0), (6.0, 4.0), (5.0, 5.0)]
     elif mode == "c_only":
         controls = [(10.0, 2.0), (8.0, 2.0), (7.0, 2.0), (6.0, 2.0)]
+    elif mode == "eta_only":
+        controls = [(10.0, 2.0), (10.0, 3.0), (10.0, 4.0), (10.0, 5.0)]
     else:
         raise AssertionError(mode)
     result = []
@@ -299,6 +302,67 @@ def test_analyzer_reports_loss_auc_signed_distance_and_fallbacks(
     )
 
 
+def test_selection_distance_treats_zero_eta_as_a_discrete_choice() -> None:
+    module = _module()
+
+    def selection(c: float, eta: float):
+        return module.Selection(
+            selected_c=c,
+            selected_eta=eta,
+            valid=True,
+            fallback_reason=None,
+            selected_at_right_boundary=False,
+            c_at_lower_bound=False,
+            c_at_upper_bound=False,
+            eta_at_lower_bound=eta == 0.0,
+            eta_at_upper_bound=False,
+        )
+
+    records = [
+        SimpleNamespace(
+            selections={
+                "candidate": selection(20.0, 0.0),
+                "reference": selection(10.0, 0.0),
+            }
+        ),
+        SimpleNamespace(
+            selections={
+                "candidate": selection(10.0, 0.0),
+                # This is within the generic absolute tolerance of zero, but
+                # eta=0 is a distinct no-update action and must disagree.
+                "reference": selection(10.0, 1e-16),
+            }
+        ),
+        SimpleNamespace(
+            selections={
+                "candidate": selection(10.0, 2e-6),
+                "reference": selection(10.0, 2e-6),
+            }
+        ),
+    ]
+
+    comparison = module._selection_comparison(
+        records, "candidate", "reference"
+    )
+
+    assert comparison["eta_both_zero_pair_count"] == 1
+    assert comparison["eta_exactly_one_zero_pair_count"] == 1
+    assert comparison["eta_positive_pair_count"] == 1
+    assert comparison["eta_log_distance_defined_pair_count"] == 2
+    assert comparison["joint_log_distance_defined_pair_rate"] == pytest.approx(
+        2.0 / 3.0
+    )
+    assert comparison["eta_selection_agreement_rate"] == pytest.approx(2.0 / 3.0)
+    assert comparison["eta_zero_pattern_agreement_rate"] == pytest.approx(
+        2.0 / 3.0
+    )
+    assert comparison["joint_selection_agreement_rate"] == pytest.approx(1.0 / 3.0)
+    assert comparison["mean_absolute_log_eta_ratio"] == 0.0
+    assert comparison["mean_joint_log_euclidean_distance"] == pytest.approx(
+        math.log(2.0) / 2.0
+    )
+
+
 def test_current_estimator_contract_metadata_is_verified(tmp_path: Path) -> None:
     module = _module()
     fixed = tmp_path / "fixed"
@@ -341,22 +405,38 @@ def test_current_estimator_contract_metadata_is_verified(tmp_path: Path) -> None
     )
 
 
-def test_optional_c_only_lane_is_audited(tmp_path: Path) -> None:
+def test_optional_component_ablation_lanes_are_audited(tmp_path: Path) -> None:
     module = _module()
     fixed = tmp_path / "fixed"
     adaptive = tmp_path / "adaptive"
     c_only = tmp_path / "c-only"
+    eta_only = tmp_path / "eta-only"
     _write_lane(fixed, _events("fixed", [5.0, 4.0, 3.0]))
     _write_lane(adaptive, _events("joint", [4.5, 3.5, 2.5]))
     _write_lane(c_only, _events("c_only", [4.8, 3.8, 2.8]))
+    _write_lane(eta_only, _events("eta_only", [4.7, 3.7, 2.7]))
 
-    summary, _ = module.analyze_runs(fixed, adaptive, c_only_run=c_only)
+    summary, _ = module.analyze_runs(
+        fixed,
+        adaptive,
+        c_only_run=c_only,
+        eta_only_run=eta_only,
+    )
 
-    assert set(summary["lanes"]) == {"fixed", "adaptive", "c_only"}
+    assert set(summary["lanes"]) == {
+        "fixed",
+        "adaptive",
+        "c_only",
+        "eta_only",
+    }
     assert "c_only_vs_fixed" in summary["paired_loss_comparisons"]
     assert "adaptive_vs_c_only" in summary["paired_loss_comparisons"]
     assert summary["lanes"]["c_only"]["controls"]["used_eta_min"] == 2.0
     assert summary["lanes"]["c_only"]["controls"]["used_eta_max"] == 2.0
+    assert "eta_only_vs_fixed" in summary["paired_loss_comparisons"]
+    assert "adaptive_vs_eta_only" in summary["paired_loss_comparisons"]
+    assert summary["lanes"]["eta_only"]["controls"]["used_C_min"] == 10.0
+    assert summary["lanes"]["eta_only"]["controls"]["used_C_max"] == 10.0
 
 
 @pytest.mark.parametrize(

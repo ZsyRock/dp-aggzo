@@ -295,6 +295,14 @@ class OurArguments(TrainingArguments):
     oracle_ceta_c_max_relative_change: float = 0.25
     oracle_ceta_eta_max_relative_change: float = 1.0
     oracle_ceta_weak_signal_tolerance: float = 1e-12
+    # Scale-free policy hardening.  The objective itself is commonly only
+    # O(1e-13)--O(1e-10), so these values must never be interpreted as an
+    # absolute tolerance in J units.
+    oracle_ceta_tie_tolerance: float = 1e-12
+    oracle_ceta_min_relative_improvement: float = 1e-2
+    oracle_ceta_flat_objective_tolerance: float = 1e-2
+    oracle_ceta_warmup_steps: int = 0
+    oracle_ceta_update_frequency: int = 1
     oracle_ceta_visible_only_live: bool = False
     oracle_ceta_save_raw_scales: bool = False
 
@@ -885,8 +893,15 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         raise ValueError(
             "--oracle_ceta_candidate_multipliers must contain exactly one 1.0 anchor"
         )
-    if args.oracle_ceta_mode not in {"fixed", "joint", "c_only"}:
-        raise ValueError("--oracle_ceta_mode must be fixed, joint, or c_only")
+    if args.oracle_ceta_mode not in {
+        "fixed",
+        "joint",
+        "c_only",
+        "eta_only",
+    }:
+        raise ValueError(
+            "--oracle_ceta_mode must be fixed, joint, c_only, or eta_only"
+        )
     if args.oracle_ceta_num_bins <= 0:
         raise ValueError("--oracle_ceta_num_bins must be positive")
     if not 0.0 < args.oracle_ceta_c_min <= args.dpzero_clip_threshold:
@@ -909,10 +924,24 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         "oracle_ceta_c_max_relative_change",
         "oracle_ceta_eta_max_relative_change",
         "oracle_ceta_weak_signal_tolerance",
+        "oracle_ceta_tie_tolerance",
+        "oracle_ceta_min_relative_improvement",
+        "oracle_ceta_flat_objective_tolerance",
     ):
         value = float(getattr(args, name))
         if not math.isfinite(value) or value < 0.0:
             raise ValueError(f"--{name} must be finite and non-negative")
+    for name in (
+        "oracle_ceta_tie_tolerance",
+        "oracle_ceta_min_relative_improvement",
+        "oracle_ceta_flat_objective_tolerance",
+    ):
+        if float(getattr(args, name)) > 1.0:
+            raise ValueError(f"--{name} must not exceed one")
+    if args.oracle_ceta_warmup_steps < 0:
+        raise ValueError("--oracle_ceta_warmup_steps must be non-negative")
+    if args.oracle_ceta_update_frequency <= 0:
+        raise ValueError("--oracle_ceta_update_frequency must be positive")
     if args.oracle_ceta_enabled:
         if (
             not args.dpzero

@@ -20,6 +20,9 @@ def _unconstrained_config(
     mode: str = "joint",
     live_scope: str = "unrestricted",
     eta_max: float = 10.0,
+    min_relative_improvement: float = 1e-2,
+    warmup_steps: int = 0,
+    update_frequency: int = 1,
 ) -> CetaControllerConfig:
     return CetaControllerConfig(
         initial_c=initial_c,
@@ -35,7 +38,42 @@ def _unconstrained_config(
         eta_log_ema_rate=1.0,
         c_max_relative_change=None,
         eta_max_relative_change=None,
+        min_relative_improvement=min_relative_improvement,
+        warmup_steps=warmup_steps,
+        update_frequency=update_frequency,
     )
+
+
+def _step_zero_scale_curves(scale: float = 1.0):
+    """Controlled curves at the O(1e-10) J scale seen in pilot step zero."""
+
+    candidates = torch.tensor(
+        [8.66025447845459, 10.0], dtype=torch.float64
+    )
+    current_j = -9.711685615386933e-11
+    smaller_c_j = -9.6693188136312e-11
+    eta = 2e-6
+    q_value = -2.0 * current_j / eta**2
+    kappa = eta * q_value
+    smaller_c_first = (
+        (-2.0 * smaller_c_j * q_value) / kappa**2
+    ) ** 0.5
+    first = scale * torch.tensor(
+        [smaller_c_first, 1.0], dtype=torch.float64
+    )
+    q_scaled = scale**2 * q_value
+    # B0=1 and q=.5 imply Q=A^2 + .5*nu when sigma=0.
+    second = 2.0 * (q_scaled - first.square())
+    curves = poisson_plugin_from_estimated_moments(
+        first,
+        second,
+        candidates,
+        expected_batch_size=1.0,
+        sampling_probability=0.5,
+        noise_multiplier=0.0,
+        semantics="pilot_step_zero_magnitude_regression",
+    )
+    return curves
 
 
 def test_poisson_plugin_formula_preserves_invalid_noisy_moments() -> None:
@@ -152,6 +190,177 @@ def test_raw_poisson_plugin_uses_realized_batch_means_and_public_b0() -> None:
     assert result.source_batch_size == scales.numel()
 
 
+def test_pilot_step_zero_magnitude_does_not_turn_absolute_noise_into_tie() -> None:
+    curves = _step_zero_scale_curves()
+    config = CetaControllerConfig(
+        initial_c=10.0,
+        initial_eta=2e-6,
+        candidate_multipliers=(0.866025447845459, 1.0),
+        c_min=0.25,
+        c_max=40.0,
+        eta_max=1e-4,
+        c_max_relative_change=None,
+        eta_max_relative_change=None,
+        tie_tolerance=1e-12,
+        min_relative_improvement=0.0,
+    )
+    selection = select_ceta_policy(
+        curves,
+        current_c=10.0,
+        current_eta=2e-6,
+        config=config,
+        scope="visible",
+        descent_sign_reference=1.0,
+    )
+
+    assert selection.valid
+    assert selection.local_surrogate_j.dtype == torch.float64
+    assert selection.local_surrogate_j[1].item() == pytest.approx(
+        -9.711685615386933e-11
+    )
+    # The old max(1, |J|) rule treated this 4.2e-13 difference as a tie and
+    # deterministically chose the smaller C.  Its dimensionless regret is
+    # about 4.36e-3, so it is not a 1e-12 relative tie.
+    assert (
+        selection.local_surrogate_j[0] - selection.local_surrogate_j[1]
+    ).item() < 1e-12
+    assert selection.normalized_regret[0].item() > 4e-3
+    assert selection.near_tie_mask.tolist() == [False, True]
+    assert selection.exact_min_c == pytest.approx(10.0)
+    assert selection.selected_c == pytest.approx(10.0)
+    assert selection.selection_reason == "exact_minimum_current_pair"
+
+
+def test_relative_ties_are_scale_invariant_and_prefer_current_pair() -> None:
+    base = _step_zero_scale_curves()
+    # Make the smaller threshold only 5e-4 better in dimensionless J units.
+    q_value = base.q_poisson_plugin[1].item()
+    first = torch.tensor([(1.0005) ** 0.5, 1.0], dtype=torch.float64)
+    second = 2.0 * (q_value - first.square())
+
+    selected = []
+    for scale in (1e-4, 1.0, 1e4):
+        curves = poisson_plugin_from_estimated_moments(
+            scale * first,
+            scale**2 * second,
+            base.candidates,
+            expected_batch_size=1.0,
+            sampling_probability=0.5,
+            noise_multiplier=0.0,
+            semantics="scale_invariance_regression",
+        )
+        config = CetaControllerConfig(
+            initial_c=10.0,
+            initial_eta=2e-6,
+            candidate_multipliers=(0.866025447845459, 1.0),
+            c_max_relative_change=None,
+            eta_max_relative_change=None,
+            tie_tolerance=1e-3,
+            min_relative_improvement=0.0,
+            flat_objective_tolerance=1e-3,
+        )
+        selection = select_ceta_policy(
+            curves,
+            current_c=10.0,
+            current_eta=2e-6,
+            config=config,
+            scope="visible",
+            descent_sign_reference=scale,
+        )
+        selected.append(selection.selected_c)
+        assert selection.near_tie_mask.tolist() == [True, True]
+        assert selection.selection_reason == "near_tie_current_pair"
+        assert selection.flat_objective
+
+    assert selected == pytest.approx([10.0, 10.0, 10.0])
+
+
+def test_minimum_relative_improvement_deadband_holds_current_pair() -> None:
+    base = _step_zero_scale_curves()
+    q_value = base.q_poisson_plugin[1].item()
+    first = torch.tensor([(1.005) ** 0.5, 1.0], dtype=torch.float64)
+    second = 2.0 * (q_value - first.square())
+    curves = poisson_plugin_from_estimated_moments(
+        first,
+        second,
+        base.candidates,
+        expected_batch_size=1.0,
+        sampling_probability=0.5,
+        noise_multiplier=0.0,
+        semantics="deadband_regression",
+    )
+    config = CetaControllerConfig(
+        initial_c=10.0,
+        initial_eta=2e-6,
+        candidate_multipliers=(0.866025447845459, 1.0),
+        c_max_relative_change=None,
+        eta_max_relative_change=None,
+        tie_tolerance=1e-12,
+        min_relative_improvement=1e-2,
+    )
+    selection = select_ceta_policy(
+        curves,
+        current_c=10.0,
+        current_eta=2e-6,
+        config=config,
+        scope="visible",
+        descent_sign_reference=1.0,
+    )
+
+    assert selection.exact_min_c == pytest.approx(8.66025447845459)
+    assert selection.relative_improvement_over_current == pytest.approx(
+        0.005 / 1.005
+    )
+    assert selection.deadband_applied
+    assert selection.selection_reason == "minimum_relative_improvement_deadband"
+    assert selection.selected_c == pytest.approx(10.0)
+    assert selection.selected_eta == pytest.approx(2e-6)
+
+
+def test_noncurrent_relative_tie_uses_minimum_joint_log_movement() -> None:
+    candidates = torch.tensor([0.5, 1.0, 2.0], dtype=torch.float64)
+    q_value = 10.0
+    first = torch.tensor(
+        [2.0**0.5, (2.0 * (1.0 - 5e-4)) ** 0.5, 1.0],
+        dtype=torch.float64,
+    )
+    second = 2.0 * (q_value - first.square())
+    curves = poisson_plugin_from_estimated_moments(
+        first,
+        second,
+        candidates,
+        expected_batch_size=1.0,
+        sampling_probability=0.5,
+        noise_multiplier=0.0,
+        semantics="minimum_log_movement_tie_regression",
+    )
+    config = CetaControllerConfig(
+        initial_c=2.0,
+        initial_eta=0.1,
+        candidate_multipliers=(0.25, 0.5, 1.0),
+        c_max_relative_change=None,
+        eta_max_relative_change=None,
+        eta_max=10.0,
+        tie_tolerance=1e-3,
+        min_relative_improvement=0.0,
+    )
+    selection = select_ceta_policy(
+        curves,
+        current_c=2.0,
+        current_eta=0.1,
+        config=config,
+        scope="visible",
+        descent_sign_reference=1.0,
+    )
+
+    assert selection.exact_min_c == pytest.approx(0.5)
+    assert selection.near_tie_mask.tolist() == [True, True, False]
+    assert selection.selection_reason == (
+        "near_tie_minimum_joint_log_movement"
+    )
+    assert selection.selected_c == pytest.approx(1.0)
+
+
 def test_bound_aware_selector_reselects_by_j_not_unconstrained_rho() -> None:
     # Unconstrained rho prefers C=.5.  Its eta*=1.818... is then capped at
     # .1, at which point the actual feasible quadratic surrogate prefers C=1.
@@ -217,6 +426,45 @@ def test_unrestricted_and_signed_visible_scopes_are_distinct() -> None:
     assert unrestricted.selected_c == pytest.approx(2.0)
     assert visible.selected_c == pytest.approx(1.0)
     assert max(visible.requested_curves.candidates.tolist()) <= 1.0
+
+
+def test_objective_tie_tolerance_never_expands_signed_visible_domain() -> None:
+    candidates = torch.tensor([1.0, 1.0005], dtype=torch.float64)
+    curves = poisson_plugin_from_estimated_moments(
+        torch.tensor([0.1, 1.0], dtype=torch.float64),
+        torch.tensor([10.0, 1.0], dtype=torch.float64),
+        candidates,
+        expected_batch_size=1.0,
+        sampling_probability=0.5,
+        noise_multiplier=0.0,
+        semantics="visibility_is_not_policy_tolerance",
+    )
+    config = CetaControllerConfig(
+        initial_c=1.0,
+        initial_eta=0.1,
+        candidate_multipliers=(1.0, 1.0005),
+        c_min=0.5,
+        c_max=2.0,
+        eta_max=10.0,
+        c_log_ema_rate=1.0,
+        eta_log_ema_rate=1.0,
+        c_max_relative_change=None,
+        eta_max_relative_change=None,
+        tie_tolerance=0.1,
+        min_relative_improvement=0.0,
+    )
+
+    visible = select_ceta_policy(
+        curves,
+        current_c=1.0,
+        current_eta=0.1,
+        config=config,
+        scope="visible",
+        descent_sign_reference=0.1,
+    )
+
+    assert visible.requested_curves.candidates.tolist() == [1.0]
+    assert visible.selected_c == pytest.approx(1.0)
 
 
 def test_sign_gate_rejects_candidate_opposite_to_raw_descent_direction() -> None:
@@ -289,7 +537,7 @@ def test_empty_poisson_batch_holds_pair_and_keeps_runtime_context() -> None:
     json.dumps(observation.as_log_dict(), allow_nan=False)
 
 
-@pytest.mark.parametrize("mode", ["fixed", "c_only"])
+@pytest.mark.parametrize("mode", ["fixed", "c_only", "eta_only"])
 def test_ablation_modes_still_compute_both_shadow_proposals(mode: str) -> None:
     controller = OracleCetaController(
         _unconstrained_config(initial_c=2.0, initial_eta=0.1, mode=mode)
@@ -306,9 +554,81 @@ def test_ablation_modes_still_compute_both_shadow_proposals(mode: str) -> None:
     assert observation.visible is not None
     assert observation.unrestricted.valid
     assert observation.visible.valid
-    assert observation.target_control.learning_rate == pytest.approx(0.1)
+    if mode != "eta_only":
+        assert observation.target_control.learning_rate == pytest.approx(0.1)
     if mode == "fixed":
         assert observation.target_control.clipping_threshold == pytest.approx(2.0)
+    if mode == "eta_only":
+        assert observation.target_control.clipping_threshold == pytest.approx(2.0)
+
+
+def test_eta_only_applies_joint_eta_proposal_but_holds_c() -> None:
+    controller = OracleCetaController(
+        _unconstrained_config(
+            initial_c=2.0,
+            initial_eta=0.1,
+            mode="eta_only",
+            min_relative_improvement=0.0,
+        )
+    )
+    observation = controller.observe(
+        0,
+        torch.tensor([0.1, 0.2, 10.0], dtype=torch.float64),
+        expected_batch_size=3.0,
+        sampling_probability=0.5,
+        noise_multiplier=0.7,
+    )
+
+    assert observation.unrestricted is not None
+    assert observation.unrestricted.selected_c == pytest.approx(1.0)
+    assert observation.unrestricted.selected_eta != pytest.approx(0.1)
+    assert observation.target_control.clipping_threshold == pytest.approx(2.0)
+    assert observation.target_control.learning_rate == pytest.approx(
+        observation.unrestricted.selected_eta
+    )
+
+
+def test_warmup_and_update_frequency_compute_shadow_but_schedule_holds() -> None:
+    controller = OracleCetaController(
+        _unconstrained_config(
+            initial_c=2.0,
+            initial_eta=0.1,
+            min_relative_improvement=0.0,
+            warmup_steps=5,
+            update_frequency=5,
+        )
+    )
+    scales = torch.tensor([0.1, 0.2, 10.0], dtype=torch.float64)
+    kwargs = {
+        "expected_batch_size": 3.0,
+        "sampling_probability": 0.5,
+        "noise_multiplier": 0.7,
+    }
+
+    observations = [
+        controller.observe(step, scales, **kwargs) for step in range(5)
+    ]
+    for observation in observations[:4]:
+        assert observation.unrestricted is not None
+        assert observation.unrestricted.valid
+        assert observation.scheduled_hold
+        assert observation.scheduled_hold_reason == "warmup"
+        assert observation.target_control.clipping_threshold == pytest.approx(2.0)
+        assert observation.target_control.learning_rate == pytest.approx(0.1)
+
+    first_update = observations[4]
+    assert not first_update.scheduled_hold
+    assert first_update.scheduled_hold_reason is None
+    assert first_update.target_control.clipping_threshold != pytest.approx(2.0)
+
+    frequency_hold = controller.observe(5, scales, **kwargs)
+    assert frequency_hold.scheduled_hold
+    assert frequency_hold.scheduled_hold_reason == "update_frequency"
+    assert frequency_hold.target_control == frequency_hold.used_control.__class__(
+        step=6,
+        clipping_threshold=frequency_hold.used_control.clipping_threshold,
+        learning_rate=frequency_hold.used_control.learning_rate,
+    )
 
 
 def test_weak_anchor_falls_back_without_selecting_arbitrary_threshold() -> None:
@@ -342,6 +662,7 @@ def test_state_dict_resume_is_exact_and_rejects_mismatched_config() -> None:
     )
     saved = first.state_dict()
     json.dumps(saved, allow_nan=False)
+    assert saved["version"] == 2
 
     resumed = OracleCetaController(config)
     resumed.load_state_dict(saved)
@@ -367,3 +688,32 @@ def test_state_dict_resume_is_exact_and_rejects_mismatched_config() -> None:
     corrupted["pending_control"]["step"] = 99
     with pytest.raises(ValueError, match="pending control"):
         OracleCetaController(config).load_state_dict(corrupted)
+
+    legacy = copy.deepcopy(saved)
+    legacy["version"] = 1
+    for field in (
+        "min_relative_improvement",
+        "flat_objective_tolerance",
+        "warmup_steps",
+        "update_frequency",
+    ):
+        legacy["config"].pop(field)
+    with pytest.raises(ValueError, match="legacy.*version 1"):
+        OracleCetaController(config).load_state_dict(legacy)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("warmup_steps", -1, "warmup_steps"),
+        ("warmup_steps", 1.5, "warmup_steps"),
+        ("update_frequency", 0, "update_frequency"),
+        ("update_frequency", True, "update_frequency"),
+        ("min_relative_improvement", -0.1, "min_relative_improvement"),
+        ("flat_objective_tolerance", -0.1, "flat_objective_tolerance"),
+    ],
+)
+def test_hardening_configuration_is_validated(field, value, error) -> None:
+    kwargs = {"initial_c": 1.0, "initial_eta": 0.1, field: value}
+    with pytest.raises((TypeError, ValueError), match=error):
+        CetaControllerConfig(**kwargs)
