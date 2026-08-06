@@ -111,7 +111,7 @@ def resolved_execution(output_root: Path) -> dict[str, Any]:
     if concurrency not in {1, 2, 4}:
         raise ValueError("SIGNED_CETA_EVIDENCE_GPU_COUNT must be 1, 2, or 4")
     cpus_per_task = _env_int(
-        "SIGNED_CETA_EVIDENCE_CPUS_PER_TASK", 8, minimum=1
+        "SIGNED_CETA_EVIDENCE_CPUS_PER_TASK", 6, minimum=1
     )
     memory_per_task_mib = _env_int(
         "SIGNED_CETA_EVIDENCE_MEMORY_PER_TASK_MIB", 96000, minimum=1

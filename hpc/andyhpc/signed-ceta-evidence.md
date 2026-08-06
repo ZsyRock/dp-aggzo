@@ -10,7 +10,7 @@ counterfactual losses.
 ## One allocation
 
 The launcher submits exactly one non-array Slurm job to `l40`. The default job
-requests one non-exclusive node, two L40 GPUs, 16 CPU cores, 192000 MB memory,
+requests one non-exclusive node, two L40 GPUs, 12 CPU cores, 192000 MB memory,
 and a queue-compatible 48-hour walltime. Four single-GPU lanes run in two waves
 inside that allocation with `srun`; the scripts never call `sbatch` from a
 compute node.  The smaller, non-exclusive allocation was selected because a
