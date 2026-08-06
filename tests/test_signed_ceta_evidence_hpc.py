@@ -37,7 +37,7 @@ def test_single_allocation_uses_two_l40_workers_without_nested_jobs() -> None:
         "#SBATCH --nodes=1",
         "#SBATCH --ntasks=2",
         "#SBATCH --gres=gpu:l40:2",
-        "#SBATCH --cpus-per-task=10",
+        "#SBATCH --cpus-per-task=8",
         "#SBATCH --mem=192000M",
         "#SBATCH --time=2-12:00:00",
         "#SBATCH --signal=B:USR1@21600",
@@ -158,7 +158,7 @@ def test_manifest_preregisters_factorial_design_and_no_online_claim(
     assert execution["gpus"] == 2
     assert execution["lane_concurrency"] == 2
     assert execution["waves_per_four_lane_stage"] == 2
-    assert execution["cpus"] == 20
+    assert execution["cpus"] == 16
     assert execution["memory"] == "192000M"
     assert execution["time_limit"] == "2-12:00:00"
     assert execution["job_exclusive"] is False

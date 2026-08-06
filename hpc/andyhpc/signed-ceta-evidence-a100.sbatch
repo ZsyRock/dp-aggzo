@@ -4,7 +4,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=2
 #SBATCH --gres=gpu:l40:2
-#SBATCH --cpus-per-task=10
+#SBATCH --cpus-per-task=8
 #SBATCH --mem=192000M
 #SBATCH --time=2-12:00:00
 #SBATCH --signal=B:USR1@21600
@@ -28,7 +28,7 @@ RUNNER=$SITE/signed-ceta-evidence-run-lane.sh
 module purge
 # shellcheck source=env.sh
 source "$SITE/env.sh"
-export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-10}
+export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-8}
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1
 export PYTHONDONTWRITEBYTECODE=1
 export DPAGGZO_SUBMISSION_MANIFEST=$OUTPUT_ROOT/submission_manifest.json
