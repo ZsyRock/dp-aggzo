@@ -30,21 +30,21 @@ def _module(path: Path, name: str):
     return module
 
 
-def test_single_allocation_uses_four_a100s_without_nested_jobs() -> None:
+def test_single_allocation_uses_two_l40_workers_without_nested_jobs() -> None:
     source = _text(SBATCH)
     for token in (
-        "#SBATCH --partition=swarm_a100",
+        "#SBATCH --partition=l40",
         "#SBATCH --nodes=1",
-        "#SBATCH --ntasks=4",
-        "#SBATCH --gres=gpu:a100swarm:4",
-        "#SBATCH --cpus-per-task=20",
-        "#SBATCH --mem=800000M",
-        "#SBATCH --time=5-00:00:00",
+        "#SBATCH --ntasks=2",
+        "#SBATCH --gres=gpu:l40:2",
+        "#SBATCH --cpus-per-task=10",
+        "#SBATCH --mem=192000M",
+        "#SBATCH --time=2-12:00:00",
         "#SBATCH --signal=B:USR1@21600",
         "#SBATCH --no-requeue",
-        "#SBATCH --exclusive",
-        "run_four_lanes gold 0",
-        "run_four_lanes live 4",
+        "run_lane_group gold 0",
+        "run_lane_group live 4",
+        "wave_start += LANE_CONCURRENCY",
         "srun --exact --exclusive",
         "wait_for_lane",
         'if kill -0 "$pid" 2>/dev/null',
@@ -57,15 +57,16 @@ def test_single_allocation_uses_four_a100s_without_nested_jobs() -> None:
     )
     assert "sbatch " not in active
     assert "--array" not in source
+    assert "#SBATCH --exclusive" not in source
 
 
 def test_stages_gate_raw_live_and_explicitly_block_online() -> None:
     source = _text(SBATCH)
     assert source.index("scripts/replay_oracle_ceta_policy.py") < source.index(
-        "run_four_lanes gold 0"
+        "run_lane_group gold 0"
     )
-    assert source.index("run_four_lanes gold 0") < source.index(
-        "run_four_lanes live 4"
+    assert source.index("run_lane_group gold 0") < source.index(
+        "run_lane_group live 4"
     )
     for token in (
         "frozen_oracle_gold",
@@ -93,8 +94,29 @@ def test_batch_exports_immutable_source_provenance_to_every_lane() -> None:
         in source
     )
     assert source.index("export DPAGGZO_SOURCE_COMMIT") < source.index(
-        "run_four_lanes gold 0"
+        "run_lane_group gold 0"
     )
+
+
+def test_wave_resume_distinguishes_complete_partial_and_unstarted_lanes() -> None:
+    source = _text(SBATCH)
+    for token in (
+        '[[ "$DPAGGZO_RESUME" == 1 && -f "$root/LANE_COMPLETE" ]]',
+        'lane_resume=$(lane_resume_mode "$root")',
+        'DPAGGZO_RESUME="$lane_resume"',
+        '! -name attempts',
+        "ambiguous unstarted lane artifact",
+        '[[ -e "$root/LANE_COMPLETE" || -e "$root/final_metrics.json" ||',
+        '-e "$root/model_output" || -e "$root/signed_oracle_output"',
+    ):
+        assert token in source
+    runner = _text(RUNNER)
+    assert 'elif [[ ! -d "$MODEL_OUTPUT" ]]' in runner
+    assert "resume requested but model output is absent" in runner
+    group = source[source.index("run_lane_group()") : source.index(
+        "offline_replay_complete()"
+    )]
+    assert group.count("stop_if_requested") >= 2
 
 
 def test_lane_is_scalar_dpzo_oracle_with_resume_artifacts() -> None:
@@ -126,7 +148,20 @@ def test_manifest_preregisters_factorial_design_and_no_online_claim(
     for name in tuple(os.environ):
         if name.startswith("SIGNED_CETA_EVIDENCE_"):
             monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("DPAGGZO_ACCOUNT", raising=False)
+    monkeypatch.delenv("DPAGGZO_QOS", raising=False)
     design = module.resolved_design()
+    execution = module.resolved_execution(Path("/tmp/signed-ceta-test"))
+    assert execution["partition"] == "l40"
+    assert execution["account"] == "ecs"
+    assert execution["qos"] == "ecsgpu"
+    assert execution["gpus"] == 2
+    assert execution["lane_concurrency"] == 2
+    assert execution["waves_per_four_lane_stage"] == 2
+    assert execution["cpus"] == 20
+    assert execution["memory"] == "192000M"
+    assert execution["time_limit"] == "2-12:00:00"
+    assert execution["job_exclusive"] is False
     assert design["initial_pairs"] == [
         {"C": 10.0, "eta": 2e-6},
         {"C": 10.0, "eta": 8e-6},
@@ -202,6 +237,42 @@ def test_manifest_preregisters_factorial_design_and_no_online_claim(
     assert design["C_candidate_multipliers"] == [
         math.exp(value) for value in offsets
     ]
+
+
+def test_execution_profile_and_resume_resources_follow_environment(
+    monkeypatch,
+) -> None:
+    module = _module(MANIFEST, "signed_ceta_execution_manifest")
+    values = {
+        "SIGNED_CETA_EVIDENCE_PARTITION": "a100",
+        "SIGNED_CETA_EVIDENCE_GRES_TYPE": "a100",
+        "SIGNED_CETA_EVIDENCE_GPU_TYPE": "A100",
+        "SIGNED_CETA_EVIDENCE_GPU_COUNT": "1",
+        "SIGNED_CETA_EVIDENCE_CPUS_PER_TASK": "8",
+        "SIGNED_CETA_EVIDENCE_MEMORY_PER_TASK_MIB": "96000",
+        "SIGNED_CETA_EVIDENCE_TIME_LIMIT": "2-00:00:00",
+        "SIGNED_CETA_EVIDENCE_SIGNAL_SECONDS": "7200",
+        "DPAGGZO_ACCOUNT": "ecs",
+        "DPAGGZO_QOS": "ecsgpu",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    execution = module.resolved_execution(Path("/tmp/resume-resource-test"))
+    assert execution["gpus"] == 1
+    assert execution["waves_per_four_lane_stage"] == 4
+    assert execution["cpus"] == 8
+    assert execution["memory"] == "96000M"
+    resume = module._resume_environment(
+        module.resolved_design(),
+        module._seed_row(),
+        execution,
+        opt_model=Path("/model"),
+        squad=Path("/dataset"),
+        python_environment=Path("/environment"),
+        replay_root=Path("/replay"),
+    )
+    for name, value in values.items():
+        assert resume[name] == value
 
 
 def test_gate_separates_replay_integrity_from_scientific_abc() -> None:
@@ -398,9 +469,13 @@ def test_submitter_snapshots_and_restores_one_job() -> None:
         "source_snapshot",
         "--write-resume-env",
         "--verify-existing",
-        "--partition swarm_a100",
-        "--gres gpu:a100swarm:4",
-        "--time 5-00:00:00",
+        'SIGNED_CETA_EVIDENCE_PARTITION:=l40',
+        'SIGNED_CETA_EVIDENCE_GPU_COUNT:=2',
+        'SIGNED_CETA_EVIDENCE_TIME_LIMIT:=2-12:00:00',
+        '--partition "$SIGNED_CETA_EVIDENCE_PARTITION"',
+        '"gpu:${SIGNED_CETA_EVIDENCE_GRES_TYPE}:${SIGNED_CETA_EVIDENCE_GPU_COUNT}"',
+        '--time "$SIGNED_CETA_EVIDENCE_TIME_LIMIT"',
+        '--account "$DPAGGZO_ACCOUNT" --qos "$DPAGGZO_QOS"',
         '"$SOURCE_SNAPSHOT/hpc/andyhpc/$SBATCH_NAME"',
     ):
         assert token in source
@@ -600,7 +675,9 @@ def test_shell_syntax_and_documented_resume() -> None:
         subprocess.run(["bash", "-n", str(path)], check=True)
     document = _text(DOCUMENT)
     for token in (
-        "one exclusive node",
+        "one non-exclusive node",
+        "two L40 GPUs",
+        "two waves",
         "2x2 factorial",
         "C0 in {10,40}",
         "fixed, C-only, an eta-component ablation",

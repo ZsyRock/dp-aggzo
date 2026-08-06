@@ -92,7 +92,8 @@ near-optimal pair in joint log-space is used.
 
 ## One-allocation experimental sequence
 
-All phases execute inside one four-A100 Slurm allocation.  They do not submit
+All phases execute inside one Slurm allocation.  The queue-aware default uses
+two L40 workers, so each four-lane phase runs in two waves without submitting
 arrays, dependencies, or nested jobs.
 
 ### Stage 0: implementation and replay gate
@@ -110,7 +111,7 @@ C0   in {10, 40}
 eta0 in {2e-6, 8e-6}.
 ```
 
-The four GPUs run these lanes concurrently.  Frozen states use geometric
+Two GPUs run two lanes at a time until all four finish. Frozen states use geometric
 `C` and `eta` grids broad enough to expose right-censored optima, include
 `eta=0`, paired common random numbers, antithetic Gaussian draws, and disjoint
 confirmatory draws.  Per-state metrics are aggregated only after computing

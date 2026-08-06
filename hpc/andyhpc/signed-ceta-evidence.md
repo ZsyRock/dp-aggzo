@@ -9,11 +9,14 @@ counterfactual losses.
 
 ## One allocation
 
-The launcher submits exactly one non-array Slurm job to `swarm_a100`. The job
-requests one exclusive node, four A100 GPUs, 80 CPU cores, 800000 MB memory,
-and the partition maximum of five days. Four single-GPU lanes are started with
-`srun` inside that allocation; the scripts never call `sbatch` from a compute
-node.
+The launcher submits exactly one non-array Slurm job to `l40`. The default job
+requests one non-exclusive node, two L40 GPUs, 20 CPU cores, 192000 MB memory,
+and the partition maximum of 2.5 days. Four single-GPU lanes run in two waves
+inside that allocation with `srun`; the scripts never call `sbatch` from a
+compute node.  The smaller, non-exclusive allocation was selected because a
+live queue probe could start it immediately, while the available A100 profiles
+had substantially later predicted starts.  The measured 33.8 GB peak of the
+preceding OPT-1.3B pilot fits in an L40's 48 GB memory.
 
 ```bash
 cd "$HOME/src/dp-aggzo"
@@ -28,7 +31,7 @@ hpc/andyhpc/signed-ceta-evidence-submit.sh
    logged selection exactly. This is an implementation gate, not evidence of
    utility.
 2. **Frozen oracle gold.** Run a 2x2 factorial design with
-   `C0 in {10,40}` and `eta0 in {2e-6,8e-6}` on four GPUs. All other seed
+   `C0 in {10,40}` and `eta0 in {2e-6,8e-6}` in two two-lane waves. All other seed
    streams are paired. Each lane records empirical one-step loss surfaces,
    exact raw-moment predictions, K=40 noiseless Signed reconstruction, and
    actual noisy Signed shadow releases. The broad grids cover 0.0625x--8x the
@@ -112,5 +115,7 @@ into every trainer event. Resume uses the same immutable source and manifest:
 hpc/andyhpc/signed-ceta-evidence-submit.sh --resume /scratch/$USER/runs/dp-aggzo/experiments/signed-ceta-evidence/RUN_ID
 ```
 
-Completed lanes and stages are skipped. An incomplete attempt is never
-silently overwritten, and a completed run cannot be resumed.
+Completed lanes and stages are skipped. Each lane is classified independently
+on resume: a checkpointed lane resumes, while a later-wave lane that never
+started begins fresh. Ambiguous partial artifacts fail closed. An incomplete
+attempt is never silently overwritten, and a completed run cannot be resumed.

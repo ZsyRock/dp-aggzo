@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=dpzo-signed-ceta-evidence
-#SBATCH --partition=swarm_a100
+#SBATCH --partition=l40
 #SBATCH --nodes=1
-#SBATCH --ntasks=4
-#SBATCH --gres=gpu:a100swarm:4
-#SBATCH --cpus-per-task=20
-#SBATCH --mem=800000M
-#SBATCH --time=5-00:00:00
+#SBATCH --ntasks=2
+#SBATCH --gres=gpu:l40:2
+#SBATCH --cpus-per-task=10
+#SBATCH --mem=192000M
+#SBATCH --time=2-12:00:00
 #SBATCH --signal=B:USR1@21600
 #SBATCH --no-requeue
-#SBATCH --exclusive
 #SBATCH --output=/scratch/%u/runs/dp-aggzo/slurm/%x-%j.out
 #SBATCH --error=/scratch/%u/runs/dp-aggzo/slurm/%x-%j.err
 
@@ -29,7 +28,7 @@ RUNNER=$SITE/signed-ceta-evidence-run-lane.sh
 module purge
 # shellcheck source=env.sh
 source "$SITE/env.sh"
-export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-20}
+export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-10}
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1
 export PYTHONDONTWRITEBYTECODE=1
 export DPAGGZO_SUBMISSION_MANIFEST=$OUTPUT_ROOT/submission_manifest.json
@@ -38,14 +37,22 @@ export DPAGGZO_SUBMISSION_MANIFEST=$OUTPUT_ROOT/submission_manifest.json
     --output-root "$OUTPUT_ROOT" --verify-existing
 "$PYTHON_BIN" "$SITE/verify_paper_assets.py"
 
+manifest_get() {
+    "$PYTHON_BIN" "$MANIFEST" --repo "$DPAGGZO_REPO" \
+        --output-root "$OUTPUT_ROOT" --get "$1"
+}
+LANE_CONCURRENCY=$(manifest_get execution.lane_concurrency)
+LANE_CPUS=$(manifest_get execution.cpus_per_task)
+LANE_MEMORY_MIB=$(manifest_get execution.memory_per_task_mib)
+EXPECTED_GPU_TYPE=$(manifest_get execution.gpu_type)
 mapfile -t GPU_NAMES < <(nvidia-smi --query-gpu=name --format=csv,noheader)
-if ((${#GPU_NAMES[@]} != 4)); then
-    echo "expected exactly four allocated GPUs; found ${#GPU_NAMES[@]}" >&2
+if ((${#GPU_NAMES[@]} != LANE_CONCURRENCY)); then
+    echo "expected $LANE_CONCURRENCY allocated GPUs; found ${#GPU_NAMES[@]}" >&2
     exit 2
 fi
 for name in "${GPU_NAMES[@]}"; do
-    [[ "${name^^}" == *A100* ]] || {
-        echo "expected four A100 GPUs; found ${GPU_NAMES[*]}" >&2
+    [[ "${name^^}" == *"${EXPECTED_GPU_TYPE^^}"* ]] || {
+        echo "expected $LANE_CONCURRENCY $EXPECTED_GPU_TYPE GPUs; found ${GPU_NAMES[*]}" >&2
         exit 2
     }
 done
@@ -73,10 +80,6 @@ trap 'publish_stop USR1' USR1
 trap 'publish_stop TERM' TERM
 trap 'publish_stop INT' INT
 
-manifest_get() {
-    "$PYTHON_BIN" "$MANIFEST" --repo "$DPAGGZO_REPO" \
-        --output-root "$OUTPUT_ROOT" --get "$1"
-}
 export DPAGGZO_SOURCE_COMMIT DPAGGZO_SOURCE_HASH
 DPAGGZO_SOURCE_COMMIT=$(manifest_get repository.commit)
 DPAGGZO_SOURCE_HASH=$(manifest_get repository.checkout_tree_sha256)
@@ -113,7 +116,7 @@ stop_if_requested() {
 }
 
 run_lane() {
-    local lane_index=$1 phase=$2 label
+    local lane_index=$1 phase=$2 label lane_resume
     local relative mode initial_c initial_eta steps snapshots
     relative=$(manifest_get "lanes.$lane_index.run_relative_dir")
     mode=$(manifest_get "lanes.$lane_index.mode")
@@ -123,13 +126,18 @@ run_lane() {
     snapshots=$(manifest_get "lanes.$lane_index.state_steps" | tr -d '[] ')
     label=$(manifest_get "lanes.$lane_index.name")
     local root=$OUTPUT_ROOT/$relative
+    if [[ "$DPAGGZO_RESUME" == 1 && -f "$root/LANE_COMPLETE" ]]; then
+        printf 'already complete; skipping lane %s\n' "$label"
+        return 0
+    fi
+    lane_resume=$(lane_resume_mode "$root")
     install -d -m 700 "$root" "$root/attempts/$SLURM_JOB_ID"
     srun --exact --exclusive --kill-on-bad-exit=0 \
-        --nodes=1 --ntasks=1 --cpus-per-task=20 --gpus-per-task=1 \
-        --gpu-bind=single:1 --mem=190000M --unbuffered \
+        --nodes=1 --ntasks=1 --cpus-per-task="$LANE_CPUS" --gpus-per-task=1 \
+        --gpu-bind=single:1 --mem="${LANE_MEMORY_MIB}M" --unbuffered \
         --output="$ATTEMPT/${label}.stdout.log" \
         --error="$ATTEMPT/${label}.stderr.log" \
-        env DPAGGZO_TRAJECTORY_ID="$relative" \
+        env DPAGGZO_TRAJECTORY_ID="$relative" DPAGGZO_RESUME="$lane_resume" \
         bash "$RUNNER" "$root" "$phase" "$mode" "$initial_c" \
         "$initial_eta" "$steps" "$snapshots" \
         "$(manifest_get "lanes.$lane_index.seeds.train_seed")" \
@@ -137,6 +145,28 @@ run_lane() {
         "$(manifest_get "lanes.$lane_index.seeds.sampler_seed")" \
         "$(manifest_get "lanes.$lane_index.seeds.dp_noise_seed")" \
         "$(manifest_get "lanes.$lane_index.seeds.oracle_seed")"
+}
+
+lane_resume_mode() {
+    local root=$1 unexpected
+    if [[ "$DPAGGZO_RESUME" == 0 || ! -e "$root" ]]; then
+        printf '0\n'
+        return
+    fi
+    if [[ -e "$root/LANE_COMPLETE" || -e "$root/final_metrics.json" || \
+          -e "$root/model_output" || -e "$root/signed_oracle_output" ]]; then
+        printf '1\n'
+        return
+    fi
+    # A prior batch attempt may have created only its bookkeeping directory
+    # before Slurm stopped.  That lane has never started and is safe to launch
+    # fresh.  Any other artifact is ambiguous and therefore fails closed.
+    unexpected=$(find "$root" -mindepth 1 -maxdepth 1 ! -name attempts -print -quit)
+    if [[ -n "$unexpected" ]]; then
+        echo "ambiguous unstarted lane artifact: $unexpected" >&2
+        return 2
+    fi
+    printf '0\n'
 }
 
 wait_for_lane() {
@@ -154,28 +184,33 @@ wait_for_lane() {
     done
 }
 
-run_four_lanes() {
+run_lane_group() {
     local phase=$1 start=$2
-    local -a pids=()
-    local index
-    for index in $(seq "$start" "$((start + 3))"); do
-        run_lane "$index" "$phase" &
-        pids+=("$!")
+    local end=$((start + 4)) wave_start wave_end index
+    for ((wave_start = start; wave_start < end; wave_start += LANE_CONCURRENCY)); do
+        stop_if_requested
+        wave_end=$((wave_start + LANE_CONCURRENCY))
+        ((wave_end <= end)) || wave_end=$end
+        local -a pids=()
+        for ((index = wave_start; index < wave_end; index++)); do
+            run_lane "$index" "$phase" &
+            pids+=("$!")
+        done
+        local rc=0 pid lane_rc
+        set +e
+        for pid in "${pids[@]}"; do
+            wait_for_lane "$pid"
+            lane_rc=$?
+            ((lane_rc == 0)) || rc=$lane_rc
+        done
+        set -e
+        stop_if_requested
+        if ((rc != 0)); then
+            record_progress
+            echo "$phase lane wave failed with exit code $rc" >&2
+            exit "$rc"
+        fi
     done
-    local rc=0 pid lane_rc
-    set +e
-    for pid in "${pids[@]}"; do
-        wait_for_lane "$pid"
-        lane_rc=$?
-        ((lane_rc == 0)) || rc=$lane_rc
-    done
-    set -e
-    stop_if_requested
-    if ((rc != 0)); then
-        record_progress
-        echo "$phase lane wave failed with exit code $rc" >&2
-        exit "$rc"
-    fi
 }
 
 offline_replay_complete() {
@@ -270,7 +305,7 @@ fi
 # exact frozen empirical-loss surfaces plus raw/noiseless/noisy estimators.
 GOLD=$OUTPUT_ROOT/$(manifest_get stages.1.relative_dir)
 if [[ "$(stage_status 1)" == pending ]]; then
-    run_four_lanes gold 0
+    run_lane_group gold 0
     analyze_all_signed_snapshots "$GOLD/lanes" "$GOLD/aggregate_analysis"
     "$PYTHON_BIN" "$GATE" --stage frozen_oracle_gold \
         --input "$GOLD/aggregate_analysis/analysis_summary.json" \
@@ -288,7 +323,7 @@ fi
 LIVE=$OUTPUT_ROOT/$(manifest_get stages.2.relative_dir)
 if [[ "$(stage_status 1)" == passed ]]; then
     if [[ "$(stage_status 2)" == pending ]]; then
-        run_four_lanes live 4
+        run_lane_group live 4
         ANALYSIS=$LIVE/trajectory_analysis
         if [[ ! -f "$ANALYSIS/analysis_summary.json" ]]; then
             if [[ -e "$ANALYSIS" ]]; then

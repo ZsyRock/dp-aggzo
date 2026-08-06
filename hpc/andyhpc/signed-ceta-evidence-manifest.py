@@ -40,7 +40,7 @@ from write_oracle_mse_manifest import (  # noqa: E402
 )
 
 
-PROFILE = "opt1.3b-squad-k1-signed-ceta-evidence-4xa100-v1"
+PROFILE = "opt1.3b-squad-k1-signed-ceta-evidence-worker-pool-v2"
 CLASSIFICATION = "owner_only_non_private_oracle_evidence"
 STAGE_ORDER = (
     "offline_replay",
@@ -93,6 +93,68 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw in {"0", "false", "no", "off"}:
         return False
     raise ValueError(f"{name} must be boolean")
+
+
+def _env_token(name: str, default: str) -> str:
+    value = os.environ.get(name, default).strip()
+    if not value or not re.fullmatch(r"[A-Za-z0-9_.+-]+", value):
+        raise ValueError(f"{name} contains unsupported characters")
+    return value
+
+
+def resolved_execution(output_root: Path) -> dict[str, Any]:
+    """Resolve the immutable Slurm worker-pool contract for this run."""
+
+    concurrency = _env_int(
+        "SIGNED_CETA_EVIDENCE_GPU_COUNT", 2, minimum=1
+    )
+    if concurrency not in {1, 2, 4}:
+        raise ValueError("SIGNED_CETA_EVIDENCE_GPU_COUNT must be 1, 2, or 4")
+    cpus_per_task = _env_int(
+        "SIGNED_CETA_EVIDENCE_CPUS_PER_TASK", 10, minimum=1
+    )
+    memory_per_task_mib = _env_int(
+        "SIGNED_CETA_EVIDENCE_MEMORY_PER_TASK_MIB", 96000, minimum=1
+    )
+    signal_seconds = _env_int(
+        "SIGNED_CETA_EVIDENCE_SIGNAL_SECONDS", 21600, minimum=60
+    )
+    time_limit = os.environ.get(
+        "SIGNED_CETA_EVIDENCE_TIME_LIMIT", "2-12:00:00"
+    ).strip()
+    if not re.fullmatch(r"\d+-\d{2}:\d{2}:\d{2}", time_limit):
+        raise ValueError("SIGNED_CETA_EVIDENCE_TIME_LIMIT must be D-HH:MM:SS")
+    partition = _env_token("SIGNED_CETA_EVIDENCE_PARTITION", "l40")
+    gres_type = _env_token("SIGNED_CETA_EVIDENCE_GRES_TYPE", "l40")
+    gpu_type = _env_token("SIGNED_CETA_EVIDENCE_GPU_TYPE", "L40")
+    account = _env_token("DPAGGZO_ACCOUNT", "ecs")
+    qos = _env_token("DPAGGZO_QOS", "ecsgpu")
+    return {
+        "single_slurm_job": True,
+        "single_slurm_allocation": True,
+        "nested_jobs_forbidden": True,
+        "partition": partition,
+        "account": account,
+        "qos": qos,
+        "nodes": 1,
+        "tasks": concurrency,
+        "gpus": concurrency,
+        "gpu_type": gpu_type,
+        "gres_type": gres_type,
+        "lane_concurrency": concurrency,
+        "waves_per_four_lane_stage": math.ceil(4 / concurrency),
+        "cpus_per_task": cpus_per_task,
+        "cpus": concurrency * cpus_per_task,
+        "memory_per_task_mib": memory_per_task_mib,
+        "memory": f"{concurrency * memory_per_task_mib}M",
+        "time_limit": time_limit,
+        "signal_seconds": signal_seconds,
+        "signal": f"B:USR1@{signal_seconds}",
+        "job_exclusive": False,
+        "requeue": False,
+        "resume_uses_same_source_and_manifest": True,
+        "output_root": str(output_root.resolve()),
+    }
 
 
 def _csv_floats(
@@ -497,6 +559,7 @@ def _csv(values: Sequence[Any]) -> str:
 def _resume_environment(
     design: Mapping[str, Any],
     seeds: Mapping[str, int],
+    execution: Mapping[str, Any],
     *,
     opt_model: Path,
     squad: Path,
@@ -629,6 +692,22 @@ def _resume_environment(
         "SIGNED_CETA_EVIDENCE_SAMPLER_SEED": str(seeds["sampler_seed"]),
         "SIGNED_CETA_EVIDENCE_DP_NOISE_SEED": str(seeds["dp_noise_seed"]),
         "SIGNED_CETA_EVIDENCE_ORACLE_SEED": str(seeds["oracle_seed"]),
+        "SIGNED_CETA_EVIDENCE_PARTITION": str(execution["partition"]),
+        "SIGNED_CETA_EVIDENCE_GRES_TYPE": str(execution["gres_type"]),
+        "SIGNED_CETA_EVIDENCE_GPU_TYPE": str(execution["gpu_type"]),
+        "SIGNED_CETA_EVIDENCE_GPU_COUNT": str(execution["gpus"]),
+        "SIGNED_CETA_EVIDENCE_CPUS_PER_TASK": str(
+            execution["cpus_per_task"]
+        ),
+        "SIGNED_CETA_EVIDENCE_MEMORY_PER_TASK_MIB": str(
+            execution["memory_per_task_mib"]
+        ),
+        "SIGNED_CETA_EVIDENCE_TIME_LIMIT": str(execution["time_limit"]),
+        "SIGNED_CETA_EVIDENCE_SIGNAL_SECONDS": str(
+            execution["signal_seconds"]
+        ),
+        "DPAGGZO_ACCOUNT": str(execution["account"]),
+        "DPAGGZO_QOS": str(execution["qos"]),
         "DPAGGZO_OPT_MODEL_ROOT": str(opt_model.resolve()),
         "DPAGGZO_SQUAD_DATASET": str(squad.resolve()),
         "DPAGGZO_ENV": str(python_environment.resolve()),
@@ -749,6 +828,7 @@ def build_payload(
         raise ValueError(f"offline replay summary is absent: {replay_summary}")
     design = resolved_design()
     seeds = _seed_row()
+    execution = resolved_execution(output_root)
     hashes = checkout_hashes(repo)
     replay_hashes = _replay_input_hashes(replay_root)
     return {
@@ -806,25 +886,11 @@ def build_payload(
             for index, stage in enumerate(STAGE_ORDER)
         ],
         "execution": {
-            "single_slurm_job": True,
-            "single_slurm_allocation": True,
-            "nested_jobs_forbidden": True,
-            "partition": "swarm_a100",
-            "nodes": 1,
-            "tasks": 4,
-            "gpus": 4,
-            "gpu_type": "A100",
-            "cpus_per_task": 20,
-            "cpus": 80,
-            "memory": "800000M",
-            "time_limit": "5-00:00:00",
-            "signal": "B:USR1@21600",
-            "requeue": False,
-            "resume_uses_same_source_and_manifest": True,
-            "output_root": str(output_root.resolve()),
+            **execution,
             "resume_environment": _resume_environment(
                 design,
                 seeds,
+                execution,
                 opt_model=opt_model,
                 squad=squad,
                 python_environment=python_environment,
