@@ -117,10 +117,10 @@ def resolved_execution(output_root: Path) -> dict[str, Any]:
         "SIGNED_CETA_EVIDENCE_MEMORY_PER_TASK_MIB", 96000, minimum=1
     )
     signal_seconds = _env_int(
-        "SIGNED_CETA_EVIDENCE_SIGNAL_SECONDS", 21600, minimum=60
+        "SIGNED_CETA_EVIDENCE_SIGNAL_SECONDS", 7200, minimum=60
     )
     time_limit = os.environ.get(
-        "SIGNED_CETA_EVIDENCE_TIME_LIMIT", "2-12:00:00"
+        "SIGNED_CETA_EVIDENCE_TIME_LIMIT", "2-00:00:00"
     ).strip()
     if not re.fullmatch(r"\d+-\d{2}:\d{2}:\d{2}", time_limit):
         raise ValueError("SIGNED_CETA_EVIDENCE_TIME_LIMIT must be D-HH:MM:SS")

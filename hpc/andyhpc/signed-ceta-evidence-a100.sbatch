@@ -6,8 +6,8 @@
 #SBATCH --gres=gpu:l40:2
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=192000M
-#SBATCH --time=2-12:00:00
-#SBATCH --signal=B:USR1@21600
+#SBATCH --time=2-00:00:00
+#SBATCH --signal=B:USR1@7200
 #SBATCH --no-requeue
 #SBATCH --output=/scratch/%u/runs/dp-aggzo/slurm/%x-%j.out
 #SBATCH --error=/scratch/%u/runs/dp-aggzo/slurm/%x-%j.err

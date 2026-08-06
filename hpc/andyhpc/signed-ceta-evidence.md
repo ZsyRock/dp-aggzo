@@ -11,11 +11,11 @@ counterfactual losses.
 
 The launcher submits exactly one non-array Slurm job to `l40`. The default job
 requests one non-exclusive node, two L40 GPUs, 16 CPU cores, 192000 MB memory,
-and the partition maximum of 2.5 days. Four single-GPU lanes run in two waves
+and a queue-compatible 48-hour walltime. Four single-GPU lanes run in two waves
 inside that allocation with `srun`; the scripts never call `sbatch` from a
 compute node.  The smaller, non-exclusive allocation was selected because a
-live queue probe could start it immediately, while the available A100 profiles
-had substantially later predicted starts.  The measured 33.8 GB peak of the
+live queue probe predicted an earlier start than the available 60-hour or A100
+profiles. The measured 33.8 GB peak of the
 preceding OPT-1.3B pilot fits in an L40's 48 GB memory.
 
 ```bash
@@ -103,7 +103,7 @@ stages/02-corrected-raw-live/
 stages/03-online-signed/
 ```
 
-Six hours before the walltime, `SIGUSR1` requests a synchronized checkpoint
+Two hours before the walltime, `SIGUSR1` requests a synchronized checkpoint
 from every active lane. The batch shell re-waits and reaps every live `srun`
 after a trapped signal rather than mistaking the interrupted shell `wait` for
 a finished lane. A complete Stage-0 replay is also reused if interruption
