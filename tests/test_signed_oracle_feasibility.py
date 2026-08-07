@@ -16,6 +16,7 @@ from dp_aggzo.signed_oracle_feasibility import (
     objectives_from_b0_release_moments,
     objectives_from_fixed_b0_release_moments,
     objectives_from_population_moments,
+    projected_moments_from_joint_releases,
     raw_exact_empirical_b,
     raw_linear_operator_for_simulation,
     right_censoring_summary,
@@ -179,6 +180,54 @@ def test_noiseless_signed_bins_recover_mu_and_bound_nu_at_bin_boundaries() -> No
     expected_minus = (coverage * (scales < 0).view(1, -1)).mean(dim=1)
     torch.testing.assert_close(reconstruction.f_plus_bin_average, expected_plus)
     torch.testing.assert_close(reconstruction.f_minus_bin_average, expected_minus)
+
+
+def test_projected_release_helper_matches_noiseless_fixed_batch_moments() -> None:
+    scales = torch.tensor(
+        [-1.4, -0.91, -0.13, 0.0, 0.19, 0.78, 1.6],
+        dtype=torch.float64,
+    )
+    observation = 1.0
+    bins = 8
+    candidates = torch.arange(1, bins + 1, dtype=torch.float64) / bins
+    simulation = simulate_joint_signed_release(
+        scales,
+        observation_threshold=observation,
+        num_bins=bins,
+        expected_batch_size=float(scales.numel()),
+        noise_multiplier=0.0,
+        num_repeats=2,
+        seed=17,
+        sampling_mode="fixed_realized_batch",
+    )
+    projected = projected_moments_from_joint_releases(
+        simulation.releases,
+        observation_threshold=observation,
+        num_bins=bins,
+        total_mass=1.0,
+        project=True,
+    )
+    exact = raw_exact_empirical_b(
+        scales,
+        candidates,
+        expected_batch_size=float(scales.numel()),
+        noise_multiplier=0.0,
+    )
+
+    assert projected["projection_applied"] is True
+    assert "no analytic unbiasedness" in projected["statistical_claim"]
+    assert len(projected["cdf_repeats"]) == 2
+    torch.testing.assert_close(
+        projected["clipped_first_moment"],
+        exact.clipped_mean_empirical_b.expand(2, -1),
+        rtol=2e-13,
+        atol=2e-13,
+    )
+    lower = projected["clipped_second_moment_bin_endpoint_lower"]
+    upper = projected["clipped_second_moment_bin_endpoint_upper"]
+    exact_second = exact.clipped_second_moment_empirical_b.expand(2, -1)
+    assert bool((lower <= exact_second + 2e-14).all().item())
+    assert bool((exact_second <= upper + 2e-14).all().item())
 
 
 def test_bin_endpoint_validation_rejects_unidentified_partial_bins() -> None:

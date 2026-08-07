@@ -30,16 +30,16 @@ def _module(path: Path, name: str):
     return module
 
 
-def test_single_allocation_uses_two_l40_workers_without_nested_jobs() -> None:
+def test_single_allocation_uses_one_a100_worker_without_nested_jobs() -> None:
     source = _text(SBATCH)
     for token in (
-        "#SBATCH --partition=l40",
+        "#SBATCH --partition=a100",
         "#SBATCH --nodes=1",
-        "#SBATCH --ntasks=2",
-        "#SBATCH --gres=gpu:l40:2",
+        "#SBATCH --ntasks=1",
+        "#SBATCH --gres=gpu:a100:1",
         "#SBATCH --cpus-per-task=6",
-        "#SBATCH --mem=192000M",
-        "#SBATCH --time=2-00:00:00",
+        "#SBATCH --mem=64000M",
+        "#SBATCH --time=1-12:00:00",
         "#SBATCH --signal=B:USR1@7200",
         "#SBATCH --no-requeue",
         "run_lane_group gold 0",
@@ -75,6 +75,8 @@ def test_stages_gate_raw_live_and_explicitly_block_online() -> None:
         "blocked_by_preregistered_gate_and_not_implemented",
         "scripts/analyze_signed_oracle_feasibility.py",
         "scripts/analyze_oracle_ceta.py",
+        "design.expansion_analysis.script",
+        'analyze_signed_ceta_expansion "$GOLD/lanes" "$EXPANSION"',
         '--eta-only-run "$LIVE/lanes/eta_only"',
         "GPU stages were blocked and recorded",
         "offline_replay_complete",
@@ -130,6 +132,7 @@ def test_lane_is_scalar_dpzo_oracle_with_resume_artifacts() -> None:
         "SIGNED_ORACLE_SIMULATE_NOISELESS_BINS=true",
         "SIGNED_ORACLE_SIMULATE_NOISY_RELEASE=true",
         "SIGNED_ORACLE_SAVE_RAW_SCALES=true",
+        "SIGNED_ORACLE_CHECKPOINT_FRACTIONS=0",
         'ORACLE_CETA_MODE="$CETA_MODE"',
         "ORACLE_MSE_TRAINING_CONTROLLER=false",
         "--save_on_interrupt",
@@ -152,15 +155,15 @@ def test_manifest_preregisters_factorial_design_and_no_online_claim(
     monkeypatch.delenv("DPAGGZO_QOS", raising=False)
     design = module.resolved_design()
     execution = module.resolved_execution(Path("/tmp/signed-ceta-test"))
-    assert execution["partition"] == "l40"
+    assert execution["partition"] == "a100"
     assert execution["account"] == "ecs"
     assert execution["qos"] == "ecsgpu"
-    assert execution["gpus"] == 2
-    assert execution["lane_concurrency"] == 2
-    assert execution["waves_per_four_lane_stage"] == 2
-    assert execution["cpus"] == 12
-    assert execution["memory"] == "192000M"
-    assert execution["time_limit"] == "2-00:00:00"
+    assert execution["gpus"] == 1
+    assert execution["lane_concurrency"] == 1
+    assert execution["waves_per_four_lane_stage"] == 4
+    assert execution["cpus"] == 6
+    assert execution["memory"] == "64000M"
+    assert execution["time_limit"] == "1-12:00:00"
     assert execution["job_exclusive"] is False
     assert design["initial_pairs"] == [
         {"C": 10.0, "eta": 2e-6},
@@ -175,11 +178,47 @@ def test_manifest_preregisters_factorial_design_and_no_online_claim(
         0.125,
         0.25,
         0.5,
+        0.8,
+        1.0,
+        1.25,
+        1.5625,
+        1.6,
+        1.953125,
+        2.0,
+        2.5,
+        3.2,
+        4.0,
+        5.0,
+        8.0,
+        16.0,
+        32.0,
+    ]
+    assert design["surface_eta_multipliers"] == [
+        0.0,
+        0.125,
+        0.25,
+        0.5,
         1.0,
         2.0,
         4.0,
         8.0,
+        16.0,
+        32.0,
+        64.0,
     ]
+    assert design["gold_loss_noise_repeats"] == 12
+    assert design["gold_confirmatory_noise_repeats"] == 24
+    assert design["live_loss_noise_repeats"] == 4
+    assert design["live_confirmatory_noise_repeats"] == 8
+    assert design["expansion_analysis"] == {
+        "script": "scripts/analyze_signed_ceta_expansion.py",
+        "observation_window_multipliers": [1.0, 1.25, 1.5625, 2.0, 4.0],
+        "noise_fractions": [0.0, 0.25, 0.5, 1.0],
+        "action_factor": 1.25,
+        "release_repeats": 512,
+        "actual_noise_fraction_is_primary": True,
+        "single_release_decision_is_primary": True,
+    }
     assert design["surface_right_censoring_is_flagged"] is True
     assert design["surface_auto_expand_if_boundary"] is False
     assert design["live_log_ema_rate"] == 0.1
@@ -196,6 +235,13 @@ def test_manifest_preregisters_factorial_design_and_no_online_claim(
     assert design["gate"]["minimum_noiseless_top1_overlap"] == 0.5
     assert design["gate"]["minimum_noisy_rho_spearman"] == 0.3
     assert design["gate"]["minimum_noisy_top1_overlap"] == 0.4
+    assert design["gate"]["minimum_action_condition_rows"] == 8
+    assert design["gate"]["minimum_action_states_per_class"] == 3
+    assert design["gate"]["minimum_action_balanced_accuracy"] == 0.6
+    assert design["gate"]["minimum_action_accuracy"] == 0.55
+    assert design["gate"]["minimum_action_accuracy_margin_over_majority"] == 0.1
+    assert design["gate"]["minimum_action_loss_headroom"] == 5e-4
+    assert design["gate"]["maximum_action_regret_fraction"] == 0.5
     assert design["gate"]["minimum_live_signed_noiseless_valid_rate"] == 0.75
     assert (
         design["gate"][
@@ -462,6 +508,60 @@ def test_gate_separates_replay_integrity_from_scientific_abc() -> None:
     assert insufficient["subgates"]["C_signed_information"] is False
 
 
+def test_local_action_gate_uses_state_support_and_not_dense_spearman() -> None:
+    module = _module(GATE, "signed_ceta_local_action_gate")
+    thresholds = {
+        "minimum_action_condition_rows": 8,
+        "minimum_action_valid_rate": 0.9,
+        "minimum_action_states_per_class": 3,
+        "minimum_action_balanced_accuracy": 0.6,
+        "minimum_action_accuracy": 0.55,
+        "minimum_action_accuracy_margin_over_majority": 0.1,
+        "minimum_action_loss_headroom": 5e-4,
+        "maximum_action_regret_fraction": 0.5,
+        "maximum_action_vs_hold_delta": 0.0,
+        "minimum_action_nonworse_rate": 0.6,
+        "minimum_action_improve_when_move_rate": 0.55,
+    }
+    summary = {
+        "primary_method": "noisy_pava_plugin",
+        "primary_definition": "one actual-noise joint release",
+        "primary_metrics": {
+            "condition_row_count": 12,
+            "valid_decision_rate": 0.97,
+            "truth_state_support": {
+                "decrease": 4,
+                "hold": 4,
+                "expand": 4,
+            },
+            "majority_truth_action_baseline_accuracy": 1 / 3,
+            "action_accuracy": 0.7,
+            "balanced_accuracy": 0.68,
+            "mean_oracle_local_loss_headroom_vs_hold": 0.002,
+            "mean_regret_fraction_of_headroom": 0.4,
+            "mean_vs_hold_loss_delta": -0.0002,
+            "probability_nonworse_than_hold": 0.72,
+            "probability_improves_over_hold_when_oracle_moves": 0.61,
+            # Dense ranking is deliberately poor and must remain diagnostic.
+            "median_state_spearman_vs_raw_exact": 0.01,
+        },
+    }
+    gate = module.signed_local_action_gate(summary, thresholds)
+    assert gate["passed"] is True
+    assert gate["observed"]["median_state_spearman_vs_raw_exact"] == 0.01
+    assert not any("spearman" in check["name"].lower() for check in gate["checks"])
+
+    summary["primary_metrics"]["truth_state_support"]["decrease"] = 0
+    unsupported = module.signed_local_action_gate(summary, thresholds)
+    assert unsupported["passed"] is False
+    support_check = next(
+        check
+        for check in unsupported["checks"]
+        if check["name"] == "C_action.three_state_support"
+    )
+    assert support_check["passed"] is False
+
+
 def test_submitter_snapshots_and_restores_one_job() -> None:
     source = _text(SUBMIT)
     for token in (
@@ -469,9 +569,12 @@ def test_submitter_snapshots_and_restores_one_job() -> None:
         "source_snapshot",
         "--write-resume-env",
         "--verify-existing",
-        'SIGNED_CETA_EVIDENCE_PARTITION:=l40',
-        'SIGNED_CETA_EVIDENCE_GPU_COUNT:=2',
-        'SIGNED_CETA_EVIDENCE_TIME_LIMIT:=2-00:00:00',
+        'SIGNED_CETA_EVIDENCE_PARTITION:=a100',
+        'SIGNED_CETA_EVIDENCE_GRES_TYPE:=a100',
+        'SIGNED_CETA_EVIDENCE_GPU_TYPE:=A100',
+        'SIGNED_CETA_EVIDENCE_GPU_COUNT:=1',
+        'SIGNED_CETA_EVIDENCE_MEMORY_PER_TASK_MIB:=64000',
+        'SIGNED_CETA_EVIDENCE_TIME_LIMIT:=1-12:00:00',
         '--partition "$SIGNED_CETA_EVIDENCE_PARTITION"',
         '"gpu:${SIGNED_CETA_EVIDENCE_GRES_TYPE}:${SIGNED_CETA_EVIDENCE_GPU_COUNT}"',
         '--time "$SIGNED_CETA_EVIDENCE_TIME_LIMIT"',
@@ -676,10 +779,13 @@ def test_shell_syntax_and_documented_resume() -> None:
     document = _text(DOCUMENT)
     for token in (
         "one non-exclusive node",
-        "two L40 GPUs",
-        "two waves",
+        "one 80 GB A100",
+        "four waves",
         "2x2 factorial",
         "C0 in {10,40}",
+        "C/C0 in {0.0625,...,32}",
+        "eta/eta0 in {0,0.125,...,8,16,32,64}",
+        "analyze_signed_ceta_expansion.py",
         "fixed, C-only, an eta-component ablation",
         "Release-only Signed online",
         "explicitly recorded as blocked",

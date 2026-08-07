@@ -462,6 +462,227 @@ def frozen_gold_gate(
     }
 
 
+def signed_local_action_gate(
+    summary: Mapping[str, Any], thresholds: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Screen the preregistered single-release three-state Signed action.
+
+    The PAVA/plugin estimator at the actual observation window and actual
+    Gaussian noise is primary.  Dense-curve Spearman remains descriptive: the
+    gate asks whether the controller-level decrease/hold/expand action is
+    identifiable and useful.  Release repeats estimate conditional action
+    probabilities; class-support requirements are counted in distinct frozen
+    states, not in Monte Carlo repeats.
+    """
+
+    primary_method = summary.get("primary_method")
+    primary = summary.get("primary_metrics")
+    primary = primary if isinstance(primary, Mapping) else {}
+    support = primary.get("truth_state_support")
+    support = support if isinstance(support, Mapping) else {}
+    state_support = {
+        action: (
+            value
+            if isinstance((value := support.get(action)), int)
+            and not isinstance(value, bool)
+            and value >= 0
+            else 0
+        )
+        for action in ("decrease", "hold", "expand")
+    }
+    condition_rows = primary.get("condition_row_count")
+    condition_rows = (
+        condition_rows
+        if isinstance(condition_rows, int)
+        and not isinstance(condition_rows, bool)
+        and condition_rows >= 0
+        else 0
+    )
+    majority = _finite(primary.get("majority_truth_action_baseline_accuracy"))
+    action_accuracy = _finite(primary.get("action_accuracy"))
+    balanced_accuracy = _finite(primary.get("balanced_accuracy"))
+    valid_rate = _finite(primary.get("valid_decision_rate"))
+    headroom = _finite(primary.get("mean_oracle_local_loss_headroom_vs_hold"))
+    regret_fraction = _finite(primary.get("mean_regret_fraction_of_headroom"))
+    loss_delta = _finite(primary.get("mean_vs_hold_loss_delta"))
+    nonworse = _finite(primary.get("probability_nonworse_than_hold"))
+    improves_when_moves = _finite(
+        primary.get("probability_improves_over_hold_when_oracle_moves")
+    )
+    minimum_accuracy = float(thresholds["minimum_action_accuracy"])
+    accuracy_margin = float(
+        thresholds["minimum_action_accuracy_margin_over_majority"]
+    )
+    required_accuracy = (
+        max(minimum_accuracy, majority + accuracy_margin)
+        if majority is not None
+        else None
+    )
+    observed = {
+        "primary_method": primary_method,
+        "primary_condition": summary.get("primary_definition"),
+        "condition_row_count": condition_rows,
+        "valid_decision_rate": valid_rate,
+        "truth_state_support": state_support,
+        "majority_truth_action_baseline_accuracy": majority,
+        "action_accuracy": action_accuracy,
+        "required_action_accuracy": required_accuracy,
+        "balanced_accuracy": balanced_accuracy,
+        "mean_oracle_local_loss_headroom_vs_hold": headroom,
+        "mean_regret_fraction_of_headroom": regret_fraction,
+        "mean_vs_hold_loss_delta": loss_delta,
+        "probability_nonworse_than_hold": nonworse,
+        "probability_improves_over_hold_when_oracle_moves": improves_when_moves,
+        "median_state_spearman_vs_raw_exact": _finite(
+            primary.get("median_state_spearman_vs_raw_exact")
+        ),
+    }
+    checks = [
+        {
+            "name": "C_action.primary_method_preregistered",
+            "passed": primary_method == "noisy_pava_plugin",
+            "observed": primary_method,
+            "required": "noisy_pava_plugin",
+        },
+        {
+            "name": "C_action.state_coverage",
+            "passed": condition_rows
+            >= int(thresholds["minimum_action_condition_rows"]),
+            "observed": condition_rows,
+            "required": f">={thresholds['minimum_action_condition_rows']}",
+        },
+        {
+            "name": "C_action.valid_release_decisions",
+            "passed": valid_rate is not None
+            and valid_rate >= float(thresholds["minimum_action_valid_rate"]),
+            "observed": valid_rate,
+            "required": f">={thresholds['minimum_action_valid_rate']}",
+        },
+        {
+            "name": "C_action.three_state_support",
+            "passed": min(state_support.values())
+            >= int(thresholds["minimum_action_states_per_class"]),
+            "observed": state_support,
+            "required": (
+                "each>="
+                f"{thresholds['minimum_action_states_per_class']} distinct states"
+            ),
+        },
+        {
+            "name": "C_action.balanced_accuracy",
+            "passed": balanced_accuracy is not None
+            and balanced_accuracy
+            >= float(thresholds["minimum_action_balanced_accuracy"]),
+            "observed": balanced_accuracy,
+            "required": f">={thresholds['minimum_action_balanced_accuracy']}",
+        },
+        {
+            "name": "C_action.accuracy_beats_majority",
+            "passed": action_accuracy is not None
+            and required_accuracy is not None
+            and action_accuracy >= required_accuracy,
+            "observed": action_accuracy,
+            "required": required_accuracy,
+        },
+        {
+            "name": "C_action.usable_loss_headroom",
+            "passed": headroom is not None
+            and headroom >= float(thresholds["minimum_action_loss_headroom"]),
+            "observed": headroom,
+            "required": f">={thresholds['minimum_action_loss_headroom']}",
+        },
+        {
+            "name": "C_action.regret_fraction",
+            "passed": regret_fraction is not None
+            and regret_fraction
+            <= float(thresholds["maximum_action_regret_fraction"]),
+            "observed": regret_fraction,
+            "required": f"<={thresholds['maximum_action_regret_fraction']}",
+        },
+        {
+            "name": "C_action.mean_loss_not_worse_than_hold",
+            "passed": loss_delta is not None
+            and loss_delta <= float(thresholds["maximum_action_vs_hold_delta"]),
+            "observed": loss_delta,
+            "required": f"<={thresholds['maximum_action_vs_hold_delta']}",
+        },
+        {
+            "name": "C_action.nonworse_probability",
+            "passed": nonworse is not None
+            and nonworse >= float(thresholds["minimum_action_nonworse_rate"]),
+            "observed": nonworse,
+            "required": f">={thresholds['minimum_action_nonworse_rate']}",
+        },
+        {
+            "name": "C_action.improves_when_oracle_moves",
+            "passed": improves_when_moves is not None
+            and improves_when_moves
+            >= float(thresholds["minimum_action_improve_when_move_rate"]),
+            "observed": improves_when_moves,
+            "required": (
+                f">={thresholds['minimum_action_improve_when_move_rate']}"
+            ),
+        },
+    ]
+    return {
+        "schema_version": 1,
+        "gate": "signed_local_action",
+        "passed": all(check["passed"] for check in checks),
+        "observed": observed,
+        "checks": checks,
+        "interpretation": (
+            "This is a go/no-go screen for a three-state release-only action, "
+            "not final training-utility evidence. Spearman is secondary and "
+            "Monte Carlo releases are not counted as independent states."
+        ),
+    }
+
+
+def frozen_gold_with_action_gate(
+    summary: Mapping[str, Any],
+    expansion_summary: Mapping[str, Any],
+    design: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Combine surface/raw-surrogate gates with the action-level Signed gate."""
+
+    legacy = frozen_gold_gate(summary, design)
+    action = signed_local_action_gate(expansion_summary, design["gate"])
+    retained_checks = [
+        check
+        for check in legacy["checks"]
+        if str(check.get("name", "")).startswith(("A.", "B."))
+    ]
+    subgates = {
+        "A_empirical_surface": legacy["subgates"]["A_empirical_surface"],
+        "B_raw_moment_surrogate": legacy["subgates"]["B_raw_moment_surrogate"],
+        "C_signed_local_action": action["passed"],
+    }
+    return {
+        "schema_version": 2,
+        "gate": "frozen_oracle_gold",
+        "passed": all(subgates.values()),
+        "subgates": subgates,
+        "checks": retained_checks + action["checks"],
+        "observed": {
+            "surface_and_raw": legacy["observed"],
+            "signed_local_action": action["observed"],
+            "legacy_dense_signed_ranking_diagnostic": {
+                "passed_under_old_gate": legacy["subgates"][
+                    "C_signed_information"
+                ],
+                "not_used_as_current_go_no_go": True,
+            },
+        },
+        "thresholds": dict(design["gate"]),
+        "interpretation": (
+            "A/B retain the expanded oracle-surface and raw-surrogate checks. "
+            "C uses the preregistered local Signed action because dense C-grid "
+            "Spearman is now a secondary diagnostic. Passing remains necessary, "
+            "not sufficient, for a live controller."
+        ),
+    }
+
+
 def _live_event_diagnostics(path: Path) -> dict[str, Any]:
     event_count = 0
     valid_count = 0
@@ -932,6 +1153,7 @@ def main() -> int:
     )
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--expansion-input", type=Path)
     parser.add_argument("--events", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--require-pass", action="store_true")
@@ -944,7 +1166,14 @@ def main() -> int:
             parser.error(f"{args.stage} requires --manifest")
         manifest = _load(args.manifest.resolve())
         if args.stage == "frozen_oracle_gold":
-            result = frozen_gold_gate(summary, manifest["design"])
+            if args.expansion_input is None:
+                result = frozen_gold_gate(summary, manifest["design"])
+            else:
+                result = frozen_gold_with_action_gate(
+                    summary,
+                    _load(args.expansion_input.resolve()),
+                    manifest["design"],
+                )
         else:
             if args.events is None:
                 parser.error("corrected_raw_live requires --events")

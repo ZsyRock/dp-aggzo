@@ -39,11 +39,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from statistics import NormalDist
-from typing import Literal, Optional, Tuple, Union
+from typing import Any, Dict, Literal, Optional, Tuple, Union
 
 import torch
 
-from .signed_slaclip import build_signed_slack_vectors, extended_vector_norms
+from .signed_slaclip import (
+    build_signed_slack_vectors,
+    extended_vector_norms,
+    reconstruct_signed_cdf,
+)
 
 
 RAW_EXACT_EMPIRICAL_B = "raw_exact_empirical_B"
@@ -931,6 +935,104 @@ class JointSignedReleaseSimulation:
     expected_release_mean: torch.Tensor
     analytic_marginal_release_covariance: torch.Tensor
     privacy_accountant_calls: int
+
+
+def projected_moments_from_joint_releases(
+    releases: torch.Tensor,
+    *,
+    observation_threshold: float,
+    num_bins: int,
+    total_mass: float,
+    project: bool = True,
+) -> Dict[str, Any]:
+    """Reconstruct nonlinear PAVA/plugin moment curves from joint releases.
+
+    Parameters
+    ----------
+    releases:
+        Tensor with shape ``[num_releases, 1 + 2K]``.  Coordinates are
+        averaged releases in the repository's public-``B0`` normalization.
+    observation_threshold:
+        The sensitivity/clipping window ``C_obs`` used to create the release.
+    num_bins:
+        Fixed Signed-SlaClip slack dimension ``K``.
+    total_mass:
+        Full-distribution mass represented by the release.  A fixed realized
+        batch uses ``B / B0``; a population release uses one.
+    project:
+        Whether to apply the monotone CDF/PAVA post-processing.
+
+    This is nonlinear post-processing.  The returned plugin moments do not
+    inherit the raw affine estimator's analytic unbiasedness or covariance
+    claim.  The loop is over diagnostic releases, never over examples.
+    """
+
+    if not isinstance(releases, torch.Tensor):
+        raise TypeError("releases must be a tensor")
+    bins = _positive_int("num_bins", num_bins)
+    clip = _positive_float("observation_threshold", observation_threshold)
+    mass = _nonnegative_float("total_mass", total_mass)
+    if not isinstance(project, bool):
+        raise TypeError("project must be bool")
+    if releases.ndim != 2 or releases.shape[1] != 1 + 2 * bins:
+        raise ValueError("signed joint releases must have shape [R, 1+2K]")
+    if releases.shape[0] <= 0:
+        raise ValueError("at least one joint release is required")
+    if not releases.is_floating_point():
+        raise TypeError("releases must use a floating dtype")
+    if not bool(torch.isfinite(releases).all().item()):
+        raise ValueError("releases must be finite")
+
+    lambda_t = clip / math.sqrt(bins)
+    width = clip / bins
+    dtype = releases.dtype
+    device = releases.device
+    midpoint = (torch.arange(bins, dtype=dtype, device=device) + 0.5) * width
+    lower = torch.arange(bins, dtype=dtype, device=device) * width
+    upper = lower + width
+    means = []
+    second_mid = []
+    second_lower = []
+    second_upper = []
+    cdf_logs = []
+    for release in releases:
+        reconstruction = reconstruct_signed_cdf(
+            release[0],
+            release[1 : 1 + bins] / lambda_t,
+            release[1 + bins :] / lambda_t,
+            clip,
+            project=project,
+            total_mass=mass,
+        )
+        means.append(
+            torch.cumsum(reconstruction.signed_survival_imbalance * width, 0)
+        )
+        second_mid.append(
+            torch.cumsum(2.0 * width * midpoint * reconstruction.s_abs, 0)
+        )
+        second_lower.append(
+            torch.cumsum(2.0 * width * lower * reconstruction.s_abs, 0)
+        )
+        second_upper.append(
+            torch.cumsum(2.0 * width * upper * reconstruction.s_abs, 0)
+        )
+        cdf_logs.append(reconstruction.as_log_dict())
+    return {
+        "clipped_first_moment": torch.stack(means, dim=0),
+        "clipped_second_moment_midpoint": torch.stack(second_mid, dim=0),
+        "clipped_second_moment_bin_endpoint_lower": torch.stack(
+            second_lower, dim=0
+        ),
+        "clipped_second_moment_bin_endpoint_upper": torch.stack(
+            second_upper, dim=0
+        ),
+        "cdf_repeats": cdf_logs,
+        "projection_applied": project,
+        "statistical_claim": (
+            "nonlinear PAVA/plugin estimator; no analytic unbiasedness or "
+            "raw-linear covariance claim"
+        ),
+    }
 
 
 def _local_generator(device: torch.device, seed: int) -> torch.Generator:

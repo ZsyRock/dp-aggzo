@@ -9,14 +9,16 @@ counterfactual losses.
 
 ## One allocation
 
-The launcher submits exactly one non-array Slurm job to `l40`. The default job
-requests one non-exclusive node, two L40 GPUs, 12 CPU cores, 192000 MB memory,
-and a queue-compatible 48-hour walltime. Four single-GPU lanes run in two waves
-inside that allocation with `srun`; the scripts never call `sbatch` from a
-compute node.  The smaller, non-exclusive allocation was selected because a
-live queue probe predicted an earlier start than the available 60-hour or A100
-profiles. The measured 33.8 GB peak of the
-preceding OPT-1.3B pilot fits in an L40's 48 GB memory.
+The launcher submits exactly one non-array Slurm job to `a100`. The default job
+requests one non-exclusive node, one 80 GB A100, six CPU cores, 64000 MB host
+memory, and a 36-hour walltime. All four single-GPU lanes run sequentially in
+four waves inside that allocation with `srun`; the scripts never call `sbatch`
+from a compute node. This right-sized request avoids waiting for several GPUs
+that the single-lane implementation cannot use concurrently. The measured
+33.8 GB peak of the preceding OPT-1.3B pilot leaves ample A100 memory margin.
+A live `sbatch --test-only` probe gave the same predicted start for 12-, 24-,
+36-, and 48-hour single-A100 requests, so 36 hours adds checkpoint margin
+without a currently visible backfill penalty.
 
 ```bash
 cd "$HOME/src/dp-aggzo"
@@ -31,24 +33,51 @@ hpc/andyhpc/signed-ceta-evidence-submit.sh
    logged selection exactly. This is an implementation gate, not evidence of
    utility.
 2. **Frozen oracle gold.** Run a 2x2 factorial design with
-   `C0 in {10,40}` and `eta0 in {2e-6,8e-6}` in two two-lane waves. All other seed
-   streams are paired. Each lane records empirical one-step loss surfaces,
-   exact raw-moment predictions, K=40 noiseless Signed reconstruction, and
-   actual noisy Signed shadow releases. The broad grids cover 0.0625x--8x the
-   initial controls; boundary optima are reported as right-censored and fail
-   the surface-quality subgate rather than changing the grid after observing
-   private diagnostics.
-3. **Corrected raw live ablation.** This stage runs only if all frozen gates
+   `C0 in {10,40}` and `eta0 in {2e-6,8e-6}` in four sequential waves. All
+   other seed streams are paired. Each lane records empirical one-step loss
+   surfaces, exact raw-moment predictions, K=40 noiseless Signed
+   reconstruction, and actual noisy Signed shadow releases. The oracle surface
+   spans
+   `C/C0 in {0.0625,...,32}` and
+   `eta/eta0 in {0,0.125,...,8,16,32,64}`. Boundary optima are reported as
+   right-censored and fail the surface-quality subgate rather than changing
+   the grid after observing private diagnostics. Because the Cartesian grid
+   contains 198 points. It includes every exact
+   `C/1.25, C, 1.25*C` triple used by the expansion analysis, so the primary
+   local loss action never depends on interpolation. The gold loss/noise
+   repeats are reduced from 32/64 to 12/24 and the
+   live repeats from 8/16 to 4/8. This keeps the dominant counterfactual-loss
+   work per saved state close to the previous budget while retaining
+   antithetic pairs. Explicit snapshot scheduling also reduces the number of
+   saved states from the previous run's accidental 28 to 12.
+   The Signed release repeats remain 512/128 because estimating single-release
+   selection reliability is the purpose of the experiment. Checkpoint fraction
+   zero is passed explicitly, preventing the command-line default fractions
+   from being re-enabled by an empty shell value.
+3. **Signed expansion analysis.** In the same Slurm allocation, after all
+   frozen lanes finish, `scripts/analyze_signed_ceta_expansion.py` evaluates
+   observation-window multipliers `{1,1.25,1.5625,2,4}`, noise fractions
+   `{0,0.25,0.5,1}`, and a multiplicative action factor of 1.25. Actual
+   Gaussian noise (`noise_fraction=1`) and one release per state form the
+   primary result; repeated releases characterize the selection distribution
+   and are not treated as free releases in a private run. This analysis tests
+   whether a conservative `decrease/hold/expand` action is recoverable. It
+   does not claim that a window-external optimum is identified. The oracle
+   action compares the eta-optimized loss at `C/1.25`, `C`, and `1.25*C`, so
+   it is a local coupled-C/eta target rather than a fixed-eta C-only target;
+   the separate Gate-B eta-anchor checks remain required because the Signed
+   action estimator does not receive an oracle eta at deployment.
+4. **Corrected raw live ablation.** This stage runs only if all frozen gates
    pass. Four paired lanes compare fixed, C-only, an eta-component ablation,
    and coupled joint control from `(C0,eta0)=(10,2e-6)`. This is the established
    controlled K=1 repository pair and reproduces the prior failed pilot's
-   starting point; the paper does not publish an OPT/SQuAD K=1 tuple. The eta-component
-   lane applies the eta component of the joint proposal while holding C; it
-   is an attribution experiment, not an independently derived eta optimum.
-   Candidate C values are geometric
+   starting point; the paper does not publish an OPT/SQuAD K=1 tuple. The
+   eta-component lane applies the eta component of the joint proposal while
+   holding C; it is an attribution experiment, not an independently derived
+   eta optimum. Candidate C values are geometric
    (`exp` of fixed log offsets). Log-EMA is 0.1, the per-update C change is at
    most 10%, and the eta change is at most 25%.
-4. **Release-only Signed online.** It is explicitly recorded as blocked. The
+5. **Release-only Signed online.** It is explicitly recorded as blocked. The
    authoritative research plan does not permit this stage until the previous
    gates pass and a loss-coupled release-only controller has been separately
    implemented and audited. The existing MSE controller is not substituted.
@@ -59,13 +88,23 @@ The frozen gate has three parts:
   optima;
 - B: median Spearman correlation between exact raw-moment score and negative
   eta-optimized one-step loss is at least 0.3;
-- C: K=40 noiseless rho reconstruction has at most 10% median relative error
-  and at least 0.5 top-1 loss-selection agreement; the analytically debiased
-  noisy shadow has median Signed-vs-raw rho Spearman at least 0.3 and top-1
-  loss-selection agreement at least 0.4. State metrics require 75% coverage
-  and noisy-repeat metrics require 80% coverage. Top-3 overlap is retained
-  only as a descriptive statistic because, with four common candidates, its
-  random-ranking expectation is already 0.75.
+- C: the preregistered primary estimator is the PAVA/plugin post-processing of
+  one joint release at the actual Gaussian noise and current observation
+  window. At least eight frozen states and 90% valid release decisions are
+  required. Each of `decrease/hold/expand` needs support from at least three
+  distinct states; release repeats never count as extra states. Balanced
+  action accuracy must be at least 0.60, and overall accuracy must exceed both
+  0.55 and the majority-action baseline by 0.10. On oracle-move states, mean
+  available loss headroom must be at least `5e-4` and selected-action regret
+  at most half that headroom. Mean loss may not exceed hold, at least 60% of
+  actions must be non-worse than hold, and at least 55% must strictly improve
+  when the oracle says to move.
+
+Dense-grid Signed-vs-raw Spearman, top-1 selection, the raw analytically
+debiased estimator, and zero/partial-noise ablations remain in the report but
+are not the action go/no-go criterion. This matters because a controller may
+recover a useful coarse action even when it cannot reproduce the complete
+ordering of forty closely spaced thresholds.
 
 These are necessary screening thresholds, not proof of final-task utility.
 Failure is preserved as a valid negative result and prevents a longer live or
@@ -102,6 +141,11 @@ stages/01-frozen-oracle-gold/
 stages/02-corrected-raw-live/
 stages/03-online-signed/
 ```
+
+The expansion analysis is stored below
+`stages/01-frozen-oracle-gold/signed-ceta-expansion/analysis/` as
+`aggregate.json` and `per_state.jsonl`. An interrupted partial analysis is
+quarantined under that Slurm attempt before being recomputed.
 
 Two hours before the walltime, `SIGUSR1` requests a synchronized checkpoint
 from every active lane. The batch shell re-waits and reaps every live `srun`

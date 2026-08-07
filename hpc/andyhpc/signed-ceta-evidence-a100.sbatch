@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=dpzo-signed-ceta-evidence
-#SBATCH --partition=l40
+#SBATCH --partition=a100
 #SBATCH --nodes=1
-#SBATCH --ntasks=2
-#SBATCH --gres=gpu:l40:2
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:a100:1
 #SBATCH --cpus-per-task=6
-#SBATCH --mem=192000M
-#SBATCH --time=2-00:00:00
+#SBATCH --mem=64000M
+#SBATCH --time=1-12:00:00
 #SBATCH --signal=B:USR1@7200
 #SBATCH --no-requeue
 #SBATCH --output=/scratch/%u/runs/dp-aggzo/slurm/%x-%j.out
@@ -87,6 +87,21 @@ export SIGNED_CETA_EVIDENCE_CANDIDATE_MULTIPLIERS
 SIGNED_CETA_EVIDENCE_CANDIDATE_MULTIPLIERS=$( \
     manifest_get design.C_candidate_multipliers | tr -d '[] ' \
 )
+EXPANSION_SCRIPT=$(manifest_get design.expansion_analysis.script)
+EXPANSION_WINDOW_MULTIPLIERS=$(
+    manifest_get design.expansion_analysis.observation_window_multipliers |
+        tr -d '[] '
+)
+EXPANSION_NOISE_FRACTIONS=$(
+    manifest_get design.expansion_analysis.noise_fractions | tr -d '[] '
+)
+EXPANSION_ACTION_FACTOR=$(
+    manifest_get design.expansion_analysis.action_factor
+)
+EXPANSION_RELEASE_REPEATS=$(
+    manifest_get design.expansion_analysis.release_repeats
+)
+EXPANSION_SEED=$(manifest_get seeds.oracle_seed)
 record_stage() {
     "$PYTHON_BIN" "$MANIFEST" --repo "$DPAGGZO_REPO" \
         --output-root "$OUTPUT_ROOT" --record-stage "$1" \
@@ -254,6 +269,52 @@ analyze_all_signed_snapshots() {
     )
 }
 
+expansion_analysis_complete() {
+    local root=$1
+    [[ -s "$root/analysis/aggregate.json" ]] || return 1
+    [[ -s "$root/analysis/per_state.jsonl" ]] || return 1
+    "$PYTHON_BIN" -c \
+        'import json,sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    payload = json.load(stream)
+assert isinstance(payload, dict)
+with open(sys.argv[2], encoding="utf-8") as stream:
+    assert any(line.strip() for line in stream)' \
+        "$root/analysis/aggregate.json" "$root/analysis/per_state.jsonl"
+}
+
+analyze_signed_ceta_expansion() {
+    local lane_root=$1 root=$2 quarantine
+    expansion_analysis_complete "$root" && return 0
+    if [[ -e "$root" ]]; then
+        quarantine=$ATTEMPT/incomplete-signed-ceta-expansion
+        [[ ! -e "$quarantine" ]] || {
+            echo "incomplete expansion-analysis quarantine exists: $quarantine" >&2
+            return 1
+        }
+        mv -- "$root" "$quarantine"
+    fi
+    install -d -m 700 "$root"
+    [[ -f "$DPAGGZO_REPO/$EXPANSION_SCRIPT" ]] || {
+        echo "missing expansion analyzer: $DPAGGZO_REPO/$EXPANSION_SCRIPT" >&2
+        return 1
+    }
+    (
+        cd "$DPAGGZO_REPO"
+        "$PYTHON_BIN" "$EXPANSION_SCRIPT" \
+            --run-root "$lane_root" \
+            --output-dir "$root/analysis" \
+            --observation-window-multipliers \
+                "$EXPANSION_WINDOW_MULTIPLIERS" \
+            --noise-fractions "$EXPANSION_NOISE_FRACTIONS" \
+            --action-factor "$EXPANSION_ACTION_FACTOR" \
+            --release-repeats "$EXPANSION_RELEASE_REPEATS" \
+            --seed "$EXPANSION_SEED" \
+            >"$root/stdout.log" 2>"$root/stderr.log"
+    )
+    expansion_analysis_complete "$root"
+}
+
 # Stage 0: deterministic CPU replay of the already-completed pilot.  This
 # catches source/selector drift before any new model is loaded.
 OFFLINE=$OUTPUT_ROOT/$(manifest_get stages.0.relative_dir)
@@ -307,8 +368,11 @@ GOLD=$OUTPUT_ROOT/$(manifest_get stages.1.relative_dir)
 if [[ "$(stage_status 1)" == pending ]]; then
     run_lane_group gold 0
     analyze_all_signed_snapshots "$GOLD/lanes" "$GOLD/aggregate_analysis"
+    EXPANSION=$GOLD/signed-ceta-expansion
+    analyze_signed_ceta_expansion "$GOLD/lanes" "$EXPANSION"
     "$PYTHON_BIN" "$GATE" --stage frozen_oracle_gold \
         --input "$GOLD/aggregate_analysis/analysis_summary.json" \
+        --expansion-input "$EXPANSION/analysis/aggregate.json" \
         --manifest "$OUTPUT_ROOT/submission_manifest.json" \
         --output "$GOLD/GATE.json"
     if json_passed "$GOLD/GATE.json"; then

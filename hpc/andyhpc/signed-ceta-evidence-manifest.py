@@ -40,7 +40,7 @@ from write_oracle_mse_manifest import (  # noqa: E402
 )
 
 
-PROFILE = "opt1.3b-squad-k1-signed-ceta-evidence-worker-pool-v2"
+PROFILE = "opt1.3b-squad-k1-signed-ceta-expansion-single-a100-v3"
 CLASSIFICATION = "owner_only_non_private_oracle_evidence"
 STAGE_ORDER = (
     "offline_replay",
@@ -106,7 +106,7 @@ def resolved_execution(output_root: Path) -> dict[str, Any]:
     """Resolve the immutable Slurm worker-pool contract for this run."""
 
     concurrency = _env_int(
-        "SIGNED_CETA_EVIDENCE_GPU_COUNT", 2, minimum=1
+        "SIGNED_CETA_EVIDENCE_GPU_COUNT", 1, minimum=1
     )
     if concurrency not in {1, 2, 4}:
         raise ValueError("SIGNED_CETA_EVIDENCE_GPU_COUNT must be 1, 2, or 4")
@@ -114,19 +114,19 @@ def resolved_execution(output_root: Path) -> dict[str, Any]:
         "SIGNED_CETA_EVIDENCE_CPUS_PER_TASK", 6, minimum=1
     )
     memory_per_task_mib = _env_int(
-        "SIGNED_CETA_EVIDENCE_MEMORY_PER_TASK_MIB", 96000, minimum=1
+        "SIGNED_CETA_EVIDENCE_MEMORY_PER_TASK_MIB", 64000, minimum=1
     )
     signal_seconds = _env_int(
         "SIGNED_CETA_EVIDENCE_SIGNAL_SECONDS", 7200, minimum=60
     )
     time_limit = os.environ.get(
-        "SIGNED_CETA_EVIDENCE_TIME_LIMIT", "2-00:00:00"
+        "SIGNED_CETA_EVIDENCE_TIME_LIMIT", "1-12:00:00"
     ).strip()
     if not re.fullmatch(r"\d+-\d{2}:\d{2}:\d{2}", time_limit):
         raise ValueError("SIGNED_CETA_EVIDENCE_TIME_LIMIT must be D-HH:MM:SS")
-    partition = _env_token("SIGNED_CETA_EVIDENCE_PARTITION", "l40")
-    gres_type = _env_token("SIGNED_CETA_EVIDENCE_GRES_TYPE", "l40")
-    gpu_type = _env_token("SIGNED_CETA_EVIDENCE_GPU_TYPE", "L40")
+    partition = _env_token("SIGNED_CETA_EVIDENCE_PARTITION", "a100")
+    gres_type = _env_token("SIGNED_CETA_EVIDENCE_GRES_TYPE", "a100")
+    gpu_type = _env_token("SIGNED_CETA_EVIDENCE_GPU_TYPE", "A100")
     account = _env_token("DPAGGZO_ACCOUNT", "ecs")
     qos = _env_token("DPAGGZO_QOS", "ecsgpu")
     return {
@@ -256,11 +256,14 @@ def resolved_design() -> dict[str, Any]:
     c_multipliers = [math.exp(value) for value in log_c_offsets]
     surface_c = _csv_floats(
         "SIGNED_CETA_EVIDENCE_SURFACE_C_MULTIPLIERS",
-        "0.0625,0.125,0.25,0.5,1,2,4,8",
+        (
+            "0.0625,0.125,0.25,0.5,0.8,1,1.25,1.5625,1.6,"
+            "1.953125,2,2.5,3.2,4,5,8,16,32"
+        ),
     )
     surface_eta = _csv_floats(
         "SIGNED_CETA_EVIDENCE_SURFACE_ETA_MULTIPLIERS",
-        "0,0.125,0.25,0.5,1,2,4,8",
+        "0,0.125,0.25,0.5,1,2,4,8,16,32,64",
         allow_zero=True,
     )
     if 1.0 not in surface_c or 1.0 not in surface_eta:
@@ -288,10 +291,10 @@ def resolved_design() -> dict[str, Any]:
         "gold_state_steps": gold_state_steps,
         "live_steps": live_steps,
         "gold_loss_noise_repeats": _env_int(
-            "SIGNED_CETA_EVIDENCE_GOLD_LOSS_REPEATS", 32, minimum=1
+            "SIGNED_CETA_EVIDENCE_GOLD_LOSS_REPEATS", 12, minimum=1
         ),
         "gold_confirmatory_noise_repeats": _env_int(
-            "SIGNED_CETA_EVIDENCE_GOLD_CONFIRM_REPEATS", 64, minimum=1
+            "SIGNED_CETA_EVIDENCE_GOLD_CONFIRM_REPEATS", 24, minimum=1
         ),
         "gold_probe_batches": _env_int(
             "SIGNED_CETA_EVIDENCE_GOLD_PROBE_BATCHES", 2, minimum=1
@@ -303,10 +306,10 @@ def resolved_design() -> dict[str, Any]:
             "SIGNED_CETA_EVIDENCE_GOLD_RELEASE_REPEATS", 512, minimum=1
         ),
         "live_loss_noise_repeats": _env_int(
-            "SIGNED_CETA_EVIDENCE_LIVE_LOSS_REPEATS", 8, minimum=1
+            "SIGNED_CETA_EVIDENCE_LIVE_LOSS_REPEATS", 4, minimum=1
         ),
         "live_confirmatory_noise_repeats": _env_int(
-            "SIGNED_CETA_EVIDENCE_LIVE_CONFIRM_REPEATS", 16, minimum=1
+            "SIGNED_CETA_EVIDENCE_LIVE_CONFIRM_REPEATS", 8, minimum=1
         ),
         "live_probe_batches": _env_int(
             "SIGNED_CETA_EVIDENCE_LIVE_PROBE_BATCHES", 1, minimum=1
@@ -335,10 +338,34 @@ def resolved_design() -> dict[str, Any]:
         "surface_auto_expand_if_boundary": False,
         "surface_right_censoring_is_flagged": True,
         "surface_boundary_policy": (
-            "the preregistered 0.0625x--8x grid is deliberately broad; a "
+            "the preregistered 0.0625x--32x grid is deliberately broad; a "
             "boundary optimum fails Gate A rather than changing the grid after "
             "seeing private diagnostics"
         ),
+        "expansion_analysis": {
+            "script": "scripts/analyze_signed_ceta_expansion.py",
+            "observation_window_multipliers": _csv_floats(
+                "SIGNED_CETA_EVIDENCE_EXPANSION_WINDOW_MULTIPLIERS",
+                "1,1.25,1.5625,2,4",
+            ),
+            "noise_fractions": _csv_floats(
+                "SIGNED_CETA_EVIDENCE_EXPANSION_NOISE_FRACTIONS",
+                "0,0.25,0.5,1",
+                allow_zero=True,
+            ),
+            "action_factor": _env_float(
+                "SIGNED_CETA_EVIDENCE_EXPANSION_ACTION_FACTOR",
+                1.25,
+                positive=True,
+            ),
+            "release_repeats": _env_int(
+                "SIGNED_CETA_EVIDENCE_EXPANSION_RELEASE_REPEATS",
+                512,
+                minimum=1,
+            ),
+            "actual_noise_fraction_is_primary": True,
+            "single_release_decision_is_primary": True,
+        },
         "live_log_ema_rate": _env_float(
             "SIGNED_CETA_EVIDENCE_LIVE_EMA_RATE", 0.1, positive=True
         ),
@@ -402,6 +429,39 @@ def resolved_design() -> dict[str, Any]:
             ),
             "minimum_noisy_top1_overlap": _env_float(
                 "SIGNED_CETA_EVIDENCE_GATE_NOISY_TOP1", 0.4
+            ),
+            "minimum_action_condition_rows": _env_int(
+                "SIGNED_CETA_EVIDENCE_GATE_ACTION_STATES", 8, minimum=1
+            ),
+            "minimum_action_valid_rate": _env_float(
+                "SIGNED_CETA_EVIDENCE_GATE_ACTION_VALID_RATE", 0.9
+            ),
+            "minimum_action_states_per_class": _env_int(
+                "SIGNED_CETA_EVIDENCE_GATE_ACTION_CLASS_STATES", 3, minimum=1
+            ),
+            "minimum_action_balanced_accuracy": _env_float(
+                "SIGNED_CETA_EVIDENCE_GATE_ACTION_BALANCED_ACCURACY", 0.6
+            ),
+            "minimum_action_accuracy": _env_float(
+                "SIGNED_CETA_EVIDENCE_GATE_ACTION_ACCURACY", 0.55
+            ),
+            "minimum_action_accuracy_margin_over_majority": _env_float(
+                "SIGNED_CETA_EVIDENCE_GATE_ACTION_MAJORITY_MARGIN", 0.1
+            ),
+            "minimum_action_loss_headroom": _env_float(
+                "SIGNED_CETA_EVIDENCE_GATE_ACTION_HEADROOM", 5e-4
+            ),
+            "maximum_action_regret_fraction": _env_float(
+                "SIGNED_CETA_EVIDENCE_GATE_ACTION_REGRET_FRACTION", 0.5
+            ),
+            "maximum_action_vs_hold_delta": _env_float(
+                "SIGNED_CETA_EVIDENCE_GATE_ACTION_VS_HOLD_DELTA", 0.0
+            ),
+            "minimum_action_nonworse_rate": _env_float(
+                "SIGNED_CETA_EVIDENCE_GATE_ACTION_NONWORSE_RATE", 0.6
+            ),
+            "minimum_action_improve_when_move_rate": _env_float(
+                "SIGNED_CETA_EVIDENCE_GATE_ACTION_MOVE_WIN_RATE", 0.55
             ),
             "maximum_loss_right_censoring_rate": _env_float(
                 "SIGNED_CETA_EVIDENCE_GATE_MAX_CENSORING", 0.25
@@ -481,6 +541,31 @@ def resolved_design() -> dict[str, Any]:
         raise ValueError("live steps exceed accounting horizon")
     if design["save_steps"] % design["eval_steps"] != 0:
         raise ValueError("save_steps must be a multiple of eval_steps")
+    expansion = design["expansion_analysis"]
+    if 1.0 not in expansion["observation_window_multipliers"]:
+        raise ValueError("expansion windows must contain the 1.0 anchor")
+    if (
+        expansion["noise_fractions"][0] != 0.0
+        or expansion["noise_fractions"][-1] != 1.0
+    ):
+        raise ValueError("expansion noise fractions must span zero through one")
+    if expansion["action_factor"] <= 1.0:
+        raise ValueError("expansion action factor must exceed one")
+    required_local_loss_points = {
+        candidate
+        for window in expansion["observation_window_multipliers"]
+        for candidate in (
+            window / expansion["action_factor"],
+            window,
+            window * expansion["action_factor"],
+        )
+    }
+    missing_local_loss_points = sorted(required_local_loss_points - set(surface_c))
+    if missing_local_loss_points:
+        raise ValueError(
+            "surface C grid must contain every expansion decrease/hold/expand "
+            f"point; missing {missing_local_loss_points}"
+        )
     for key in (
         "live_log_ema_rate",
         "live_max_C_relative_change",
@@ -505,6 +590,13 @@ def resolved_design() -> dict[str, Any]:
         "minimum_noiseless_top1_overlap",
         "minimum_noisy_rho_spearman",
         "minimum_noisy_top1_overlap",
+        "minimum_action_valid_rate",
+        "minimum_action_balanced_accuracy",
+        "minimum_action_accuracy",
+        "minimum_action_accuracy_margin_over_majority",
+        "maximum_action_regret_fraction",
+        "minimum_action_nonworse_rate",
+        "minimum_action_improve_when_move_rate",
         "maximum_loss_right_censoring_rate",
         "minimum_live_lower_loss_rate",
         "maximum_live_boundary_rate",
@@ -521,6 +613,7 @@ def resolved_design() -> dict[str, Any]:
         "minimum_empirical_headroom",
         "maximum_eta_anchor_multiplicative_error",
         "maximum_noiseless_rho_relative_error",
+        "minimum_action_loss_headroom",
         "maximum_live_signed_noiseless_median_joint_log_distance",
         "maximum_live_signed_noisy_median_joint_log_distance",
         "maximum_live_signed_noisy_mean_joint_log_distance",
@@ -626,6 +719,18 @@ def _resume_environment(
         "SIGNED_CETA_EVIDENCE_SURFACE_ETA_MULTIPLIERS": _csv(
             design["surface_eta_multipliers"]
         ),
+        "SIGNED_CETA_EVIDENCE_EXPANSION_WINDOW_MULTIPLIERS": _csv(
+            design["expansion_analysis"]["observation_window_multipliers"]
+        ),
+        "SIGNED_CETA_EVIDENCE_EXPANSION_NOISE_FRACTIONS": _csv(
+            design["expansion_analysis"]["noise_fractions"]
+        ),
+        "SIGNED_CETA_EVIDENCE_EXPANSION_ACTION_FACTOR": format(
+            design["expansion_analysis"]["action_factor"], ".17g"
+        ),
+        "SIGNED_CETA_EVIDENCE_EXPANSION_RELEASE_REPEATS": str(
+            design["expansion_analysis"]["release_repeats"]
+        ),
         "SIGNED_CETA_EVIDENCE_NUM_BINS": str(
             design["signed_slaclip_num_bins"]
         ),
@@ -658,6 +763,40 @@ def _resume_environment(
         ),
         "SIGNED_CETA_EVIDENCE_CANDIDATE_MULTIPLIERS": _csv(
             design["C_candidate_multipliers"]
+        ),
+        "SIGNED_CETA_EVIDENCE_GATE_ACTION_STATES": str(
+            design["gate"]["minimum_action_condition_rows"]
+        ),
+        "SIGNED_CETA_EVIDENCE_GATE_ACTION_VALID_RATE": format(
+            design["gate"]["minimum_action_valid_rate"], ".17g"
+        ),
+        "SIGNED_CETA_EVIDENCE_GATE_ACTION_CLASS_STATES": str(
+            design["gate"]["minimum_action_states_per_class"]
+        ),
+        "SIGNED_CETA_EVIDENCE_GATE_ACTION_BALANCED_ACCURACY": format(
+            design["gate"]["minimum_action_balanced_accuracy"], ".17g"
+        ),
+        "SIGNED_CETA_EVIDENCE_GATE_ACTION_ACCURACY": format(
+            design["gate"]["minimum_action_accuracy"], ".17g"
+        ),
+        "SIGNED_CETA_EVIDENCE_GATE_ACTION_MAJORITY_MARGIN": format(
+            design["gate"]["minimum_action_accuracy_margin_over_majority"],
+            ".17g",
+        ),
+        "SIGNED_CETA_EVIDENCE_GATE_ACTION_HEADROOM": format(
+            design["gate"]["minimum_action_loss_headroom"], ".17g"
+        ),
+        "SIGNED_CETA_EVIDENCE_GATE_ACTION_REGRET_FRACTION": format(
+            design["gate"]["maximum_action_regret_fraction"], ".17g"
+        ),
+        "SIGNED_CETA_EVIDENCE_GATE_ACTION_VS_HOLD_DELTA": format(
+            design["gate"]["maximum_action_vs_hold_delta"], ".17g"
+        ),
+        "SIGNED_CETA_EVIDENCE_GATE_ACTION_NONWORSE_RATE": format(
+            design["gate"]["minimum_action_nonworse_rate"], ".17g"
+        ),
+        "SIGNED_CETA_EVIDENCE_GATE_ACTION_MOVE_WIN_RATE": format(
+            design["gate"]["minimum_action_improve_when_move_rate"], ".17g"
         ),
         "SIGNED_CETA_EVIDENCE_GATE_LIVE_MAX_FINAL_LOSS_DIFF": format(
             design["gate"]["maximum_live_final_loss_difference"], ".17g"
