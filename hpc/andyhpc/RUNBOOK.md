@@ -128,3 +128,25 @@ squeue -u "$USER"
 sacct -j JOB_ID
 seff JOB_ID
 ```
+
+## Fresh factorized Signed local-action audit
+
+The fresh-state screening audit uses one A100 and one non-array allocation.
+Its nine seeded lanes, compact single-release analysis, and split C/eta/joint
+gates all execute inside that allocation:
+
+```bash
+hpc/andyhpc/submit_factorized_local_action.sh --test-only
+hpc/andyhpc/submit_factorized_local_action.sh
+```
+
+Resume an interrupted run without changing its manifest or source snapshot:
+
+```bash
+hpc/andyhpc/submit_factorized_local_action.sh --resume /scratch/$USER/runs/dp-aggzo/experiments/factorized-local-action/RUN_ID
+```
+
+This is an owner-only non-private oracle diagnostic. A passing C-only gate
+authorizes a later C-only causal pilot; a separately passing paired-action gate
+authorizes a joint C/eta pilot conditional on the initial eta calibration. See
+`docs/FACTORIZED_LOCAL_ACTION_AUDIT.md`.

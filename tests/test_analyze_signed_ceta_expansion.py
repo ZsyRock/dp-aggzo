@@ -20,7 +20,9 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(MODULE)
 
 
-def _write_snapshot(root: Path, *, state_step: int = 3) -> Path:
+def _write_snapshot(
+    root: Path, *, state_step: int = 3, factorized: bool = False
+) -> Path:
     analysis = root / "analysis"
     analysis.mkdir(parents=True)
     report = {
@@ -33,7 +35,16 @@ def _write_snapshot(root: Path, *, state_step: int = 3) -> Path:
             "expected_batch_size_B0": 4.0,
             "realized_batch_size": 6,
             "noise_multiplier": 0.5,
-            "num_bins": 4,
+            "num_bins": 5 if factorized else 4,
+            **(
+                {
+                    "anchor_learning_rate": 1.0,
+                    "coefficient_sha256": f"coeff-{state_step}",
+                    "training_minibatch_sha256": f"batch-{state_step}",
+                }
+                if factorized
+                else {}
+            ),
         },
         "loss_surfaces": {
             "fixed_public_probe": {
@@ -51,7 +62,25 @@ def _write_snapshot(root: Path, *, state_step: int = 3) -> Path:
                             (5.0, 1.5),
                             (8.0, 1.0),
                         )
-                    ]
+                    ],
+                    **(
+                        {
+                            "surface_summary": [
+                                {
+                                    "threshold": threshold,
+                                    "learning_rate": eta,
+                                    "loss": {
+                                        "mean": (threshold - 5.0) ** 2
+                                        + (eta - 2.0) ** 2
+                                    },
+                                }
+                                for threshold in (2.0, 3.2, 4.0, 5.0, 8.0)
+                                for eta in (0.5, 1.0, 2.0)
+                            ]
+                        }
+                        if factorized
+                        else {}
+                    ),
                 }
             }
         },
@@ -98,7 +127,57 @@ def _run(snapshot_parent: Path, output: Path) -> tuple[list[dict], dict]:
     return rows, aggregate
 
 
-def test_single_release_is_the_primary_unit_and_pava_is_primary(tmp_path: Path) -> None:
+def test_factorized_anchor_audit_keeps_single_release_and_axis_gates_separate(
+    tmp_path: Path,
+) -> None:
+    snapshot = tmp_path / "snapshot"
+    _write_snapshot(snapshot, factorized=True)
+    output = tmp_path / "factorized-output"
+    assert MODULE.main(
+        [
+            str(snapshot),
+            "--output-dir",
+            str(output),
+            "--observation-window-multipliers",
+            "1",
+            "--anchor-pairs",
+            "default:4:1",
+            "--noise-fractions",
+            "0,1",
+            "--action-factor",
+            "1.25",
+            "--eta-action-factor",
+            "2",
+            "--release-repeats",
+            "3",
+            "--deadband",
+            "0",
+        ]
+    ) == 0
+    rows = [
+        json.loads(line)
+        for line in (output / "per_state.jsonl").read_text().splitlines()
+        if line
+    ]
+    primary = next(row for row in rows if row["condition"]["noise_fraction"] == 1)
+    assert primary["condition"]["anchor_name"] == "default"
+    oracle = primary["factorized"]["oracle"]["families"]
+    assert oracle["c_only"]["c_action"] == "expand"
+    assert oracle["eta_only"]["eta_action"] == "increase"
+    noisy = primary["factorized"]["methods"]["noisy_pava_plugin"]
+    assert noisy["release_count"] == 3
+    assert noisy["curve_averaged_before_decision"] is False
+    assert set(noisy["families"]) == {"c_only", "eta_only", "joint"}
+    aggregate = json.loads((output / "aggregate.json").read_text())
+    factorized = aggregate["factorized"]
+    key = "noisy_raw_debiased:c_only"
+    assert factorized["primary_actual_noise_all_anchor_metrics"][key][
+        "release_count"
+    ] == 3
+    assert "structurally selects hold" in factorized["eta_identifiability_warning"]
+
+
+def test_single_release_is_primary_and_affine_square_is_debiased(tmp_path: Path) -> None:
     snapshots = tmp_path / "snapshots"
     _write_snapshot(snapshots / "state-3")
     rows, aggregate = _run(snapshots, tmp_path / "output")
@@ -109,7 +188,7 @@ def test_single_release_is_the_primary_unit_and_pava_is_primary(tmp_path: Path) 
     primary = primary[0]
     assert primary["condition"]["noise_fraction"] == 1.0
     assert primary["condition"]["observation_window_multiplier"] == 1.0
-    assert primary["primary_method"] == "noisy_pava_plugin"
+    assert primary["primary_method"] == "noisy_raw_debiased"
     assert primary["release_contract"]["privacy_accountant_calls"] == 0
 
     for name in ("noisy_pava_plugin", "noisy_raw_debiased"):
@@ -121,8 +200,8 @@ def test_single_release_is_the_primary_unit_and_pava_is_primary(tmp_path: Path) 
         assert sum(method["action_counts"].values()) == method["valid_decision_count"]
         assert method["deterministic_decision"] is None
 
-    assert aggregate["primary_method"] == "noisy_pava_plugin"
-    assert aggregate["primary_metrics"]["method"] == "noisy_pava_plugin"
+    assert aggregate["primary_method"] == "noisy_raw_debiased"
+    assert aggregate["primary_metrics"]["method"] == "noisy_raw_debiased"
     assert aggregate["primary_metrics"]["decision_count"] == 6
     assert aggregate["primary_metrics"]["valid_decision_rate"] == pytest.approx(1.0)
     assert aggregate["primary_metrics"]["probability_nonworse_than_hold"] is not None
@@ -198,7 +277,7 @@ def _aggregate_row(truth: str, predicted: str, state: int) -> dict:
             "observation_window_multiplier": 1.0,
             "noise_fraction": 1.0,
         },
-        "methods": {"noisy_pava_plugin": method},
+        "methods": {"noisy_raw_debiased": method},
     }
 
 
