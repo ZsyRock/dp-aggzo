@@ -5,6 +5,32 @@ by `dp_aggzo.oracle_ceta_controller` and the OPT trainer integration. It is not
 the legacy coefficient-MSE clipping controller and it is not yet a private
 Signed-SlaClip controller.
 
+The runtime exposes two explicitly named selection policies. The historical
+`curve_optimum` policy uses the future-Poisson objective described below. The
+new `factorized_local` policy in
+`dp_aggzo.factorized_oracle_controller` matches the frozen local-action audit:
+
+```text
+C actions   = {C_t / f_C, C_t, exploration toward f_C C_t}
+eta actions = {eta_t / f_eta, eta_t, f_eta eta_t}
+Q_fixed(C)  = [sum_i clip_C(Delta_i) / B0]^2
+              + (sigma C / B0)^2.
+```
+
+It constructs `kappa_t = eta_t Q_fixed(C_t) / A(C_t)` and ranks C-only,
+eta-only, and joint actions using the same `J_t` formula. Only the raw exact
+decision controls the trajectory, strictly at `t+1`. The same local selector
+is also logged for the noiseless K-bin sketch, the actual noisy raw-affine
+Signed reconstruction, and the projected/PAVA sensitivity reconstruction.
+The noisy raw-affine fixed-batch primary uses
+`max(A_hat^2 - Var_Gaussian(A_hat), 0)` and records the positive-part bias;
+it does not subtract a Poisson term because this diagnostic conditions on the
+already realised source minibatch. Expansion remains a labelled left-boundary
+exploration heuristic rather than an identified estimate above `C_t`.
+
+Both policies are checkpointable and strictly lag one, but their objectives
+must not be pooled or described as interchangeable.
+
 ## Question and causal protocol
 
 For scalar DP-ZO, let

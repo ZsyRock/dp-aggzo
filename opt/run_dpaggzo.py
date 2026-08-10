@@ -280,6 +280,14 @@ class OurArguments(TrainingArguments):
     # noisy-Signed policy shadows for a paired control trajectory.
     oracle_ceta_enabled: bool = False
     oracle_ceta_mode: str = "fixed"
+    # ``curve_optimum`` preserves the historical future-Poisson controller.
+    # ``factorized_local`` is the NON-PRIVATE strict-lag-one online analogue
+    # of the preregistered frozen-state local-action audit.
+    oracle_ceta_selection_policy: str = "curve_optimum"
+    oracle_ceta_factorized_c_factor: float = 1.25
+    oracle_ceta_factorized_eta_factor: float = 2.0
+    oracle_ceta_factorized_deadband: float = 1e-2
+    oracle_ceta_factorized_anchor_tolerance: float = 1e-12
     oracle_ceta_candidate_multipliers: str = (
         "0.25,0.375,0.5,0.625,0.75,0.875,1,"
         "1.25,1.5,2,3,4"
@@ -902,6 +910,32 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         raise ValueError(
             "--oracle_ceta_mode must be fixed, joint, c_only, or eta_only"
         )
+    if args.oracle_ceta_selection_policy not in {
+        "curve_optimum",
+        "factorized_local",
+    }:
+        raise ValueError(
+            "--oracle_ceta_selection_policy must be curve_optimum or "
+            "factorized_local"
+        )
+    for name in (
+        "oracle_ceta_factorized_c_factor",
+        "oracle_ceta_factorized_eta_factor",
+    ):
+        value = float(getattr(args, name))
+        if not math.isfinite(value) or value <= 1.0:
+            raise ValueError(f"--{name} must be finite and greater than one")
+    for name in (
+        "oracle_ceta_factorized_deadband",
+        "oracle_ceta_factorized_anchor_tolerance",
+    ):
+        value = float(getattr(args, name))
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"--{name} must be finite and non-negative")
+    if args.oracle_ceta_factorized_deadband > 1.0:
+        raise ValueError(
+            "--oracle_ceta_factorized_deadband must not exceed one"
+        )
     if args.oracle_ceta_num_bins <= 0:
         raise ValueError("--oracle_ceta_num_bins must be positive")
     if not 0.0 < args.oracle_ceta_c_min <= args.dpzero_clip_threshold:
@@ -1291,6 +1325,10 @@ class Framework:
         # Calculate metrics 
         metric_name = getattr(self.task, "metric_name", "accuracy")
         metrics = {metric_name: calculate_metric(predictions, metric_name)}
+        # SQuAD convention reports token-overlap F1 together with normalized
+        # exact match.  EM reuses the predictions above and adds no model pass.
+        if self.args.task_name == "SQuAD" and metric_name == "f1":
+            metrics["em"] = calculate_metric(predictions, "em")
         return metrics
 
 

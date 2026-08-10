@@ -100,15 +100,30 @@ mark_complete() {
         echo "missing privacy events for $RUN_ROOT" >&2
         return 1
     }
-    local step count state_dir
+    local step count state_dir report report_count=0 complete_count=0
+    local expected_count=${#EXPECTED_SNAPSHOT_STEPS[@]}
+    local -a hidden_temporary_snapshots=() reports=()
+    mapfile -t hidden_temporary_snapshots < <(
+        find "$SIGNED_OUTPUT/oracle_checkpoints" -mindepth 1 -maxdepth 1 \
+            -type d -name '.state-step-*.tmp-*' -print 2>/dev/null
+    )
+    if ((${#hidden_temporary_snapshots[@]})); then
+        echo "warning: ignoring ${#hidden_temporary_snapshots[@]} unpublished " \
+             "atomic Signed snapshot temporary directories" >&2
+    fi
     for step in "${EXPECTED_SNAPSHOT_STEPS[@]}"; do
         count=0
         while IFS= read -r state_dir; do
             [[ -f "$state_dir/COMPLETE" ]] || continue
+            [[ -s "$state_dir/analysis/signed_oracle_report.json" ]] || {
+                echo "complete Signed snapshot lacks its report: $state_dir" >&2
+                return 1
+            }
             ((count += 1))
         done < <(
             find "$SIGNED_OUTPUT/oracle_checkpoints" -mindepth 1 -maxdepth 1 \
                 -type d -name "state-step-$(printf '%06d' "$step")-signed-*" \
+                ! -name '.*' \
                 -print 2>/dev/null
         )
         if ((count != 1)); then
@@ -116,6 +131,37 @@ mark_complete() {
             return 1
         fi
     done
+    while IFS= read -r state_dir; do
+        [[ -f "$state_dir/COMPLETE" ]] || {
+            echo "published Signed snapshot lacks COMPLETE: $state_dir" >&2
+            return 1
+        }
+        report=$state_dir/analysis/signed_oracle_report.json
+        [[ -s "$report" ]] || {
+            echo "published Signed snapshot lacks its report: $state_dir" >&2
+            return 1
+        }
+        mapfile -t reports < <(
+            find "$state_dir" -type f -name signed_oracle_report.json \
+                -print 2>/dev/null
+        )
+        if ((${#reports[@]} != 1)) || [[ "${reports[0]:-}" != "$report" ]]; then
+            echo "published Signed snapshot must contain exactly its direct report: " \
+                 "$state_dir (found ${#reports[@]})" >&2
+            return 1
+        fi
+        ((complete_count += 1))
+        ((report_count += 1))
+    done < <(
+        find "$SIGNED_OUTPUT/oracle_checkpoints" -mindepth 1 -maxdepth 1 \
+            -type d -name 'state-step-*-signed-*' ! -name '.*' \
+            -print 2>/dev/null
+    )
+    if ((complete_count != expected_count || report_count != expected_count)); then
+        echo "expected exactly $expected_count complete Signed snapshots/reports; " \
+             "found $complete_count complete snapshots and $report_count reports" >&2
+        return 1
+    fi
     printf 'completed_utc=%s phase=%s mode=%s C0=%s eta0=%s job=%s\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PHASE" "$CETA_MODE" \
         "$INITIAL_C" "$INITIAL_ETA" "$SLURM_JOB_ID" >"$RUN_ROOT/LANE_COMPLETE"

@@ -191,6 +191,10 @@ def _payload(args: argparse.Namespace) -> dict[str, Any]:
             "noise_multiplier": 4.47265625,
             "fresh_physical_state_count": 9,
             "state_independence": "nine distinct seeded trajectories; one frozen state each",
+            "frozen_state_steps": [5],
+            "automatic_checkpoint_fractions": [],
+            "reports_per_lane": 1,
+            "expected_report_count": 9,
             "anchors": [
                 {"name": "default", "C": 10.0, "eta": 2e-6},
                 {"name": "wide", "C": 40.0, "eta": 8e-6},

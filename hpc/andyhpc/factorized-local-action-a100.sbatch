@@ -255,6 +255,72 @@ done
 write_stage "$FRESH" passed nine_fresh_seeded_frozen_states_completed
 stop_if_requested
 
+# Resolve the one preregistered state from each lane explicitly.  Never hand a
+# broad run root to the analyzer: an accidental or forensic checkpoint must
+# fail the contract instead of silently becoming an extra statistical unit.
+SNAPSHOT_ARGS=()
+ALL_SIGNED_REPORTS=()
+for ((INDEX=0; INDEX<LANE_COUNT; INDEX++)); do
+    LANE_ROOT=$OUTPUT_ROOT/$(lane_value "$INDEX" run_relative_dir)
+    CHECKPOINT_ROOT=$LANE_ROOT/signed_oracle_output/oracle_checkpoints
+    mapfile -t HIDDEN_TEMP_SNAPSHOTS < <(
+        find "$CHECKPOINT_ROOT" -mindepth 1 -maxdepth 1 -type d \
+            -name '.state-step-*.tmp-*' -print 2>/dev/null
+    )
+    if ((${#HIDDEN_TEMP_SNAPSHOTS[@]})); then
+        echo "warning: lane $INDEX has ${#HIDDEN_TEMP_SNAPSHOTS[@]} unpublished " \
+             "atomic snapshot temporary directories; ignoring them" >&2
+    fi
+    mapfile -t PUBLISHED_SNAPSHOTS < <(
+        find "$CHECKPOINT_ROOT" -mindepth 1 -maxdepth 1 -type d \
+            -name 'state-step-*-signed-*' ! -name '.*' -print
+    )
+    for SNAPSHOT_DIR in "${PUBLISHED_SNAPSHOTS[@]}"; do
+        REPORT=$SNAPSHOT_DIR/analysis/signed_oracle_report.json
+        [[ -f "$SNAPSHOT_DIR/COMPLETE" && -s "$REPORT" ]] || {
+            echo "lane $INDEX has a non-atomic published Signed snapshot: " \
+                 "$SNAPSHOT_DIR" >&2
+            exit 2
+        }
+        mapfile -t STATE_REPORTS < <(
+            find "$SNAPSHOT_DIR" -type f -name signed_oracle_report.json -print
+        )
+        if ((${#STATE_REPORTS[@]} != 1)) || \
+            [[ "${STATE_REPORTS[0]:-}" != "$REPORT" ]]; then
+            echo "lane $INDEX published snapshot must contain exactly its direct " \
+                 "report: $SNAPSHOT_DIR (found ${#STATE_REPORTS[@]})" >&2
+            exit 2
+        fi
+        ALL_SIGNED_REPORTS+=("$REPORT")
+    done
+    SNAPSHOT_STEP=$(lane_value "$INDEX" state_steps.0)
+    mapfile -t MATCHING_SNAPSHOTS < <(
+        find "$CHECKPOINT_ROOT" \
+            -mindepth 1 -maxdepth 1 -type d \
+            -name "state-step-$(printf '%06d' "$SNAPSHOT_STEP")-signed-*" \
+            ! -name '.*' \
+            -print
+    )
+    ((${#MATCHING_SNAPSHOTS[@]} == 1)) || {
+        echo "lane $INDEX must contain one state-$SNAPSHOT_STEP snapshot; " \
+             "found ${#MATCHING_SNAPSHOTS[@]}" >&2
+        exit 2
+    }
+    SNAPSHOT_DIR=${MATCHING_SNAPSHOTS[0]}
+    REPORT=$SNAPSHOT_DIR/analysis/signed_oracle_report.json
+    [[ -f "$SNAPSHOT_DIR/COMPLETE" && -s "$REPORT" && \
+       -s "$SNAPSHOT_DIR/analysis/raw_per_example_scales.pt" ]] || {
+        echo "lane $INDEX has an incomplete selected Signed snapshot: $SNAPSHOT_DIR" >&2
+        exit 2
+    }
+    SNAPSHOT_ARGS+=("$REPORT")
+done
+((${#SNAPSHOT_ARGS[@]} == 9 && ${#ALL_SIGNED_REPORTS[@]} == 9)) || {
+    echo "factorized audit requires exactly nine selected and total Signed reports; " \
+         "selected ${#SNAPSHOT_ARGS[@]}, found ${#ALL_SIGNED_REPORTS[@]} total" >&2
+    exit 2
+}
+
 ANALYSIS=$OUTPUT_ROOT/stages/02-factorized-analysis
 ANALYSIS_COMPLETE=$ANALYSIS/ANALYSIS_COMPLETE.json
 analysis_complete_valid() {
@@ -286,7 +352,7 @@ if ! analysis_complete_valid; then
     (
         cd "$DPAGGZO_REPO"
         "$PYTHON_BIN" scripts/analyze_signed_ceta_expansion.py \
-            --run-root "$FRESH/lanes" --output-dir "$ANALYSIS/results" \
+            "${SNAPSHOT_ARGS[@]}" --output-dir "$ANALYSIS/results" \
             --observation-window-multipliers 1 \
             --anchor-pairs \
                 'default:10:2e-6,wide:40:8e-6,high_eta:40:6.4e-5,high_c:160:3.2e-5' \

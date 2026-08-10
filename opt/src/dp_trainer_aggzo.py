@@ -168,6 +168,11 @@ from dp_aggzo.oracle_ceta_controller import (
     poisson_plugin_from_raw_scales,
     select_ceta_policy,
 )
+from dp_aggzo.factorized_local_action import surrogate_factorized_decision
+from dp_aggzo.factorized_oracle_controller import (
+    FactorizedOracleCetaController,
+    FactorizedOracleConfig,
+)
 from dp_aggzo.signed_oracle_feasibility import (
     apply_raw_linear_moment_operator,
     build_raw_linear_moment_operator,
@@ -399,9 +404,45 @@ class OurTrainer(Trainer):
         if not bool(getattr(self.args, "oracle_ceta_enabled", False)):
             self._oracle_ceta_controller = None
             return
-        self._oracle_ceta_controller = OracleCetaController(
-            self._oracle_ceta_config()
-        )
+        envelope = self._oracle_ceta_config()
+        if str(
+            getattr(self.args, "oracle_ceta_selection_policy", "curve_optimum")
+        ) == "factorized_local":
+            self._oracle_ceta_controller = FactorizedOracleCetaController(
+                envelope,
+                FactorizedOracleConfig(
+                    c_factor=float(
+                        getattr(
+                            self.args,
+                            "oracle_ceta_factorized_c_factor",
+                            1.25,
+                        )
+                    ),
+                    eta_factor=float(
+                        getattr(
+                            self.args,
+                            "oracle_ceta_factorized_eta_factor",
+                            2.0,
+                        )
+                    ),
+                    deadband=float(
+                        getattr(
+                            self.args,
+                            "oracle_ceta_factorized_deadband",
+                            0.01,
+                        )
+                    ),
+                    anchor_tolerance=float(
+                        getattr(
+                            self.args,
+                            "oracle_ceta_factorized_anchor_tolerance",
+                            1e-12,
+                        )
+                    ),
+                ),
+            )
+        else:
+            self._oracle_ceta_controller = OracleCetaController(envelope)
 
     @staticmethod
     def _oracle_ceta_piecewise_survival_moments(
@@ -897,15 +938,208 @@ class OurTrainer(Trainer):
             ),
         )
 
+        # The online factorized oracle and all of its Signed shadows must use
+        # exactly the same two-point local action definition.  The legacy
+        # selectors above use a future-Poisson objective and are retained for
+        # historical comparability; they are not substitutes for this
+        # fixed-realized-batch factorized diagnostic.
+        factorized_payloads: Dict[str, Dict[str, Any]] = {}
+        if isinstance(
+            self._oracle_ceta_controller, FactorizedOracleCetaController
+        ):
+            factor_config = self._oracle_ceta_controller.factorized_config
+            factor_candidates = torch.tensor(
+                [used_c / factor_config.c_factor, used_c],
+                dtype=torch.float64,
+                device=scales.device,
+            )
+
+            def fixed_payload(objectives, source: str) -> Dict[str, Any]:
+                first = objectives.aggregate_mean_b0.to(torch.float64)
+                q_fixed = objectives.q_fixed.to(torch.float64)
+                valid = objectives.valid_fixed.to(device="cpu")
+                decision = surrogate_factorized_decision(
+                    factor_candidates.detach().cpu(),
+                    first.detach().cpu(),
+                    q_fixed.detach().cpu(),
+                    current_c=used_c,
+                    current_eta=used_eta,
+                    c_factor=factor_config.c_factor,
+                    eta_factor=factor_config.eta_factor,
+                    valid_mask=valid,
+                    deadband=factor_config.deadband,
+                    anchor_tolerance=factor_config.anchor_tolerance,
+                    source=source,
+                )
+                return {
+                    "objective_scope": "conditional_fixed_realized_minibatch",
+                    "moment_units": "sum_over_public_expected_batch_size_B0",
+                    "Q_formula": "A(C)^2 + (sigma*C/B0)^2",
+                    "candidates": factor_candidates.detach().cpu().tolist(),
+                    "aggregate_first_moment_A": first.detach().cpu().tolist(),
+                    "aggregate_first_moment_square": (
+                        objectives.aggregate_mean_square.detach()
+                        .to(torch.float64)
+                        .cpu()
+                        .tolist()
+                    ),
+                    "gaussian_noise_variance": (
+                        objectives.noise_variance.detach()
+                        .to(torch.float64)
+                        .cpu()
+                        .tolist()
+                    ),
+                    "Q_fixed": q_fixed.detach().cpu().tolist(),
+                    "valid": valid.tolist(),
+                    "factorized_decision": decision.as_log_dict(),
+                }
+
+            raw_factor_objectives = raw_exact_empirical_b(
+                scales.detach().to(torch.float64),
+                factor_candidates,
+                expected_batch_size=batch0,
+                noise_multiplier=sigma,
+                tolerance=tolerance,
+            ).objectives
+            factorized_payloads["raw"] = fixed_payload(
+                raw_factor_objectives,
+                "raw_exact_fixed_realized_batch_sum_over_B0",
+            )
+
+            factor_values = factor_candidates.to(
+                device=binned.reconstruction.operator.bin_lower.device,
+                dtype=binned.reconstruction.operator.bin_lower.dtype,
+            )
+            noiseless_first, noiseless_second, _ = (
+                self._oracle_ceta_piecewise_survival_moments(
+                    factor_values,
+                    bin_lower=binned.reconstruction.operator.bin_lower,
+                    bin_upper=binned.reconstruction.operator.bin_upper,
+                    signed_survival=(
+                        binned.reconstruction.signed_survival_imbalance
+                    ),
+                    absolute_survival=(
+                        binned.reconstruction.absolute_survival
+                    ),
+                )
+            )
+            noiseless_fixed = objectives_from_fixed_b0_release_moments(
+                (realized_mass_b0 * noiseless_first).to(torch.float64),
+                (realized_mass_b0 * noiseless_second).to(torch.float64),
+                factor_candidates,
+                expected_batch_size=batch0,
+                noise_multiplier=sigma,
+                tolerance=tolerance,
+            )
+            factorized_payloads["noiseless"] = fixed_payload(
+                noiseless_fixed,
+                "noiseless_signed_K_bin_fixed_realized_batch_sum_over_B0",
+            )
+
+            cdf_values = factor_candidates.to(
+                device=cdf.bin_lower.device, dtype=cdf.bin_lower.dtype
+            )
+            raw_signed_survival = (
+                float(cdf.sign_imbalance_raw)
+                - cdf.raw_f_plus
+                + cdf.raw_f_minus
+            )
+            raw_absolute_survival = (
+                float(cdf.total_mass) - cdf.raw_f_plus - cdf.raw_f_minus
+            )
+            raw_first, raw_second, raw_lengths = (
+                self._oracle_ceta_piecewise_survival_moments(
+                    cdf_values,
+                    bin_lower=cdf.bin_lower,
+                    bin_upper=cdf.bin_upper,
+                    signed_survival=raw_signed_survival,
+                    absolute_survival=raw_absolute_survival,
+                )
+            )
+            affine_operator = build_raw_linear_moment_operator(
+                observation_threshold=used_c,
+                num_bins=int(cdf.bin_upper.numel()),
+                candidates=cdf.bin_upper,
+                coordinate_noise_variance=float(release.noise_std) ** 2,
+                total_mass_assumption=float(cdf.total_mass),
+            )
+            mean_weights = (
+                raw_lengths.to(affine_operator.signed_survival_weights)
+                @ affine_operator.signed_survival_weights
+            )
+            derived_variance = (
+                float(release.noise_std) ** 2
+                * mean_weights.square().sum(dim=1)
+            )
+            # Match the frozen audit's preregistered positive-part correction.
+            raw_affine_square = torch.clamp(
+                raw_first.square()
+                - derived_variance.to(raw_first),
+                min=0.0,
+            )
+            raw_affine_fixed = objectives_from_fixed_b0_release_moments(
+                raw_first.to(torch.float64),
+                raw_second.to(torch.float64),
+                factor_candidates,
+                expected_batch_size=batch0,
+                noise_multiplier=sigma,
+                mean_square=raw_affine_square.to(torch.float64),
+                tolerance=tolerance,
+            )
+            factorized_payloads["raw_affine"] = fixed_payload(
+                raw_affine_fixed,
+                "single_actual_noisy_signed_raw_affine_positive_part_fixed_batch",
+            )
+            factorized_payloads["raw_affine"][
+                "first_moment_square_correction"
+            ] = {
+                "formula": "max(A_hat^2 - Var_Gaussian(A_hat), 0)",
+                "derived_gaussian_variance": (
+                    derived_variance.detach().to(torch.float64).cpu().tolist()
+                ),
+                "positive_part_truncation_bias_warning": True,
+            }
+
+            projected_first, projected_second, _ = (
+                self._oracle_ceta_piecewise_survival_moments(
+                    cdf_values,
+                    bin_lower=cdf.bin_lower,
+                    bin_upper=cdf.bin_upper,
+                    signed_survival=cdf.signed_survival_imbalance,
+                    absolute_survival=cdf.s_abs,
+                )
+            )
+            projected_fixed = objectives_from_fixed_b0_release_moments(
+                projected_first.to(torch.float64),
+                projected_second.to(torch.float64),
+                factor_candidates,
+                expected_batch_size=batch0,
+                noise_multiplier=sigma,
+                tolerance=tolerance,
+            )
+            factorized_payloads["projected"] = fixed_payload(
+                projected_fixed,
+                "single_actual_noisy_signed_PAVA_plugin_fixed_batch_sensitivity",
+            )
+            factorized_payloads["projected"]["nonlinear_projection_warning"] = (
+                "PAVA/plugin square is a sensitivity estimator, not an unbiased "
+                "estimate of A(C)^2"
+            )
+
         max_extended_norm = float(
             binned.per_example_extended_norms.max().item()
         )
 
-        def payload(curves, selection) -> Dict[str, Any]:
-            return {
+        def payload(
+            curves, selection, factorized: Optional[Mapping[str, Any]] = None
+        ) -> Dict[str, Any]:
+            result = {
                 "curves": curves.as_log_dict(),
                 "selection": selection.as_log_dict(),
             }
+            if factorized is not None:
+                result["factorized_decision"] = factorized
+            return result
 
         return {
             "comparison_grid_semantics": (
@@ -919,7 +1153,9 @@ class OurTrainer(Trainer):
                 "empirical-B variants isolate realized batch-size normalization"
             ),
             "raw_common_visible": payload(
-                raw_b0_curves_primary, raw_b0_selection
+                raw_b0_curves_primary,
+                raw_b0_selection,
+                factorized_payloads.get("raw"),
             ),
             "raw_common_visible_b0_naive_square": payload(
                 raw_b0_naive_curves, raw_b0_naive_selection
@@ -928,7 +1164,9 @@ class OurTrainer(Trainer):
                 raw_empirical_curves, raw_empirical_selection
             ),
             "signed_noiseless_k_bin": payload(
-                noiseless_b0_curves, noiseless_b0_selection
+                noiseless_b0_curves,
+                noiseless_b0_selection,
+                factorized_payloads.get("noiseless"),
             ),
             "signed_noiseless_k_bin_b0_naive_square": payload(
                 noiseless_b0_naive_curves, noiseless_b0_naive_selection
@@ -937,13 +1175,17 @@ class OurTrainer(Trainer):
                 noiseless_empirical_curves, noiseless_empirical_selection
             ),
             "signed_release_raw_affine": payload(
-                raw_affine_curves, raw_affine_selection
+                raw_affine_curves,
+                raw_affine_selection,
+                factorized_payloads.get("raw_affine"),
             ),
             "signed_release_raw_affine_naive_square": payload(
                 raw_affine_naive_curves, raw_affine_naive_selection
             ),
             "signed_release_projected": payload(
-                projected_curves, projected_selection
+                projected_curves,
+                projected_selection,
+                factorized_payloads.get("projected"),
             ),
             "signed_release_projected_square_warning": (
                 "PAVA is nonlinear; projected A_hat squared is a naive "
@@ -987,7 +1229,15 @@ class OurTrainer(Trainer):
 
         if stacked_grads.shape[1] == 0:
             shadows = None
-            observation = controller.observe_empty(source_step)
+            observation = controller.observe(
+                source_step,
+                stacked_grads[0].detach(),
+                expected_batch_size=float(
+                    self.dp_mechanism.expected_batch_size
+                ),
+                sampling_probability=float(self.args.dp_sample_rate),
+                noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+            )
             scales = None
         else:
             if stacked_grads.shape[0] != 1:
@@ -1029,6 +1279,13 @@ class OurTrainer(Trainer):
             ),
             "causal_semantics": (
                 "source_step_t_statistics_select_only_target_step_t_plus_1"
+            ),
+            "selection_policy": str(
+                getattr(
+                    self.args,
+                    "oracle_ceta_selection_policy",
+                    "curve_optimum",
+                )
             ),
             "source_step": source_step,
             "target_step": int(target.step),
@@ -6134,17 +6391,48 @@ class OurTrainer(Trainer):
                 "causal_semantics": (
                     "source_step_t_statistics_select_only_target_step_t_plus_1"
                 ),
+                "selection_policy": str(
+                    getattr(
+                        self.args,
+                        "oracle_ceta_selection_policy",
+                        "curve_optimum",
+                    )
+                ),
                 "objective": (
-                    "Poisson_future_batch_local_quadratic_loss_surrogate"
+                    "fixed_realized_batch_factorized_local_quadratic_surrogate"
+                    if getattr(
+                        self.args,
+                        "oracle_ceta_selection_policy",
+                        "curve_optimum",
+                    )
+                    == "factorized_local"
+                    else "Poisson_future_batch_local_quadratic_loss_surrogate"
                 ),
                 "Q_formula": (
-                    "A(C)^2 + (1-q)*nu(C)/B0 + "
-                    "(noise_multiplier*C/B0)^2"
+                    "A(C)^2 + (noise_multiplier*C/B0)^2"
+                    if getattr(
+                        self.args,
+                        "oracle_ceta_selection_policy",
+                        "curve_optimum",
+                    )
+                    == "factorized_local"
+                    else (
+                        "A(C)^2 + (1-q)*nu(C)/B0 + "
+                        "(noise_multiplier*C/B0)^2"
+                    )
                 ),
                 "controller": (
                     None
                     if self._oracle_ceta_controller is None
                     else self._oracle_ceta_controller.config.state_dict()
+                ),
+                "factorized_local_action": (
+                    self._oracle_ceta_controller.factorized_config.state_dict()
+                    if isinstance(
+                        self._oracle_ceta_controller,
+                        FactorizedOracleCetaController,
+                    )
+                    else None
                 ),
                 "signed_shadow_levels": [
                     "raw_common_visible",
@@ -6342,6 +6630,13 @@ class OurTrainer(Trainer):
             ),
             "oracle_ceta_enabled": bool(self.args.oracle_ceta_enabled),
             "oracle_ceta_mode": str(self.args.oracle_ceta_mode),
+            "oracle_ceta_selection_policy": str(
+                getattr(
+                    self.args,
+                    "oracle_ceta_selection_policy",
+                    "curve_optimum",
+                )
+            ),
             "oracle_mse_training_controller_enabled": bool(
                 self.args.oracle_mse_training_controller
             ),
@@ -7239,6 +7534,13 @@ class OurTrainer(Trainer):
                             self.args.oracle_ceta_enabled
                         ),
                         "oracle_ceta_mode": str(self.args.oracle_ceta_mode),
+                        "oracle_ceta_selection_policy": str(
+                            getattr(
+                                self.args,
+                                "oracle_ceta_selection_policy",
+                                "curve_optimum",
+                            )
+                        ),
                         "oracle_mse_training_controller_enabled": bool(
                             self.args.oracle_mse_training_controller
                         ),

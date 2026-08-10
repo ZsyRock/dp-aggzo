@@ -37,6 +37,14 @@ repeated contexts within a state:
 The old twelve states from job `1365335` were used to choose these anchors and
 are excluded from the new fresh-state gate.
 
+Each lane records exactly one Signed oracle snapshot, at state step 5.  This
+profile explicitly disables fraction-derived checkpoints; an empty checkpoint
+fraction setting is preserved as empty rather than replaced by shell defaults.
+Lane completion fails if any extra complete snapshot or Signed report exists.
+The factorized analyzer receives the nine exact step-5 report paths, never a
+recursively discovered run root, so unintended checkpoints cannot silently
+inflate the number of physical states.
+
 ## Four information levels
 
 Every decision is evaluated at four levels:
@@ -126,6 +134,12 @@ The run saves an immutable manifest, per-lane model and DP runtime state,
 structured logs, raw owner-only oracle artifacts, compact JSONL analysis, and
 an atomic analysis-completion checksum.  `--resume OUTPUT_ROOT` continues the
 same run and skips committed lanes.
+
+Snapshot directories become statistical inputs only after their non-hidden
+`state-step-*` directory has been atomically published with `COMPLETE` and
+exactly one direct analysis report. Interrupted hidden
+`.state-step-*.tmp-*` siblings are retained for diagnosis, warned about, and
+ignored; they are never counted as extra states or deleted during resume.
 
 The manifest records the non-preemptible `a100` partition, one-A100 resource
 profile, QOS, and wall time. Normal wall-time expiry is protected by the

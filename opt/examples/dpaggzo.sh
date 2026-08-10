@@ -18,6 +18,16 @@ DEV=${DEV:-500}
 EVAL=${EVAL:-1000}
 STEPS=${STEPS:-20000}
 EVAL_STEPS=${EVAL_STEPS:-4000}
+LOAD_BEST_MODEL_AT_END=${LOAD_BEST_MODEL_AT_END:-true}
+
+case "${LOAD_BEST_MODEL_AT_END,,}" in
+    true|1|yes|on) BEST_MODEL_ARGS=(--load_best_model_at_end) ;;
+    false|0|no|off) BEST_MODEL_ARGS=() ;;
+    *)
+        echo "LOAD_BEST_MODEL_AT_END must be a boolean, got: $LOAD_BEST_MODEL_AT_END" >&2
+        exit 2
+        ;;
+esac
 
 DP_EPS=${DP_EPS:-6.0}
 DP_DELTA=${DP_DELTA:-1e-5}
@@ -107,7 +117,9 @@ ORACLE_MSE_EVERY_STEP_ABSOLUTE_THRESHOLDS=${ORACLE_MSE_EVERY_STEP_ABSOLUTE_THRES
 # explicit enable flag keeps every new option off the baseline execution path.
 SIGNED_ORACLE_ENABLED=${SIGNED_ORACLE_ENABLED:-false}
 SIGNED_ORACLE_STEPS=${SIGNED_ORACLE_STEPS:-}
-SIGNED_ORACLE_CHECKPOINT_FRACTIONS=${SIGNED_ORACLE_CHECKPOINT_FRACTIONS:-0,0.25,0.5,0.75,0.9}
+# An explicitly empty value is meaningful: callers that provide exact
+# checkpoint steps use it to disable all fraction-derived checkpoints.
+SIGNED_ORACLE_CHECKPOINT_FRACTIONS=${SIGNED_ORACLE_CHECKPOINT_FRACTIONS-0,0.25,0.5,0.75,0.9}
 SIGNED_ORACLE_C_MULTIPLIERS=${SIGNED_ORACLE_C_MULTIPLIERS:-0.125,0.16666666666666666,0.25,0.3333333333333333,0.5,0.6666666666666666,1,1.5,2,3,4,6,8}
 SIGNED_ORACLE_LOSS_C_MULTIPLIERS=${SIGNED_ORACLE_LOSS_C_MULTIPLIERS:-0.0625,0.125,0.16666666666666666,0.25,0.3333333333333333,0.5,0.6666666666666666,1,1.5,2,3,4,6,8}
 SIGNED_ORACLE_ETA_MULTIPLIERS=${SIGNED_ORACLE_ETA_MULTIPLIERS:-0,0.0625,0.125,0.25,0.5,1,2,4,8,16}
@@ -137,6 +149,11 @@ SIGNED_ORACLE_OBSERVATION_SENSITIVITY_MULTIPLIERS=${SIGNED_ORACLE_OBSERVATION_SE
 # arm installs a data-dependent pair for the next step.
 ORACLE_CETA_ENABLED=${ORACLE_CETA_ENABLED:-false}
 ORACLE_CETA_MODE=${ORACLE_CETA_MODE:-fixed}
+ORACLE_CETA_SELECTION_POLICY=${ORACLE_CETA_SELECTION_POLICY:-curve_optimum}
+ORACLE_CETA_FACTORIZED_C_FACTOR=${ORACLE_CETA_FACTORIZED_C_FACTOR:-1.25}
+ORACLE_CETA_FACTORIZED_ETA_FACTOR=${ORACLE_CETA_FACTORIZED_ETA_FACTOR:-2}
+ORACLE_CETA_FACTORIZED_DEADBAND=${ORACLE_CETA_FACTORIZED_DEADBAND:-1e-2}
+ORACLE_CETA_FACTORIZED_ANCHOR_TOLERANCE=${ORACLE_CETA_FACTORIZED_ANCHOR_TOLERANCE:-1e-12}
 ORACLE_CETA_CANDIDATE_MULTIPLIERS=${ORACLE_CETA_CANDIDATE_MULTIPLIERS:-0.25,0.375,0.5,0.625,0.75,0.875,1,1.25,1.5,2,3,4}
 ORACLE_CETA_ABSOLUTE_CANDIDATES=${ORACLE_CETA_ABSOLUTE_CANDIDATES:-}
 ORACLE_CETA_NUM_BINS=${ORACLE_CETA_NUM_BINS:-40}
@@ -351,6 +368,11 @@ if [[ "$ORACLE_CETA_ENABLED" == "true" ]]; then
     PRIVACY_ARGS+=(
         --oracle_ceta_enabled
         --oracle_ceta_mode "$ORACLE_CETA_MODE"
+        --oracle_ceta_selection_policy "$ORACLE_CETA_SELECTION_POLICY"
+        --oracle_ceta_factorized_c_factor "$ORACLE_CETA_FACTORIZED_C_FACTOR"
+        --oracle_ceta_factorized_eta_factor "$ORACLE_CETA_FACTORIZED_ETA_FACTOR"
+        --oracle_ceta_factorized_deadband "$ORACLE_CETA_FACTORIZED_DEADBAND"
+        --oracle_ceta_factorized_anchor_tolerance "$ORACLE_CETA_FACTORIZED_ANCHOR_TOLERANCE"
         --oracle_ceta_candidate_multipliers "$ORACLE_CETA_CANDIDATE_MULTIPLIERS"
         --oracle_ceta_absolute_candidates "$ORACLE_CETA_ABSOLUTE_CANDIDATES"
         --oracle_ceta_num_bins "$ORACLE_CETA_NUM_BINS"
@@ -398,7 +420,7 @@ echo "Expected batch size: ${EXPECTED_BATCH_SIZE:-sample_rate*public_train_size}
     --learning_rate "$LR" \
     --zo_eps "$EPS" \
     --lr_scheduler_type constant \
-    --load_best_model_at_end \
+    "${BEST_MODEL_ARGS[@]}" \
     --evaluation_strategy steps \
     --save_strategy steps \
     --save_total_limit 1 \

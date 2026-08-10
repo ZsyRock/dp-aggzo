@@ -1,5 +1,6 @@
 import ast
 import math
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -106,6 +107,7 @@ def test_signed_oracle_grid_parsers_reject_ambiguous_inputs() -> None:
     assert positive_grid("grid", "0.25,1,4") == (0.25, 1.0, 4.0)
     assert step_values("0,10,99", 100) == (0, 10, 99)
     assert fraction_values("0,0.25,0.9") == (0.0, 0.25, 0.9)
+    assert fraction_values("") == ()
 
     for invalid in ("", "0,1", "1,0.5", "1,1", "nan,1"):
         with pytest.raises((TypeError, ValueError)):
@@ -152,3 +154,25 @@ def test_opt_shell_maps_every_signed_oracle_option_only_when_enabled() -> None:
     assert "SIGNED_ORACLE_ENABLED=${SIGNED_ORACLE_ENABLED:-false}" in source
     assert "SIGNED_ORACLE_NUM_BINS=${SIGNED_ORACLE_NUM_BINS:-40}" in source
     assert "SIGNED_ORACLE_SAVE_RAW_SCALES=${SIGNED_ORACLE_SAVE_RAW_SCALES:-false}" in source
+    assert (
+        "SIGNED_ORACLE_CHECKPOINT_FRACTIONS="
+        "${SIGNED_ORACLE_CHECKPOINT_FRACTIONS-0,0.25,0.5,0.75,0.9}"
+        in source
+    )
+    assert "${SIGNED_ORACLE_CHECKPOINT_FRACTIONS:-0,0.25" not in source
+
+
+def test_opt_shell_preserves_an_explicitly_empty_checkpoint_fraction_value() -> None:
+    assignment = next(
+        line
+        for line in _source(SHELL_PATH).splitlines()
+        if line.startswith("SIGNED_ORACLE_CHECKPOINT_FRACTIONS=${")
+    )
+
+    def resolve(initializer: str) -> str:
+        script = f"{initializer}\n{assignment}\nprintf '%s' \"$SIGNED_ORACLE_CHECKPOINT_FRACTIONS\""
+        return subprocess.check_output(["bash", "-c", script], text=True)
+
+    assert resolve("unset SIGNED_ORACLE_CHECKPOINT_FRACTIONS") == "0,0.25,0.5,0.75,0.9"
+    assert resolve("SIGNED_ORACLE_CHECKPOINT_FRACTIONS=") == ""
+    assert resolve("SIGNED_ORACLE_CHECKPOINT_FRACTIONS=0.5") == "0.5"

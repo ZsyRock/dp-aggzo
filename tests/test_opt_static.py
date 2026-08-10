@@ -63,6 +63,11 @@ def test_opt_arguments_expose_the_shared_dp_contract() -> None:
         "signed_slaclip_tail_mode",
         "signed_slaclip_selection_policy",
         "signed_slaclip_oracle_debug",
+        "oracle_ceta_selection_policy",
+        "oracle_ceta_factorized_c_factor",
+        "oracle_ceta_factorized_eta_factor",
+        "oracle_ceta_factorized_deadband",
+        "oracle_ceta_factorized_anchor_tolerance",
     } <= fields
 
     validation = next(
@@ -256,6 +261,8 @@ def test_opt_launcher_separates_methods_and_preserves_outputs() -> None:
     assert "umask 077" in source
     assert "SIGNED_SLACLIP_NUM_BINS=${SIGNED_SLACLIP_NUM_BINS:-40}" in source
     assert "--signed_slaclip_enabled" in source
+    assert "ORACLE_CETA_SELECTION_POLICY=${ORACLE_CETA_SELECTION_POLICY:-curve_optimum}" in source
+    assert '--oracle_ceta_selection_policy "$ORACLE_CETA_SELECTION_POLICY"' in source
 
 
 def test_oracle_ceta_is_never_labelled_as_a_private_artifact() -> None:
