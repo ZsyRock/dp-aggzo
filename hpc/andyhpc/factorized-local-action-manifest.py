@@ -14,6 +14,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 
 PROFILE = "opt1.3b-squad-k1-fresh-factorized-local-action-v1"
+TRAINER_SIGNED_RELEASE_REPEATS = 2
 
 
 def _utc() -> str:
@@ -207,6 +208,8 @@ def _payload(args: argparse.Namespace) -> dict[str, Any]:
             "surface_eta_multipliers": [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0],
             "surface_cell_count": 72,
             "loss_noise_repeats": 32,
+            "trainer_antithetic_noise": True,
+            "trainer_signed_release_repeats": TRAINER_SIGNED_RELEASE_REPEATS,
             "loss_probe_batches": 2,
             "confirmatory_noise_repeats": 8,
             "confirmatory_probe_batches": 2,
@@ -252,6 +255,9 @@ def _payload(args: argparse.Namespace) -> dict[str, Any]:
             "single_allocation": True,
             "nested_sbatch_forbidden": True,
             "partition": "a100",
+            "qos": "ecsgpu",
+            "preemptible": False,
+            "preempt_mode": "OFF",
             "gpu_type": "A100",
             "gres_type": "a100",
             "gpus": 1,

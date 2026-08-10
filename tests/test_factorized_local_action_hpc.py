@@ -1,6 +1,6 @@
 import importlib.util
+import re
 import subprocess
-import sys
 from pathlib import Path
 
 
@@ -18,6 +18,12 @@ def _module(path: Path, name: str):
     assert spec.loader is not None
     spec.loader.exec_module(module)
     return module
+
+
+def _exported_integer(text: str, name: str) -> int:
+    match = re.search(rf"^export {re.escape(name)}=([0-9]+)$", text, re.MULTILINE)
+    assert match is not None, f"missing integer export for {name}"
+    return int(match.group(1))
 
 
 def test_manifest_preregisters_nine_unique_physical_trajectories():
@@ -40,6 +46,11 @@ def test_manifest_preregisters_nine_unique_physical_trajectories():
 def test_manifest_uses_debiased_affine_primary_and_labels_pilot_scope():
     text = MANIFEST.read_text()
     assert '"loss_noise_repeats": 32' in text
+    assert '"trainer_antithetic_noise": True' in text
+    assert (
+        '"trainer_signed_release_repeats": TRAINER_SIGNED_RELEASE_REPEATS'
+        in text
+    )
     assert '"primary_estimator": "noisy_raw_debiased"' in text
     assert '"projection_sensitivity_estimator": "noisy_pava_plugin"' in text
     assert '"pilot_scope"' in text
@@ -87,6 +98,37 @@ def test_batch_uses_compact_factorized_analysis_and_single_release_contract():
     )
 
 
+def test_antithetic_repeat_contract_is_checked_before_the_first_lane():
+    text = SBATCH.read_text()
+    for name in (
+        "SIGNED_CETA_EVIDENCE_GOLD_LOSS_REPEATS",
+        "SIGNED_CETA_EVIDENCE_GOLD_CONFIRM_REPEATS",
+    ):
+        value = _exported_integer(text, name)
+        assert value > 0 and value % 2 == 0
+    module = _module(MANIFEST, "factorized_local_action_repeat_contract")
+    release_repeats = module.TRAINER_SIGNED_RELEASE_REPEATS
+    assert release_repeats > 0 and release_repeats % 2 == 0
+    assert "manifest_get design.trainer_signed_release_repeats" in text
+    assert "validate_antithetic_repeat" in text
+    assert "tests/test_factorized_local_action_hpc.py" in text
+    assert "SIGNED_ORACLE_USE_ANTITHETIC_NOISE=true" in RUNNER.read_text()
+
+
+def test_submit_preflight_checks_the_exact_hpc_profile_before_sbatch():
+    text = SUBMIT.read_text()
+    assert "run_profile_preflight" in text
+    assert text.count('run_profile_preflight "') == 3
+    assert "tests/test_factorized_local_action_hpc.py" in text
+    assert "tests/test_signed_oracle_config_static.py" in text
+    assert "tests/test_signed_oracle_trainer_integration.py" in text
+
+
+def test_unstarted_failed_lane_can_be_retried_without_ambiguous_artifacts():
+    text = SBATCH.read_text()
+    assert "! -name attempts ! -name attempt_history.jsonl" in text
+
+
 def test_submit_script_requests_exactly_one_non_array_job():
     text = SUBMIT.read_text()
     assert "GPU_COUNT=1" in text
@@ -98,9 +140,17 @@ def test_submit_script_requests_exactly_one_non_array_job():
     assert "--resume" in text
 
 
+def test_manifest_records_nonpreemptible_a100_profile():
+    text = MANIFEST.read_text()
+    assert '"partition": "a100"' in text
+    assert '"time_limit": "16:00:00"' in text
+    assert '"preemptible": False' in text
+    assert '"preempt_mode": "OFF"' in text
+    assert "manifest_get execution.partition" in SBATCH.read_text()
+
+
 def test_shell_and_python_entrypoints_parse():
     subprocess.run(["bash", "-n", str(SBATCH)], check=True)
     subprocess.run(["bash", "-n", str(SUBMIT)], check=True)
-    subprocess.run(
-        [sys.executable, "-m", "py_compile", str(MANIFEST)], check=True
-    )
+    subprocess.run(["bash", "-n", str(RUNNER)], check=True)
+    compile(MANIFEST.read_text(), str(MANIFEST), "exec")

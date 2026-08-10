@@ -126,3 +126,16 @@ The run saves an immutable manifest, per-lane model and DP runtime state,
 structured logs, raw owner-only oracle artifacts, compact JSONL analysis, and
 an atomic analysis-completion checksum.  `--resume OUTPUT_ROOT` continues the
 same run and skips committed lanes.
+
+The manifest records the non-preemptible `a100` partition, one-A100 resource
+profile, QOS, and wall time. Normal wall-time expiry is protected by the
+one-hour signal and checkpoint path; completed lanes remain committed across
+resume allocations.
+
+The login-node submission wrapper and the allocation preflight both run the
+static HPC-profile contract tests.  In particular, every repeat count passed
+to the trainer while antithetic noise is enabled must be positive and even.
+The trainer's redundant dense Signed simulations are disabled in this profile,
+so it receives the minimum valid count of two; the analyzer's 256 Monte Carlo
+releases still estimate the behavior of one release and are never averaged
+into a lower-noise controller input.

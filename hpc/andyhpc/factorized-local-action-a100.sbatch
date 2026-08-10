@@ -51,6 +51,10 @@ DPAGGZO_SOURCE_HASH=$(manifest_get repository.source_tree.tree_sha256)
     echo "factorized audit requires exactly one GPU" >&2
     exit 2
 }
+[[ "${SLURM_JOB_PARTITION:?}" == "$(manifest_get execution.partition)" ]] || {
+    echo "allocated partition does not match immutable manifest" >&2
+    exit 2
+}
 mapfile -t GPU_NAMES < <(nvidia-smi --query-gpu=name --format=csv,noheader)
 ((${#GPU_NAMES[@]} == 1)) || { echo "expected one allocated GPU" >&2; exit 2; }
 [[ "${GPU_NAMES[0]^^}" == *A100* ]] || {
@@ -112,7 +116,10 @@ export SIGNED_CETA_EVIDENCE_GOLD_LOSS_REPEATS=32
 export SIGNED_CETA_EVIDENCE_GOLD_CONFIRM_REPEATS=8
 export SIGNED_CETA_EVIDENCE_GOLD_PROBE_BATCHES=2
 export SIGNED_CETA_EVIDENCE_GOLD_CONFIRM_BATCHES=2
-export SIGNED_CETA_EVIDENCE_GOLD_RELEASE_REPEATS=1
+export SIGNED_CETA_EVIDENCE_GOLD_RELEASE_REPEATS
+SIGNED_CETA_EVIDENCE_GOLD_RELEASE_REPEATS=$(
+    manifest_get design.trainer_signed_release_repeats
+)
 export SIGNED_CETA_EVIDENCE_CHECKPOINT_FRACTIONS=
 export SIGNED_CETA_EVIDENCE_SAVE_STEPS=5
 export SIGNED_CETA_EVIDENCE_EVAL_STEPS=5
@@ -123,12 +130,30 @@ export SIGNED_CETA_EVIDENCE_SIMULATE_NOISY_RELEASE=false
 export SIGNED_CETA_EVIDENCE_COMPUTE_IID_PROXY=false
 export SIGNED_CETA_EVIDENCE_OBSERVATION_SENSITIVITY_MULTIPLIERS=1
 
+validate_antithetic_repeat() {
+    local name=$1 value=${!1}
+    if [[ ! "$value" =~ ^[0-9]+$ ]] || \
+            ((10#$value <= 0 || 10#$value % 2 != 0)); then
+        echo "$name must be a positive even integer with antithetic noise; found $value" >&2
+        exit 2
+    fi
+}
+for REPEAT_NAME in \
+    SIGNED_CETA_EVIDENCE_GOLD_LOSS_REPEATS \
+    SIGNED_CETA_EVIDENCE_GOLD_CONFIRM_REPEATS \
+    SIGNED_CETA_EVIDENCE_GOLD_RELEASE_REPEATS; do
+    validate_antithetic_repeat "$REPEAT_NAME"
+done
+
 PREFLIGHT=$OUTPUT_ROOT/stages/00-preflight
 if [[ ! -f "$PREFLIGHT/STAGE_STATUS.json" ]]; then
     install -d -m 700 "$PREFLIGHT"
     (
         cd "$DPAGGZO_REPO"
-        "$PYTHON_BIN" -m pytest -q \
+        "$PYTHON_BIN" -m pytest -q -p no:cacheprovider \
+            tests/test_factorized_local_action_hpc.py \
+            tests/test_signed_oracle_config_static.py \
+            tests/test_signed_oracle_trainer_integration.py \
             tests/test_factorized_local_action.py \
             tests/test_analyze_signed_ceta_expansion.py \
             tests/test_factorized_local_action_gate.py \
@@ -165,7 +190,8 @@ lane_resume_mode() {
         printf '1\n'
         return
     fi
-    unexpected=$(find "$root" -mindepth 1 -maxdepth 1 ! -name attempts -print -quit)
+    unexpected=$(find "$root" -mindepth 1 -maxdepth 1 \
+        ! -name attempts ! -name attempt_history.jsonl -print -quit)
     if [[ -n "$unexpected" ]]; then
         echo "ambiguous unstarted lane artifact: $unexpected" >&2
         return 2
