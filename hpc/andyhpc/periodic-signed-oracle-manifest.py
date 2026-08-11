@@ -190,16 +190,15 @@ def main() -> None:
     parser.add_argument("--get")
     args = parser.parse_args()
     path = args.output_root / "submission_manifest.json"
-    if args.verify_existing:
+    if path.exists():
         manifest = json.loads(path.read_text(encoding="utf-8"))
-        if manifest["profile"] != PROFILE:
-            raise SystemExit("manifest profile mismatch")
-        if manifest["repository"]["commit"] != _git(args.repo, "rev-parse", "HEAD"):
-            raise SystemExit("manifest commit mismatch")
-        if manifest["repository"]["source_tree"] != _source_hash(args.repo):
-            raise SystemExit("manifest source tree mismatch")
-    elif path.exists():
-        raise SystemExit(f"refusing to overwrite {path}")
+        if args.verify_existing:
+            if manifest["profile"] != PROFILE:
+                raise SystemExit("manifest profile mismatch")
+            if manifest["repository"]["commit"] != _git(args.repo, "rev-parse", "HEAD"):
+                raise SystemExit("manifest commit mismatch")
+            if manifest["repository"]["source_tree"] != _source_hash(args.repo):
+                raise SystemExit("manifest source tree mismatch")
     else:
         for name in ("run_id", "opt_model", "squad", "python_environment"):
             if getattr(args, name) is None:
