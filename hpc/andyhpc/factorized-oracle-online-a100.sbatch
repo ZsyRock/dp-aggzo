@@ -59,8 +59,10 @@ mapfile -t GPU_NAMES < <(nvidia-smi --query-gpu=name --format=csv,noheader)
     echo "expected A100; found ${GPU_NAMES[0]}" >&2; exit 2
 }
 
-ATTEMPT=$OUTPUT_ROOT/attempts/${SLURM_JOB_ID:?}
-if ! mkdir -m 700 "$ATTEMPT"; then
+ATTEMPTS_ROOT=$OUTPUT_ROOT/attempts
+install -d -m 700 "$ATTEMPTS_ROOT"
+ATTEMPT=$ATTEMPTS_ROOT/${SLURM_JOB_ID:?}
+if ! mkdir -m 700 -- "$ATTEMPT"; then
     echo "refusing to reuse job attempt: $ATTEMPT" >&2
     exit 2
 fi

@@ -72,6 +72,18 @@ def test_single_a100_batch_is_serial_conditional_and_fail_closed():
     assert text.count("srun --exact --exclusive") == 1
 
 
+def test_fresh_batch_creates_attempt_parent_then_rejects_leaf_reuse():
+    text = SBATCH.read_text()
+    parent = 'install -d -m 700 "$ATTEMPTS_ROOT"'
+    leaf = 'mkdir -m 700 -- "$ATTEMPT"'
+    assert 'ATTEMPTS_ROOT=$OUTPUT_ROOT/attempts' in text
+    assert 'ATTEMPT=$ATTEMPTS_ROOT/${SLURM_JOB_ID:?}' in text
+    assert parent in text and leaf in text
+    assert text.index(parent) < text.index(leaf)
+    assert 'install -d -m 700 "$ATTEMPT"' not in text
+    assert "refusing to reuse job attempt" in text
+
+
 def test_runner_uses_factorized_live_policy_and_checkpoint_resume_contract():
     text = RUNNER.read_text()
     for token in (
