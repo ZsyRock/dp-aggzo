@@ -1410,6 +1410,7 @@ class OracleCetaController:
         self._next_step = 0
         self._current_c = config.initial_c
         self._current_eta = config.initial_eta
+        self._schedule_origin_step = 0
         self._observation_count = 0
         self._fallback_count = 0
         self._last_observation: Optional[Dict[str, Any]] = None
@@ -1426,6 +1427,20 @@ class OracleCetaController:
                 f"controller expects step {self._next_step}, received step {step}"
             )
         return CetaControl(step, self._current_c, self._current_eta)
+
+    def reset_control_at_step(self, step: int) -> Tuple[CetaControl, CetaControl]:
+        """Discard the pending pair and reinstall the configured period anchor.
+
+        No moments, Gaussian state, or accountant state are touched.  Global
+        source/target labels remain strict lag-one; scheduling alone restarts
+        from local period step zero.
+        """
+
+        discarded = self.control_for_step(step)
+        self._current_c = self.config.initial_c
+        self._current_eta = self.config.initial_eta
+        self._schedule_origin_step = step
+        return discarded, self.control_for_step(step)
 
     def _candidate_grid(
         self, current_c: float, *, dtype: torch.dtype, device: torch.device
@@ -1467,10 +1482,11 @@ class OracleCetaController:
         are eligible every ``update_frequency`` steps.
         """
 
-        if target_step < self.config.warmup_steps:
+        local_target_step = target_step - self._schedule_origin_step
+        if local_target_step < self.config.warmup_steps:
             return False, "warmup"
         if (
-            target_step - self.config.warmup_steps
+            local_target_step - self.config.warmup_steps
         ) % self.config.update_frequency != 0:
             return False, "update_frequency"
         return True, None
@@ -1717,6 +1733,7 @@ class OracleCetaController:
             "version": _CONTROLLER_STATE_VERSION,
             "config": self.config.state_dict(),
             "next_step": self._next_step,
+            "schedule_origin_step": self._schedule_origin_step,
             "pending_control": {
                 "step": self._next_step,
                 "C": self._current_c,
@@ -1748,12 +1765,16 @@ class OracleCetaController:
         if dict(saved_config) != self.config.state_dict():
             raise ValueError("oracle C-eta controller configuration mismatch")
         next_step = state.get("next_step")
+        schedule_origin_step = state.get("schedule_origin_step", 0)
         observations = state.get("observation_count")
         fallbacks = state.get("fallback_count")
         if (
             isinstance(next_step, bool)
             or not isinstance(next_step, int)
             or next_step < 0
+            or isinstance(schedule_origin_step, bool)
+            or not isinstance(schedule_origin_step, int)
+            or not 0 <= schedule_origin_step <= next_step
             or isinstance(observations, bool)
             or not isinstance(observations, int)
             or observations != next_step
@@ -1794,6 +1815,7 @@ class OracleCetaController:
             raise ValueError("nonzero controller state lacks last_observation")
 
         self._next_step = next_step
+        self._schedule_origin_step = schedule_origin_step
         self._current_c = current_c
         self._current_eta = current_eta
         self._observation_count = observations

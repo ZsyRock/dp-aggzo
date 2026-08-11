@@ -211,6 +211,7 @@ from dp_aggzo.runtime import (
     non_private_diagnostics,
     replay_batch_sampler,
 )
+from dp_aggzo.periodic_direction import DirectionPeriod, direction_period
 
 # for poison sampling
 from opacus.utils.uniform_sampler import (
@@ -320,6 +321,7 @@ class OurTrainer(Trainer):
         "slack_generator_state",
     )
     _ORACLE_CETA_STATE_KEY = "non_private_oracle_ceta_controller_state"
+    _PERIOD_STATE_KEY = "blockwise_direction_period_state"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -332,6 +334,131 @@ class OurTrainer(Trainer):
         self._signed_oracle_probe_batches_cache = None
         self._oracle_ceta_controller = None
         self._oracle_ceta_step_report = None
+        self._active_period_start_c = None
+        self._active_period_start_eta = None
+
+    def _period_features_active(self) -> bool:
+        return bool(
+            int(getattr(self.args, "zo_direction_period_length", 1)) != 1
+            or bool(
+                getattr(self.args, "oracle_ceta_reset_each_period", False)
+            )
+        )
+
+    def _direction_period_for_step(self, step: int) -> DirectionPeriod:
+        """Return the exact public direction lifecycle for an optimizer step."""
+
+        period_length = int(
+            getattr(self.args, "zo_direction_period_length", 1)
+        )
+        # Keep the historical call physically present as the strict T=1 fast
+        # path.  This guards both numerical behavior and the repository's
+        # static shared-runtime contract.
+        if period_length == 1:
+            seeds = tuple(
+                int(value)
+                for value in direction_seeds(
+                    int(self.args.random_direction_seed),
+                    int(step),
+                    int(self.args.n),
+                ).tolist()
+            )
+            return DirectionPeriod(
+                global_step=int(step),
+                period_length=1,
+                period_id=int(step),
+                step_in_period=0,
+                direction_id=int(step),
+                direction_seeds=seeds,
+            )
+        return direction_period(
+            int(self.args.random_direction_seed),
+            int(step),
+            int(self.args.n),
+            period_length,
+        )
+
+    def _period_state_for_artifact(self) -> Dict[str, Any]:
+        """Serialize the next-step direction and current local-episode anchor."""
+
+        next_step = int(self.state.global_step)
+        context = self._direction_period_for_step(next_step)
+        mid_period = context.step_in_period != 0
+        start_c = getattr(self, "_active_period_start_c", None)
+        start_eta = getattr(self, "_active_period_start_eta", None)
+        if mid_period and (start_c is None or start_eta is None):
+            raise RuntimeError("mid-period checkpoint lacks its start control")
+        return {
+            "version": 1,
+            "next_global_step": next_step,
+            "period_length_T": context.period_length,
+            "period_id": context.period_id,
+            "step_in_period": context.step_in_period,
+            "direction_id": context.direction_id,
+            "current_direction_seeds": list(context.direction_seeds),
+            "direction_state_representation": (
+                "public_seeds_regenerate_exact_model_sized_gaussian_z"
+            ),
+            "C_at_period_start": float(start_c) if mid_period else None,
+            "eta_at_period_start": float(start_eta) if mid_period else None,
+            "reset_each_period": bool(
+                getattr(self.args, "oracle_ceta_reset_each_period", False)
+            ),
+        }
+
+    def _restore_period_state(self, state: Mapping[str, Any]) -> None:
+        """Validate and restore the period-local metadata at resume."""
+
+        if not isinstance(state, Mapping) or state.get("version") != 1:
+            raise RuntimeError("unsupported blockwise direction period state")
+        expected = self._direction_period_for_step(int(self.state.global_step))
+        fixed_fields = {
+            "next_global_step": int(self.state.global_step),
+            "period_length_T": expected.period_length,
+            "period_id": expected.period_id,
+            "step_in_period": expected.step_in_period,
+            "direction_id": expected.direction_id,
+            "current_direction_seeds": list(expected.direction_seeds),
+            "reset_each_period": bool(
+                getattr(self.args, "oracle_ceta_reset_each_period", False)
+            ),
+        }
+        for name, value in fixed_fields.items():
+            if state.get(name) != value:
+                raise RuntimeError(f"period checkpoint mismatch for {name}")
+        if expected.step_in_period:
+            start_c = state.get("C_at_period_start")
+            start_eta = state.get("eta_at_period_start")
+            if start_c is None or start_eta is None:
+                raise RuntimeError("mid-period resume lacks the period anchor")
+            self._active_period_start_c = float(start_c)
+            self._active_period_start_eta = float(start_eta)
+        else:
+            self._active_period_start_c = None
+            self._active_period_start_eta = None
+
+    def _reset_oracle_ceta_at_period_boundary(self) -> Dict[str, Any]:
+        """Discard a pending target and atomically reinstall ``(C0, eta0)``."""
+
+        controller = self._oracle_ceta_controller
+        if controller is None:
+            raise RuntimeError("period C/eta reset requires an oracle controller")
+        target_step = int(self.state.global_step)
+        discarded, anchor = controller.reset_control_at_step(target_step)
+        self.dp_mechanism.set_non_private_oracle_clip_threshold(
+            float(anchor.clipping_threshold)
+        )
+        return {
+            "applied": True,
+            "semantics": (
+                "period_design_reset_not_emergency_fallback; pending lag-one "
+                "target is discarded before the next period"
+            ),
+            "at_global_step": target_step,
+            "discarded_control": discarded.as_log_dict(),
+            "reset_control": anchor.as_log_dict(),
+            "accountant_updates": 0,
+        }
 
     def _current_mezo_learning_rate(self) -> float:
         """Return the LR installed for the current mechanism step.
@@ -6224,6 +6351,8 @@ class OurTrainer(Trainer):
             state[self._ORACLE_CETA_STATE_KEY] = (
                 self._oracle_ceta_controller.state_dict()
             )
+        if self._period_features_active():
+            state[self._PERIOD_STATE_KEY] = self._period_state_for_artifact()
         if self.args.privacy_rng_mode == "system":
             for key in self._DP_GENERATOR_STATE_KEYS:
                 state.pop(key, None)
@@ -6234,6 +6363,7 @@ class OurTrainer(Trainer):
         oracle_ceta_state = mechanism_state.pop(
             self._ORACLE_CETA_STATE_KEY, None
         )
+        period_state = mechanism_state.pop(self._PERIOD_STATE_KEY, None)
         if (self._oracle_ceta_controller is None) != (
             oracle_ceta_state is None
         ):
@@ -6254,6 +6384,16 @@ class OurTrainer(Trainer):
         self.dp_mechanism.load_state_dict(mechanism_state)
         if self._oracle_ceta_controller is not None:
             self._oracle_ceta_controller.load_state_dict(oracle_ceta_state)
+        if self._period_features_active():
+            if period_state is None:
+                raise RuntimeError(
+                    "period-aware resume requires blockwise direction state"
+                )
+            self._restore_period_state(period_state)
+        elif period_state is not None:
+            raise RuntimeError(
+                "checkpoint enables period-aware directions but invocation does not"
+            )
 
     def _setup_private_runtime(self, total_steps: int) -> None:
         if not self.args.dpzero or self.args.dp_epsilon <= 0:
@@ -6446,6 +6586,18 @@ class OurTrainer(Trainer):
                 "online_signed_controller": False,
             },
         }
+        if self._period_features_active():
+            self.dp_privacy_contract["blockwise_direction_period"] = {
+                "period_length_T": int(self.args.zo_direction_period_length),
+                "direction_seed_index": "period_id=floor(global_step/T)",
+                "direction_distribution": "unchanged_original_DP_ZO_Gaussian",
+                "controller_reset_each_period": bool(
+                    self.args.oracle_ceta_reset_each_period
+                ),
+                "controller_anchor_C0": float(self.args.dpzero_clip_threshold),
+                "controller_anchor_eta0": float(self.args.learning_rate),
+                "privacy_accountant_changes": 0,
+            }
         if signed_config.enabled:
             self.dp_privacy_contract["signed_slaclip"] = signed_config.state_dict()
         if bool(self.args.signed_oracle_enabled):
@@ -7186,11 +7338,10 @@ class OurTrainer(Trainer):
                     if param.requires_grad:
                         self.named_parameters_to_optim.append((name, param))
 
-                all_random_seeds = direction_seeds(
-                    self.args.random_direction_seed,
-                    self.state.global_step,
-                    self.args.n,
+                period_context = self._direction_period_for_step(
+                    int(self.state.global_step)
                 )
+                all_random_seeds = period_context.direction_seeds
                 empty_batch = not inputs
                 grads = []
                 if not empty_batch:
@@ -7375,6 +7526,34 @@ class OurTrainer(Trainer):
                 # Capture the pair for source step t before the strict lag-one
                 # controller is advanced to t+1.
                 learning_rate = self._current_mezo_learning_rate()
+                period_step_log = None
+                if self._period_features_active():
+                    c_before_step = float(self.dp_mechanism.clip_threshold)
+                    if period_context.is_period_start:
+                        self._active_period_start_c = c_before_step
+                        self._active_period_start_eta = float(learning_rate)
+                    if (
+                        self._active_period_start_c is None
+                        or self._active_period_start_eta is None
+                    ):
+                        raise RuntimeError(
+                            "period-local start control is missing before release"
+                        )
+                    period_step_log = {
+                        **period_context.as_log_dict(),
+                        "C_at_period_start": float(
+                            self._active_period_start_c
+                        ),
+                        "eta_at_period_start": float(
+                            self._active_period_start_eta
+                        ),
+                        "C_before_step": c_before_step,
+                        "eta_before_step": float(learning_rate),
+                        "control_timing": (
+                            "stats_at_this_source_step_select_only_the_pending_"
+                            "control_for_the_next_global_step"
+                        ),
+                    }
                 release = None
                 if self.args.dp_epsilon > 0:
                     if self.dp_mechanism is None or self.privacy_tracker is None:
@@ -7457,6 +7636,63 @@ class OurTrainer(Trainer):
 
                     self.state.global_step += 1
                     self.state.epoch = epoch + (step + 1) / steps_in_epoch
+
+                    period_reset_log = None
+                    if period_step_log is not None:
+                        if self._oracle_ceta_controller is not None:
+                            pending_control = (
+                                self._oracle_ceta_controller.control_for_step(
+                                    int(self.state.global_step)
+                                )
+                            )
+                            c_after_step = float(
+                                pending_control.clipping_threshold
+                            )
+                            eta_after_step = float(
+                                pending_control.learning_rate
+                            )
+                        else:
+                            c_after_step = float(
+                                self.dp_mechanism.clip_threshold
+                            )
+                            eta_after_step = float(learning_rate)
+                        period_step_log.update(
+                            {
+                                "C_target": c_after_step,
+                                "eta_target": eta_after_step,
+                                "C_after_step": c_after_step,
+                                "eta_after_step": eta_after_step,
+                                "target_control_semantics": (
+                                    "pending_lag_one_control_before_optional_"
+                                    "period_boundary_reset"
+                                ),
+                            }
+                        )
+                        if (
+                            period_context.is_period_end
+                            and bool(
+                                self.args.oracle_ceta_reset_each_period
+                            )
+                        ):
+                            period_reset_log = (
+                                self._reset_oracle_ceta_at_period_boundary()
+                            )
+                        if period_context.is_period_end:
+                            self._active_period_start_c = None
+                            self._active_period_start_eta = None
+                        period_step_log["period_reset"] = period_reset_log
+                        period_step_log["C_for_next_step"] = float(
+                            self.dp_mechanism.clip_threshold
+                        )
+                        period_step_log["eta_for_next_step"] = (
+                            float(
+                                self._oracle_ceta_controller.control_for_step(
+                                    int(self.state.global_step)
+                                ).learning_rate
+                            )
+                            if self._oracle_ceta_controller is not None
+                            else float(learning_rate)
+                        )
 
                     oracle_mse_every_step_summary = None
                     if oracle_mse_every_step_pending is not None:
@@ -7577,6 +7813,11 @@ class OurTrainer(Trainer):
                         ),
                         "whole_output_artifact_dp_status": "not_established",
                     }
+                    if period_step_log is not None:
+                        event.update(period_step_log)
+                        event["blockwise_direction_period"] = dict(
+                            period_step_log
+                        )
                     if release is not None:
                         event.update(
                             {

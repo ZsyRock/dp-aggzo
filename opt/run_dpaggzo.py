@@ -132,6 +132,9 @@ class OurArguments(TrainingArguments):
     accountant: str = "rdp"
     adjacency: str = "add_remove"
     random_direction_seed: int = -1
+    # Blockwise-persistent ZO direction experiment.  One retains the original
+    # per-step direction lifecycle exactly.
+    zo_direction_period_length: int = 1
     sampler_seed: Optional[int] = None
     dp_noise_seed: Optional[int] = None
     privacy_rng_mode: str = "system"
@@ -313,6 +316,10 @@ class OurArguments(TrainingArguments):
     oracle_ceta_update_frequency: int = 1
     oracle_ceta_visible_only_live: bool = False
     oracle_ceta_save_raw_scales: bool = False
+    # Experimental period boundary: discard the pending lag-one control and
+    # reinstall (dpzero_clip_threshold, learning_rate).  This is independent
+    # of direction persistence so T=1/reset=false remains a strict regression.
+    oracle_ceta_reset_each_period: bool = False
 
 
 def _oracle_grid_values(name: str, value: str, *, allow_empty: bool) -> tuple:
@@ -470,6 +477,16 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         raise ValueError("--sampler_seed must be -1 or a non-negative integer")
     if args.random_direction_seed < -1:
         raise ValueError("--random_direction_seed must be -1 or a non-negative integer")
+    if (
+        isinstance(args.zo_direction_period_length, bool)
+        or not isinstance(args.zo_direction_period_length, int)
+        or args.zo_direction_period_length <= 0
+    ):
+        raise ValueError("--zo_direction_period_length must be a positive integer")
+    if args.zo_direction_period_length > 1 and args.random_direction_seed < 0:
+        raise ValueError(
+            "persistent directions require a non-negative --random_direction_seed"
+        )
     if args.dp_noise_seed == -1:
         args.dp_noise_seed = None
     if args.dp_noise_seed is not None and args.dp_noise_seed < 0:
@@ -976,6 +993,10 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         raise ValueError("--oracle_ceta_warmup_steps must be non-negative")
     if args.oracle_ceta_update_frequency <= 0:
         raise ValueError("--oracle_ceta_update_frequency must be positive")
+    if args.oracle_ceta_reset_each_period and not args.oracle_ceta_enabled:
+        raise ValueError(
+            "--oracle_ceta_reset_each_period requires --oracle_ceta_enabled"
+        )
     if args.oracle_ceta_enabled:
         if (
             not args.dpzero

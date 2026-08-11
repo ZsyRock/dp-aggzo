@@ -182,6 +182,38 @@ def test_checkpoint_resume_reproduces_pending_pair_and_next_decision() -> None:
         _controller("joint", c_log_ema_rate=0.5).load_state_dict(corrupted)
 
 
+def test_period_reset_discards_pending_pair_without_changing_global_lag_one() -> None:
+    controller = _controller("joint")
+    observation = _observe(controller, 0)
+    assert controller.next_step == 1
+
+    discarded, anchor = controller.reset_control_at_step(1)
+    assert discarded == observation.target_control
+    assert anchor.step == 1
+    assert anchor.clipping_threshold == pytest.approx(
+        controller.config.initial_c
+    )
+    assert anchor.learning_rate == pytest.approx(controller.config.initial_eta)
+    assert controller.next_step == 1
+
+    resumed = _controller("joint")
+    resumed.load_state_dict(controller.state_dict())
+    assert resumed.control_for_step(1) == anchor
+
+
+def test_period_reset_restarts_warmup_in_local_step_coordinates() -> None:
+    controller = _controller("joint", warmup_steps=2, update_frequency=2)
+    _observe(controller, 0)
+    _observe(controller, 1)
+    controller.reset_control_at_step(2)
+
+    first_local_observation = _observe(controller, 2)
+    assert first_local_observation.scheduled_hold
+    assert first_local_observation.scheduled_hold_reason == "warmup"
+    second_local_observation = _observe(controller, 3)
+    assert not second_local_observation.scheduled_hold
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [

@@ -240,6 +240,7 @@ class FactorizedOracleCetaController:
         self._next_step = 0
         self._current_c = config.initial_c
         self._current_eta = config.initial_eta
+        self._schedule_origin_step = 0
         self._observation_count = 0
         self._fallback_count = 0
         self._last_observation: Optional[Dict[str, Any]] = None
@@ -257,10 +258,27 @@ class FactorizedOracleCetaController:
             )
         return CetaControl(step, self._current_c, self._current_eta)
 
+    def reset_control_at_step(self, step: int) -> Tuple[CetaControl, CetaControl]:
+        """Discard the pending pair and reinstall the configured anchor.
+
+        This period-lifecycle operation is neither an observation nor an
+        emergency fallback.  It preserves global lag-one step labels while
+        restarting warm-up/update scheduling at local period step zero.
+        """
+
+        discarded = self.control_for_step(step)
+        self._current_c = self.config.initial_c
+        self._current_eta = self.config.initial_eta
+        self._schedule_origin_step = step
+        return discarded, self.control_for_step(step)
+
     def _scheduled_update_for_target(self, target_step: int) -> Tuple[bool, Optional[str]]:
-        if target_step < self.config.warmup_steps:
+        local_target_step = target_step - self._schedule_origin_step
+        if local_target_step < self.config.warmup_steps:
             return False, "warmup"
-        if (target_step - self.config.warmup_steps) % self.config.update_frequency:
+        if (
+            local_target_step - self.config.warmup_steps
+        ) % self.config.update_frequency:
             return False, "update_frequency"
         return True, None
 
@@ -520,6 +538,7 @@ class FactorizedOracleCetaController:
                 "controller_config": self.config.state_dict(),
                 "factorized_config": self.factorized_config.state_dict(),
                 "next_step": self._next_step,
+                "schedule_origin_step": self._schedule_origin_step,
                 "pending_control": {
                     "step": self._next_step,
                     "C": self._current_c,
@@ -545,12 +564,16 @@ class FactorizedOracleCetaController:
         if state.get("factorized_config") != self.factorized_config.state_dict():
             raise ValueError("factorized local-action configuration mismatch")
         next_step = state.get("next_step")
+        schedule_origin_step = state.get("schedule_origin_step", 0)
         observations = state.get("observation_count")
         fallbacks = state.get("fallback_count")
         if (
             isinstance(next_step, bool)
             or not isinstance(next_step, int)
             or next_step < 0
+            or isinstance(schedule_origin_step, bool)
+            or not isinstance(schedule_origin_step, int)
+            or not 0 <= schedule_origin_step <= next_step
             or isinstance(observations, bool)
             or not isinstance(observations, int)
             or observations != next_step
@@ -585,6 +608,7 @@ class FactorizedOracleCetaController:
                 raise ValueError("last observation target does not match next_step")
             json.dumps(last, allow_nan=False)
         self._next_step = next_step
+        self._schedule_origin_step = schedule_origin_step
         self._current_c = current_c
         self._current_eta = current_eta
         self._observation_count = observations

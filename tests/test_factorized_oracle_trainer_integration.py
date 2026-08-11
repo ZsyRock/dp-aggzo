@@ -13,6 +13,7 @@ from dp_aggzo.factorized_oracle_controller import (  # noqa: E402
     FactorizedOracleCetaController,
 )
 from dp_aggzo.mechanism import DPAggZOMechanism  # noqa: E402
+from dp_aggzo.runtime import PrivacyTracker  # noqa: E402
 from dp_aggzo.signed_slaclip import SignedSlaClipConfig  # noqa: E402
 from src.dp_trainer_aggzo import OurTrainer  # noqa: E402
 
@@ -66,9 +67,13 @@ def _args(enabled: bool = True, mode: str = "joint") -> SimpleNamespace:
         oracle_ceta_update_frequency=1,
         oracle_ceta_visible_only_live=False,
         oracle_ceta_save_raw_scales=True,
+        oracle_ceta_reset_each_period=False,
         dpzero_clip_threshold=2.0,
         learning_rate=0.1,
         dp_sample_rate=0.5,
+        random_direction_seed=17,
+        zo_direction_period_length=1,
+        n=1,
         privacy_rng_mode="reproducible_non_private",
     )
 
@@ -178,3 +183,83 @@ def test_factorized_controller_state_round_trips_with_mechanism_artifact() -> No
     assert resumed.dp_mechanism.clip_threshold == pytest.approx(
         trainer.dp_mechanism.clip_threshold
     )
+
+
+def test_t1_without_reset_keeps_legacy_artifact_and_seed_path() -> None:
+    from dp_aggzo.runtime import direction_seeds
+
+    trainer = _trainer(mode="joint")
+    assert trainer._period_features_active() is False
+    context = trainer._direction_period_for_step(7)
+    assert context.direction_seeds == tuple(direction_seeds(17, 7, 1))
+    assert trainer._PERIOD_STATE_KEY not in trainer._mechanism_state_for_artifact()
+
+
+def test_mid_period_direction_and_start_anchor_round_trip_in_artifact() -> None:
+    trainer = _trainer(mode="joint")
+    trainer.args.zo_direction_period_length = 4
+    trainer.args.oracle_ceta_reset_each_period = True
+    trainer._active_period_start_c = 2.0
+    trainer._active_period_start_eta = 0.1
+
+    coefficients = torch.tensor([[3.0, 1.0, -0.5]], dtype=torch.float32)
+    release = trainer.dp_mechanism.release(coefficients)
+    trainer._complete_oracle_ceta_source_step(
+        coefficients, release, learning_rate_used=0.1
+    )
+    trainer.state.global_step = 1
+    state = trainer._mechanism_state_for_artifact()
+    period = state[trainer._PERIOD_STATE_KEY]
+    assert period["period_id"] == 0
+    assert period["step_in_period"] == 1
+    assert period["C_at_period_start"] == pytest.approx(2.0)
+
+    resumed = _trainer(mode="joint")
+    resumed.args.zo_direction_period_length = 4
+    resumed.args.oracle_ceta_reset_each_period = True
+    resumed.state.global_step = 1
+    resumed._restore_mechanism_state(state)
+    assert resumed._active_period_start_c == pytest.approx(2.0)
+    assert resumed._active_period_start_eta == pytest.approx(0.1)
+    assert resumed._direction_period_for_step(1).direction_seeds == (
+        trainer._direction_period_for_step(0).direction_seeds
+    )
+
+
+def test_period_boundary_reset_changes_only_pending_control_not_noise_rng() -> None:
+    trainer = _trainer(mode="joint")
+    trainer.args.zo_direction_period_length = 2
+    trainer.args.oracle_ceta_reset_each_period = True
+    coefficients = torch.tensor([[3.0, 1.0, -0.5]], dtype=torch.float32)
+
+    for source_step in (0, 1):
+        trainer.state.global_step = source_step
+        used = trainer._oracle_ceta_controller.control_for_step(source_step)
+        release = trainer.dp_mechanism.release(coefficients)
+        trainer._complete_oracle_ceta_source_step(
+            coefficients,
+            release,
+            learning_rate_used=used.learning_rate,
+        )
+    trainer.state.global_step = 2
+    trainer.privacy_tracker = PrivacyTracker(
+        noise_multiplier=0.5, sample_rate=0.5, delta=1e-5
+    )
+    trainer.privacy_tracker.step()
+    privacy_before = trainer.privacy_tracker.state_dict()
+    before = trainer.dp_mechanism.state_dict()
+    report = trainer._reset_oracle_ceta_at_period_boundary()
+    after = trainer.dp_mechanism.state_dict()
+
+    assert report["discarded_control"]["step"] == 2
+    assert report["reset_control"] == {"step": 2, "C": 2.0, "eta": 0.1}
+    assert torch.equal(
+        before["update_generator_state"], after["update_generator_state"]
+    )
+    assert torch.equal(
+        before["slack_generator_state"], after["slack_generator_state"]
+    )
+    assert trainer.privacy_tracker.state_dict() == privacy_before
+    assert trainer._oracle_ceta_controller.control_for_step(
+        2
+    ).clipping_threshold == pytest.approx(2.0)

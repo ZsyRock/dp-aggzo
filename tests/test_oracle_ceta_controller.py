@@ -689,6 +689,14 @@ def test_state_dict_resume_is_exact_and_rejects_mismatched_config() -> None:
     with pytest.raises(ValueError, match="pending control"):
         OracleCetaController(config).load_state_dict(corrupted)
 
+    discarded, anchor = first.reset_control_at_step(2)
+    assert discarded.step == 2
+    assert anchor.clipping_threshold == pytest.approx(config.initial_c)
+    assert anchor.learning_rate == pytest.approx(config.initial_eta)
+    reset_resumed = OracleCetaController(config)
+    reset_resumed.load_state_dict(first.state_dict())
+    assert reset_resumed.control_for_step(2) == anchor
+
     legacy = copy.deepcopy(saved)
     legacy["version"] = 1
     for field in (
