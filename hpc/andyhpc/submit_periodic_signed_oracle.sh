@@ -41,6 +41,7 @@ preflight() {
             dp_aggzo/periodic_direction.py
         PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -m pytest -q -p no:cacheprovider \
             tests/test_periodic_direction.py \
+            tests/test_periodic_hpc_runner.py \
             tests/test_factorized_oracle_controller.py \
             tests/test_factorized_oracle_trainer_integration.py
     )

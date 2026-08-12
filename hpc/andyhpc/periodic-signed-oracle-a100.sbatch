@@ -67,6 +67,7 @@ if [[ ! -f "$PREFLIGHT/PASSED" ]]; then
         cd "$DPAGGZO_REPO"
         "$PYTHON_BIN" -m pytest -q -p no:cacheprovider \
             tests/test_periodic_direction.py \
+            tests/test_periodic_hpc_runner.py \
             tests/test_factorized_oracle_controller.py \
             tests/test_factorized_oracle_trainer_integration.py \
             tests/test_mechanism.py tests/test_signed_slaclip.py \

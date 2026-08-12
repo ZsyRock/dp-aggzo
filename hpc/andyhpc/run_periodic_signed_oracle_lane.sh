@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 RUN_ROOT=${1:?RUN_ROOT MODE T C0 ETA0 STEPS TRAIN DIRECTION SAMPLER DP_NOISE ORACLE}
-MODE=${2:?missing mode}
+CETA_MODE=${2:?missing mode}
 PERIOD_T=${3:?missing T}
 INITIAL_C=${4:?missing C0}
 INITIAL_ETA=${5:?missing eta0}
@@ -14,7 +14,7 @@ SAMPLER_SEED=${9:?missing sampler seed}
 DP_NOISE_SEED=${10:?missing DP noise seed}
 ORACLE_SEED=${11:?missing oracle seed}
 
-case "$MODE" in fixed|joint) ;; *) echo "mode must be fixed or joint" >&2; exit 2 ;; esac
+case "$CETA_MODE" in fixed|joint) ;; *) echo "mode must be fixed or joint" >&2; exit 2 ;; esac
 case "$PERIOD_T" in 1|2|4|8|16) ;; *) echo "unsupported period T=$PERIOD_T" >&2; exit 2 ;; esac
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -37,7 +37,7 @@ fi
 validate_complete() {
     [[ -s "$MODEL_OUTPUT/privacy_events.jsonl" && -s "$RESULT_FILE" ]] || return 1
     "$PYTHON_BIN" - "$MODEL_OUTPUT/privacy_events.jsonl" "$RESULT_FILE" \
-        "$MODE" "$PERIOD_T" "$STEPS" "$INITIAL_C" "$INITIAL_ETA" <<'PY'
+        "$CETA_MODE" "$PERIOD_T" "$STEPS" "$INITIAL_C" "$INITIAL_ETA" <<'PY'
 import json,math,sys
 ledger,metrics_path,mode,t_value,steps_value,c0_value,eta0_value=sys.argv[1:]
 T,steps=int(t_value),int(steps_value); c0,eta0=float(c0_value),float(eta0_value)
@@ -98,7 +98,7 @@ export DPAGGZO_CUDA_METRICS_FILE=$ATTEMPT/runtime_metrics.json
 publish_stop() {
     if mkdir -m 700 "$DPAGGZO_SHARED_STOP_MARKER" 2>/dev/null; then
         printf 'lane_utc=%s mode=%s T=%s job=%s\n' \
-            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$MODE" "$PERIOD_T" "$SLURM_JOB_ID" \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$CETA_MODE" "$PERIOD_T" "$SLURM_JOB_ID" \
             >"$DPAGGZO_SHARED_STOP_MARKER/lane-request.txt"
     fi
 }
@@ -119,7 +119,7 @@ SIGNED_SLACLIP_ENABLED=true SIGNED_SLACLIP_NUM_BINS=40 \
 SIGNED_SLACLIP_CONTROLLER_ENABLED=false SIGNED_SLACLIP_ORACLE_DEBUG=true \
 SIGNED_ORACLE_ENABLED=false ORACLE_MSE_STEPS= ORACLE_MSE_TRAINING_CONTROLLER=false \
 ORACLE_MSE_EVERY_STEP_ENABLED=false ORACLE_CETA_ENABLED=true \
-ORACLE_CETA_MODE="$MODE" ORACLE_CETA_SELECTION_POLICY=factorized_local \
+ORACLE_CETA_MODE="$CETA_MODE" ORACLE_CETA_SELECTION_POLICY=factorized_local \
 ORACLE_CETA_FACTORIZED_C_FACTOR=1.25 ORACLE_CETA_FACTORIZED_ETA_FACTOR=2 \
 ORACLE_CETA_FACTORIZED_DEADBAND=0.01 ORACLE_CETA_FACTORIZED_ANCHOR_TOLERANCE=1e-12 \
 ORACLE_CETA_CANDIDATE_MULTIPLIERS=0.25,0.5,0.8,1,1.25,2,4 \
@@ -133,7 +133,7 @@ ORACLE_CETA_FLAT_OBJECTIVE_TOLERANCE=0.01 ORACLE_CETA_WARMUP_STEPS=0 \
 ORACLE_CETA_UPDATE_FREQUENCY=1 ORACLE_CETA_WEAK_SIGNAL_TOLERANCE=1e-12 \
 ORACLE_CETA_VISIBLE_ONLY_LIVE=false ORACLE_CETA_SAVE_RAW_SCALES=true \
 ORACLE_CETA_RESET_EACH_PERIOD=true \
-TAG="periodic-signed-T${PERIOD_T}-${MODE}-seed${TRAIN_SEED}" \
+TAG="periodic-signed-T${PERIOD_T}-${CETA_MODE}-seed${TRAIN_SEED}" \
 OUTPUT_DIR="$MODEL_OUTPUT" RESULT_FILE="$RESULT_FILE" \
 PYTHON_BIN="$SCRIPT_DIR/python_with_cuda_metrics.sh" \
 bash opt/examples/dpaggzo.sh --save_on_interrupt --save_steps 8 --save_total_limit 3
@@ -142,12 +142,12 @@ set -e
 trap - USR1 TERM INT
 
 printf '{"job_id":"%s","finished_utc":"%s","mode":"%s","T":%s,"resume":%s,"exit_code":%s}\n' \
-    "$SLURM_JOB_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$MODE" "$PERIOD_T" "$RESUME" "$RC" \
+    "$SLURM_JOB_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$CETA_MODE" "$PERIOD_T" "$RESUME" "$RC" \
     >>"$RUN_ROOT/attempt_history.jsonl"
 if [[ -d "$DPAGGZO_SHARED_STOP_MARKER" ]]; then exit 75; fi
 ((RC == 0)) || exit "$RC"
 validate_complete
 printf 'completed_utc=%s mode=%s T=%s steps=%s job=%s\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$MODE" "$PERIOD_T" "$STEPS" "$SLURM_JOB_ID" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$CETA_MODE" "$PERIOD_T" "$STEPS" "$SLURM_JOB_ID" \
     >"$RUN_ROOT/LANE_COMPLETE"
 chmod -R go-rwx "$RUN_ROOT"
