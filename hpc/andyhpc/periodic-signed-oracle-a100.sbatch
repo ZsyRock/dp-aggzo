@@ -6,7 +6,7 @@
 #SBATCH --gres=gpu:a100:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32768M
-#SBATCH --time=2-12:00:00
+#SBATCH --time=12:00:00
 #SBATCH --signal=B:USR1@3600
 #SBATCH --no-requeue
 #SBATCH --output=/scratch/%u/runs/dp-aggzo/slurm/%x-%j.out
@@ -87,6 +87,7 @@ while IFS=$'\t' read -r relative mode period c0 eta0 steps train direction sampl
     srun --exact --exclusive --kill-on-bad-exit=1 \
         --nodes=1 --ntasks=1 --cpus-per-task=4 --gpus-per-task=1 \
         --gpu-bind=single:1 --mem=32768M --unbuffered \
+        --input=/dev/null \
         --output="$ATTEMPT/lanes/${label}.stdout.log" \
         --error="$ATTEMPT/lanes/${label}.stderr.log" \
         bash "$RUNNER" "$OUTPUT_ROOT/$relative" "$mode" "$period" "$c0" "$eta0" "$steps" \

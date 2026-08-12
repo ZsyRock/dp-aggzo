@@ -19,7 +19,7 @@ done
 if ((TEST_ONLY)) && [[ -n "$RESUME_ROOT" ]]; then echo "test-only and resume conflict" >&2; exit 2; fi
 
 PARTITION=a100
-TIME_LIMIT=2-12:00:00
+TIME_LIMIT=12:00:00
 CPUS=4
 MEMORY_MIB=32768
 ACCOUNT=${DPAGGZO_ACCOUNT:-ecs}

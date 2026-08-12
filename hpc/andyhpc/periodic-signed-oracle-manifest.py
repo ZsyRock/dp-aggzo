@@ -164,7 +164,11 @@ def _payload(args: argparse.Namespace) -> dict[str, Any]:
             "partition": "a100",
             "cpus": 4,
             "memory_mib": 32768,
-            "time_limit": "2-12:00:00",
+            "time_limit": "12:00:00",
+            "time_limit_basis": (
+                "30 sequential lanes at 12.9 measured minutes per lane are "
+                "approximately 6.5 hours; 12 hours includes validation and retry margin"
+            ),
             "lane_concurrency": 1,
             "nested_submissions": False,
         },
