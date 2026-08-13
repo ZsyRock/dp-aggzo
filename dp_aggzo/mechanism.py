@@ -487,14 +487,24 @@ class DPAggZOMechanism:
         return float(next_threshold), float(gamma_t)
 
     @torch.no_grad()
-    def release(self, coefficients: torch.Tensor) -> MechanismRelease:
+    def release(
+        self,
+        coefficients: torch.Tensor,
+        *,
+        include_signed_auxiliary: bool = True,
+    ) -> MechanismRelease:
         """Clip, aggregate, noise, and optionally adapt the threshold.
 
         Empty batches are valid: their aggregate is zero, but the Gaussian
         mechanism still emits noise calibrated to ``expected_batch_size``.
+        ``include_signed_auxiliary=False`` is reserved for a vector-valued
+        DP-AggZO period anchor.  It releases only the clipped/noisy update
+        vector and leaves the Signed controller threshold unchanged.
         """
 
         self._validate_coefficients(coefficients)
+        if not isinstance(include_signed_auxiliary, bool):
+            raise TypeError("include_signed_auxiliary must be boolean")
 
         threshold = self._clip_threshold
         work_dtype = (
@@ -537,7 +547,7 @@ class DPAggZOMechanism:
         lambda_t: Optional[float] = None
         next_threshold = threshold
         signed_diagnostics: Optional[Dict[str, Any]] = None
-        if self.signed_slaclip.enabled:
+        if self.signed_slaclip.enabled and include_signed_auxiliary:
             if work.shape[0] != 1:
                 raise ValueError(
                     "signed SlaClip currently supports scalar DP-ZO only; "
@@ -608,7 +618,7 @@ class DPAggZOMechanism:
                 "controller": signed_controller_step.as_log_dict(),
                 "tail_excess_not_estimated_by_release": True,
             }
-        elif self.method == "slaclip":
+        elif self.method == "slaclip" and not self.signed_slaclip.enabled:
             if self.num_bins is None:  # Defensive; resolved in __init__.
                 raise RuntimeError("slaclip requires num_bins")
             lambda_t = threshold / math.sqrt(self.num_bins)
@@ -638,6 +648,8 @@ class DPAggZOMechanism:
             "num_bins": self.num_bins,
             "lambda_t": lambda_t,
             "gamma_t": gamma_t,
+            "signed_auxiliary_requested": bool(include_signed_auxiliary),
+            "signed_auxiliary_emitted": bool(signed_cdf is not None),
             "slack_indicator_first": (
                 None if slack_indicator is None else float(slack_indicator[0].item())
             ),

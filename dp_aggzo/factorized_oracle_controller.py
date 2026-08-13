@@ -579,6 +579,22 @@ class FactorizedOracleCetaController:
             empty_batch=True,
         )
 
+    def observe_unavailable(
+        self,
+        step: int,
+        reason: str = "signed_moments_unavailable_by_design",
+    ) -> FactorizedOracleObservation:
+        """Advance with a public hold when a step has no scalar Signed sketch."""
+
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("unavailable-observation reason must be nonempty")
+        return self._observe_invalid(
+            step,
+            self.control_for_step(step),
+            reason=reason,
+            empty_batch=False,
+        )
+
     def state_dict(self) -> Dict[str, Any]:
         state = _json_safe(
             {

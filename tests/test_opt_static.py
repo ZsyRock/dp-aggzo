@@ -130,7 +130,8 @@ def test_opt_trainer_uses_the_shared_release_and_independent_rngs() -> None:
     assert "DPAggZOMechanism" in source
     assert "direction_seeds(" in source
     assert "make_noise_generators(" in source
-    assert "self.dp_mechanism.release(stacked_grads)" in source
+    assert "self.dp_mechanism.release(\n                        stacked_grads," in source
+    assert "include_signed_auxiliary=not anchor_step" in source
     assert "self.privacy_tracker.step()" in source
     assert "sampler_seed = secrets.randbits(63)" in source
     assert "_DistributedPoissonSamplerWithEmptyBatches" in source

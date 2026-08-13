@@ -390,7 +390,7 @@ def test_training_hook_is_pre_release_and_empty_batches_only_record_skip():
         "self._signed_oracle_ensure_resume_checkpoint(", scheduled
     )
     snapshot_call = source.index("self._run_signed_oracle_snapshot(", scheduled)
-    real_release = source.index("self.dp_mechanism.release(stacked_grads)", scheduled)
+    real_release = source.index("self.dp_mechanism.release(", scheduled)
     accountant_step = source.index("self.privacy_tracker.step()", real_release)
     empty_guard = source.index("if empty_batch:", scheduled)
     skip_call = source.index("self._signed_oracle_record_skipped_state(", empty_guard)

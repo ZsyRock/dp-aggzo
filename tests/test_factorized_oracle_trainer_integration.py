@@ -322,3 +322,84 @@ def test_period_boundary_reset_changes_only_pending_control_not_noise_rng() -> N
     assert trainer._oracle_ceta_controller.control_for_step(
         2
     ).clipping_threshold == pytest.approx(2.0)
+
+
+def test_dpaggzo_anchor_release_builds_resumable_release_only_direction() -> None:
+    trainer = _trainer(mode="joint", live_source="signed_release_projected")
+    trainer.args.zo_direction_period_length = 4
+    trainer.args.zo_period_anchor_num_directions = 3
+    trainer.args.oracle_ceta_visible_only_live = True
+    trainer.args.oracle_ceta_save_raw_scales = False
+    trainer.args.logging_mode = "dp_safe"
+    trainer.args.privacy_rng_mode = "system"
+    trainer.args.signed_slaclip_oracle_debug = False
+    trainer.args.signed_oracle_enabled = False
+    trainer.args.oracle_mse_training_controller = False
+    trainer.args.oracle_mse_every_step_enabled = False
+    context = trainer._direction_period_for_step(0)
+    assert len(context.direction_seeds) == 3
+
+    coefficients = torch.tensor(
+        [[3.0, 1.0, -0.5], [0.25, -2.0, 1.0], [4.0, 0.0, -1.0]],
+        dtype=torch.float32,
+    ) / 3.0
+    release = trainer.dp_mechanism.release(
+        coefficients, include_signed_auxiliary=False
+    )
+    direction = trainer._install_dp_anchor_direction(context, release.update)
+    report = trainer._complete_period_anchor_controller_step(
+        release, learning_rate_used=0.1
+    )
+    assert direction["additional_private_query"] is False
+    assert direction["direction_weight_l2"] == pytest.approx(1.0)
+    assert report["signed_statistics_available"] is False
+    assert report["uses_unreleased_coefficients_for_decision"] is False
+    assert trainer.dp_mechanism.non_private_oracle_override_count == 0
+
+    trainer._active_period_start_c = 2.0
+    trainer._active_period_start_eta = 0.1
+    trainer.state.global_step = 1
+    state = trainer._mechanism_state_for_artifact()
+    period = state[trainer._PERIOD_STATE_KEY]
+    assert period["version"] == 2
+    assert len(period["anchor_direction"]["weights"]) == 3
+
+    resumed = _trainer(mode="joint", live_source="signed_release_projected")
+    resumed.args.zo_direction_period_length = 4
+    resumed.args.zo_period_anchor_num_directions = 3
+    resumed.args.oracle_ceta_visible_only_live = True
+    resumed.args.oracle_ceta_save_raw_scales = False
+    resumed.args.logging_mode = "dp_safe"
+    resumed.args.privacy_rng_mode = "system"
+    resumed.args.signed_slaclip_oracle_debug = False
+    resumed.args.signed_oracle_enabled = False
+    resumed.args.oracle_mse_training_controller = False
+    resumed.args.oracle_mse_every_step_enabled = False
+    resumed.state.global_step = 1
+    resumed._restore_mechanism_state(state)
+    assert resumed._active_anchor_direction == trainer._active_anchor_direction
+
+
+def test_seed_mixture_is_one_rms_direction_and_replays_exactly() -> None:
+    trainer = _trainer(enabled=False)
+    parameter = torch.nn.Parameter(torch.zeros(7, dtype=torch.float32))
+    trainer.named_parameters_to_optim = [("p", parameter)]
+    seeds = (11, 29, 47)
+    weights = (0.5, -0.5, 2 ** -0.5)
+    expected = torch.zeros_like(parameter)
+    for seed, weight in zip(seeds, weights):
+        generator = torch.Generator(device=parameter.device).manual_seed(seed)
+        expected.add_(
+            torch.normal(
+                0,
+                1,
+                size=parameter.size(),
+                generator=generator,
+                dtype=parameter.dtype,
+            ),
+            alpha=weight,
+        )
+    trainer._apply_seed_mixture_direction(seeds, weights, 0.25)
+    torch.testing.assert_close(parameter, 0.25 * expected)
+    trainer._apply_seed_mixture_direction(seeds, weights, -0.25)
+    torch.testing.assert_close(parameter, torch.zeros_like(parameter), atol=1e-7, rtol=0)

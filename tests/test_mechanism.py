@@ -195,6 +195,31 @@ def test_release_postprocessing_threshold_does_not_mark_oracle_override():
     assert mechanism.last_non_private_oracle_threshold is None
 
 
+def test_signed_mechanism_supports_vector_anchor_then_scalar_signed_release():
+    mechanism = make_mechanism(
+        "slaclip",
+        signed_slaclip=SignedSlaClipConfig(
+            enabled=True,
+            num_bins=4,
+            controller_enabled=False,
+            min_c=1e-6,
+            max_c=1e12,
+        ),
+    )
+    anchor = mechanism.release(
+        torch.ones(16, 3), include_signed_auxiliary=False
+    )
+    assert anchor.update.shape == (16,)
+    assert anchor.signed_cdf is None
+    assert anchor.diagnostics["signed_auxiliary_emitted"] is False
+    assert anchor.threshold_next == pytest.approx(anchor.threshold_used)
+
+    scalar = mechanism.release(torch.tensor([[0.25, -0.5, 3.0]]))
+    assert scalar.update.shape == (1,)
+    assert scalar.signed_cdf is not None
+    assert scalar.diagnostics["signed_auxiliary_emitted"] is True
+
+
 def test_non_private_oracle_override_is_bounded_and_baseline_only():
     baseline = make_mechanism(c_min=0.5, c_max=3.0)
     with pytest.raises(ValueError, match="within"):

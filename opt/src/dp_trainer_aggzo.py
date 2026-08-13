@@ -339,10 +339,18 @@ class OurTrainer(Trainer):
         self._oracle_ceta_step_report = None
         self._active_period_start_c = None
         self._active_period_start_eta = None
+        self._active_anchor_direction = None
+
+    def _period_anchor_num_directions(self) -> int:
+        return int(getattr(self.args, "zo_period_anchor_num_directions", 1))
+
+    def _period_anchor_enabled(self) -> bool:
+        return self._period_anchor_num_directions() > 1
 
     def _period_features_active(self) -> bool:
         return bool(
             int(getattr(self.args, "zo_direction_period_length", 1)) != 1
+            or self._period_anchor_enabled()
             or bool(
                 getattr(self.args, "oracle_ceta_reset_each_period", False)
             )
@@ -374,10 +382,15 @@ class OurTrainer(Trainer):
                 direction_id=int(step),
                 direction_seeds=seeds,
             )
+        direction_count = (
+            self._period_anchor_num_directions()
+            if self._period_anchor_enabled()
+            else int(self.args.n)
+        )
         return direction_period(
             int(self.args.random_direction_seed),
             int(step),
-            int(self.args.n),
+            direction_count,
             period_length,
         )
 
@@ -391,8 +404,11 @@ class OurTrainer(Trainer):
         start_eta = getattr(self, "_active_period_start_eta", None)
         if mid_period and (start_c is None or start_eta is None):
             raise RuntimeError("mid-period checkpoint lacks its start control")
+        anchor = getattr(self, "_active_anchor_direction", None)
+        if self._period_anchor_enabled() and mid_period and anchor is None:
+            raise RuntimeError("mid-period anchor checkpoint lacks its DP direction")
         return {
-            "version": 1,
+            "version": 2 if self._period_anchor_enabled() else 1,
             "next_global_step": next_step,
             "period_length_T": context.period_length,
             "period_id": context.period_id,
@@ -400,7 +416,20 @@ class OurTrainer(Trainer):
             "direction_id": context.direction_id,
             "current_direction_seeds": list(context.direction_seeds),
             "direction_state_representation": (
-                "public_seeds_regenerate_exact_model_sized_gaussian_z"
+                "DP_release_coefficient_normalized_public_seed_mixture"
+                if self._period_anchor_enabled()
+                else "public_seeds_regenerate_exact_model_sized_gaussian_z"
+            ),
+            "anchor_num_directions": self._period_anchor_num_directions(),
+            "anchor_direction": (
+                None
+                if not mid_period or anchor is None
+                else {
+                    "seeds": list(anchor["seeds"]),
+                    "weights": list(anchor["weights"]),
+                    "normalization": anchor["normalization"],
+                    "source_period_id": int(anchor["source_period_id"]),
+                }
             ),
             "C_at_period_start": float(start_c) if mid_period else None,
             "eta_at_period_start": float(start_eta) if mid_period else None,
@@ -412,7 +441,8 @@ class OurTrainer(Trainer):
     def _restore_period_state(self, state: Mapping[str, Any]) -> None:
         """Validate and restore the period-local metadata at resume."""
 
-        if not isinstance(state, Mapping) or state.get("version") != 1:
+        expected_version = 2 if self._period_anchor_enabled() else 1
+        if not isinstance(state, Mapping) or state.get("version") != expected_version:
             raise RuntimeError("unsupported blockwise direction period state")
         expected = self._direction_period_for_step(int(self.state.global_step))
         fixed_fields = {
@@ -425,6 +455,7 @@ class OurTrainer(Trainer):
             "reset_each_period": bool(
                 getattr(self.args, "oracle_ceta_reset_each_period", False)
             ),
+            "anchor_num_directions": self._period_anchor_num_directions(),
         }
         for name, value in fixed_fields.items():
             if state.get(name) != value:
@@ -436,9 +467,26 @@ class OurTrainer(Trainer):
                 raise RuntimeError("mid-period resume lacks the period anchor")
             self._active_period_start_c = float(start_c)
             self._active_period_start_eta = float(start_eta)
+            if self._period_anchor_enabled():
+                anchor = state.get("anchor_direction")
+                if not isinstance(anchor, Mapping):
+                    raise RuntimeError("mid-period resume lacks DP anchor direction")
+                seeds = tuple(int(value) for value in anchor.get("seeds", ()))
+                weights = tuple(float(value) for value in anchor.get("weights", ()))
+                if len(seeds) != self._period_anchor_num_directions() or len(weights) != len(seeds):
+                    raise RuntimeError("checkpoint DP anchor direction shape mismatch")
+                if not all(math.isfinite(value) for value in weights):
+                    raise RuntimeError("checkpoint DP anchor weights are non-finite")
+                self._active_anchor_direction = {
+                    "seeds": seeds,
+                    "weights": weights,
+                    "normalization": str(anchor.get("normalization")),
+                    "source_period_id": int(anchor.get("source_period_id")),
+                }
         else:
             self._active_period_start_c = None
             self._active_period_start_eta = None
+            self._active_anchor_direction = None
 
     def _reset_oracle_ceta_at_period_boundary(self) -> Dict[str, Any]:
         """Discard a pending target and atomically reinstall ``(C0, eta0)``."""
@@ -483,6 +531,159 @@ class OurTrainer(Trainer):
         if not math.isfinite(value) or value < 0.0:
             raise RuntimeError("oracle C-eta controller produced an invalid LR")
         return value
+
+    def _apply_seed_mixture_direction(
+        self,
+        seeds: Sequence[int],
+        weights: Sequence[float],
+        scalar: float,
+    ) -> None:
+        """Apply ``scalar * sum_j weights[j] z(seed_j)`` in-place."""
+
+        if len(seeds) == 0 or len(seeds) != len(weights):
+            raise ValueError("direction seeds and weights must be nonempty and aligned")
+        if not math.isfinite(float(scalar)):
+            raise ValueError("direction scalar must be finite")
+        values = tuple(float(weight) for weight in weights)
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("direction weights must be finite")
+        # Preserve the historical one-seed numerical path exactly.  Mixtures
+        # are accumulated per parameter and applied once, avoiding 16 rounds
+        # of fp16 parameter quantization for one logical direction.
+        if len(seeds) == 1:
+            torch.manual_seed(int(seeds[0]))
+            for _name, param in self.named_parameters_to_optim:
+                z = torch.normal(
+                    mean=0,
+                    std=1,
+                    size=param.data.size(),
+                    device=param.data.device,
+                    dtype=param.data.dtype,
+                )
+                param.data.add_(z, alpha=float(scalar) * values[0])
+                del z
+            return
+
+        generators: Dict[str, Tuple[torch.Generator, ...]] = {}
+        for _name, param in self.named_parameters_to_optim:
+            device = param.data.device
+            key = str(device)
+            if key not in generators:
+                streams = []
+                for seed in seeds:
+                    generator = torch.Generator(device=device)
+                    generator.manual_seed(int(seed))
+                    streams.append(generator)
+                generators[key] = tuple(streams)
+            accumulation_dtype = (
+                torch.float32
+                if param.data.dtype in {torch.float16, torch.bfloat16}
+                else param.data.dtype
+            )
+            direction = torch.zeros_like(param.data, dtype=accumulation_dtype)
+            for generator, value in zip(generators[key], values):
+                z = torch.normal(
+                    mean=0,
+                    std=1,
+                    size=param.data.size(),
+                    generator=generator,
+                    device=device,
+                    dtype=param.data.dtype,
+                )
+                direction.add_(z.to(accumulation_dtype), alpha=value)
+                del z
+            param.data.add_(direction.to(param.data.dtype), alpha=float(scalar))
+            del direction
+
+    def _install_dp_anchor_direction(
+        self,
+        period_context: DirectionPeriod,
+        released_coefficients: torch.Tensor,
+    ) -> Dict[str, Any]:
+        """Normalize one DP-AggZO release into a checkpointable direction."""
+
+        if not self._period_anchor_enabled() or not period_context.is_period_start:
+            raise RuntimeError("DP anchor direction can only be installed at period start")
+        values = released_coefficients.detach().to(torch.float64).cpu()
+        expected = self._period_anchor_num_directions()
+        if values.ndim != 1 or values.numel() != expected:
+            raise ValueError("DP anchor release has the wrong number of coordinates")
+        norm = float(torch.linalg.vector_norm(values).item())
+        fallback = not math.isfinite(norm) or norm <= torch.finfo(torch.float64).tiny
+        if fallback:
+            weights = torch.zeros_like(values); weights[0] = 1.0
+        else:
+            weights = values / norm
+        self._active_anchor_direction = {
+            "seeds": tuple(int(seed) for seed in period_context.direction_seeds),
+            "weights": tuple(float(value) for value in weights.tolist()),
+            "normalization": "released_coefficient_l2_expected_RMS_one",
+            "source_period_id": int(period_context.period_id),
+        }
+        return {
+            "enabled": True,
+            "anchor_num_directions": expected,
+            "source": "same_noisy_DP_AggZO_vector_release_used_for_model_update",
+            "raw_released_coefficient_l2": norm if math.isfinite(norm) else None,
+            "direction_weight_l2": float(torch.linalg.vector_norm(weights).item()),
+            "normalization": "weights=a_tilde/||a_tilde||_2",
+            "expected_parameter_coordinate_RMS": 1.0,
+            "zero_norm_public_fallback": fallback,
+            "additional_private_query": False,
+            "additional_accountant_step": False,
+        }
+
+    def _complete_period_anchor_controller_step(
+        self,
+        release,
+        *,
+        learning_rate_used: float,
+    ) -> Optional[Dict[str, Any]]:
+        """Advance the lag-one controller without inventing Signed moments."""
+
+        controller = self._oracle_ceta_controller
+        if controller is None:
+            return None
+        if not self._oracle_ceta_is_release_only_private() or not isinstance(
+            controller, FactorizedOracleCetaController
+        ):
+            raise RuntimeError("period anchor hold requires release-only factorized control")
+        source_step = int(self.state.global_step)
+        used = controller.control_for_step(source_step)
+        if not math.isclose(float(release.threshold_used), float(used.clipping_threshold)):
+            raise RuntimeError("period anchor did not use the pending clipping threshold")
+        if not math.isclose(float(learning_rate_used), float(used.learning_rate), abs_tol=1e-18):
+            raise RuntimeError("period anchor did not use the pending learning rate")
+        observation = controller.observe_unavailable(
+            source_step,
+            reason="period_anchor_is_vector_DP_AggZO_without_scalar_signed_sketch",
+        )
+        target = observation.target_control
+        self.dp_mechanism.set_postprocessed_clip_threshold(
+            float(target.clipping_threshold)
+        )
+        return {
+            "schema_version": 1,
+            "privacy_classification": "DP_RELEASE_ONLY_POSTPROCESSING",
+            "causal_semantics": "anchor_step_holds_C_eta_for_first_scalar_step",
+            "selection_policy": "factorized_local",
+            "live_source": "signed_release_projected",
+            "source_step": source_step,
+            "target_step": int(target.step),
+            "used_control": used.as_log_dict(),
+            "target_control": target.as_log_dict(),
+            "raw_oracle": None,
+            "live_controller": observation.as_log_dict(),
+            "shadows": None,
+            "next_control_installed": {
+                "step": int(target.step),
+                "C": float(target.clipping_threshold),
+                "eta": float(target.learning_rate),
+            },
+            "raw_scales_saved": False,
+            "uses_unreleased_coefficients_for_decision": False,
+            "signed_statistics_available": False,
+        }
 
     def _oracle_ceta_config(self) -> CetaControllerConfig:
         """Build the owner-only coupled-controller configuration from CLI args."""
@@ -6772,7 +6973,28 @@ class OurTrainer(Trainer):
             self.dp_privacy_contract["blockwise_direction_period"] = {
                 "period_length_T": int(self.args.zo_direction_period_length),
                 "direction_seed_index": "period_id=floor(global_step/T)",
-                "direction_distribution": "unchanged_original_DP_ZO_Gaussian",
+                "direction_distribution": (
+                    "period_start_m_direction_DP_AggZO_then_released_"
+                    "coefficient_normalized_seed_mixture"
+                    if self._period_anchor_enabled()
+                    else "unchanged_original_DP_ZO_Gaussian"
+                ),
+                "period_anchor_num_directions": (
+                    self._period_anchor_num_directions()
+                    if self._period_anchor_enabled()
+                    else 1
+                ),
+                "period_anchor_release": (
+                    "one_joint_Gaussian_vector_release_no_Signed_auxiliary"
+                    if self._period_anchor_enabled()
+                    else None
+                ),
+                "subsequent_query_num_directions": int(self.args.n),
+                "anchor_direction_postprocessing": (
+                    "weights=a_tilde/||a_tilde||_2; z=sum_j weights_j z_j"
+                    if self._period_anchor_enabled()
+                    else None
+                ),
                 "controller_reset_each_period": bool(
                     self.args.oracle_ceta_reset_each_period
                 ),
@@ -7558,52 +7780,46 @@ class OurTrainer(Trainer):
                     int(self.state.global_step)
                 )
                 all_random_seeds = period_context.direction_seeds
+                anchor_step = bool(
+                    self._period_anchor_enabled()
+                    and period_context.is_period_start
+                )
+                directions_this_step = (
+                    self._period_anchor_num_directions()
+                    if anchor_step
+                    else int(self.args.n)
+                )
+                if self._period_anchor_enabled() and not anchor_step:
+                    if self._active_anchor_direction is None:
+                        raise RuntimeError(
+                            "period scalar step lacks its DP-AggZO anchor direction"
+                        )
+                    if int(self._active_anchor_direction["source_period_id"]) != int(
+                        period_context.period_id
+                    ):
+                        raise RuntimeError("stale DP-AggZO anchor direction")
                 empty_batch = not inputs
                 grads = []
                 if not empty_batch:
                     private_batch_size = self._private_batch_size(inputs)
-                    for multi_d_idx in range(self.args.n):
-                        random_seed = int(all_random_seeds[multi_d_idx])
-                        torch.manual_seed(random_seed)
-                        scalar = self.args.zo_eps
-                        for name, param in self.named_parameters_to_optim:
-                            z = torch.normal(
-                                mean=0,
-                                std=1,
-                                size=param.data.size(),
-                                device=param.data.device,
-                                dtype=param.data.dtype,
-                            )
-                            param.data = param.data + scalar * z
-                            del z
+                    for multi_d_idx in range(directions_this_step):
+                        if self._period_anchor_enabled() and not anchor_step:
+                            seeds = self._active_anchor_direction["seeds"]
+                            weights = self._active_anchor_direction["weights"]
+                        else:
+                            seeds = (int(all_random_seeds[multi_d_idx]),)
+                            weights = (1.0,)
+                        self._apply_seed_mixture_direction(
+                            seeds, weights, float(self.args.zo_eps)
+                        )
                         loss1 = self.zo_forward(model, inputs)
-
-                        torch.manual_seed(random_seed)
-                        scalar = -2 * self.args.zo_eps
-                        for name, param in self.named_parameters_to_optim:
-                            z = torch.normal(
-                                mean=0,
-                                std=1,
-                                size=param.data.size(),
-                                device=param.data.device,
-                                dtype=param.data.dtype,
-                            )
-                            param.data = param.data + scalar * z
-                            del z
+                        self._apply_seed_mixture_direction(
+                            seeds, weights, -2.0 * float(self.args.zo_eps)
+                        )
                         loss2 = self.zo_forward(model, inputs)
-
-                        torch.manual_seed(random_seed)
-                        scalar = self.args.zo_eps
-                        for name, param in self.named_parameters_to_optim:
-                            z = torch.normal(
-                                mean=0,
-                                std=1,
-                                size=param.data.size(),
-                                device=param.data.device,
-                                dtype=param.data.dtype,
-                            )
-                            param.data = param.data + scalar * z
-                            del z
+                        self._apply_seed_mixture_direction(
+                            seeds, weights, float(self.args.zo_eps)
+                        )
 
                         self._assert_per_example_loss(
                             loss1, "positive perturbation", private_batch_size
@@ -7618,13 +7834,15 @@ class OurTrainer(Trainer):
 
                     # Columns are per-example coefficient vectors. The division
                     # by n is part of the DP-AggZO query definition.
-                    stacked_grads = torch.stack(grads, dim=0) / self.args.n
+                    stacked_grads = (
+                        torch.stack(grads, dim=0) / directions_this_step
+                    )
                     if self.args.logging_mode == "diagnostic_non_private":
                         self.current_flos += float(self.floating_point_ops(inputs))
                 else:
                     # An empty Poisson sample is still a mechanism invocation.
                     stacked_grads = torch.empty(
-                        (self.args.n, 0),
+                        (directions_this_step, 0),
                         dtype=torch.float32,
                         device=self.args.device,
                     )
@@ -7766,6 +7984,16 @@ class OurTrainer(Trainer):
                         )
                     period_step_log = {
                         **period_context.as_log_dict(),
+                        "directions_in_private_query": directions_this_step,
+                        "direction_source": (
+                            "DP_AggZO_m_anchor_joint_release"
+                            if anchor_step
+                            else (
+                                "RMS_normalized_previous_DP_AggZO_release"
+                                if self._period_anchor_enabled()
+                                else "public_period_start_Gaussian_seed"
+                            )
+                        ),
                         "C_at_period_start": float(
                             self._active_period_start_c
                         ),
@@ -7783,7 +8011,10 @@ class OurTrainer(Trainer):
                 if self.args.dp_epsilon > 0:
                     if self.dp_mechanism is None or self.privacy_tracker is None:
                         raise RuntimeError("Private runtime was not initialized")
-                    release = self.dp_mechanism.release(stacked_grads)
+                    release = self.dp_mechanism.release(
+                        stacked_grads,
+                        include_signed_auxiliary=not anchor_step,
+                    )
                     if oracle_mse_training_step is not None:
                         oracle_mse_training_step["threshold_used"] = float(
                             release.threshold_used
@@ -7802,6 +8033,11 @@ class OurTrainer(Trainer):
                             )
                     noisy_mean_grad = release.update
                     self.privacy_tracker.step()
+                    anchor_direction_log = None
+                    if anchor_step:
+                        anchor_direction_log = self._install_dp_anchor_direction(
+                            period_context, release.update
+                        )
                     if (
                         release.signed_controller_step is not None
                         and release.signed_controller_step.fallback
@@ -7812,13 +8048,19 @@ class OurTrainer(Trainer):
                             release.signed_controller_step.fallback_reason,
                         )
                     self._oracle_ceta_step_report = (
-                        self._complete_oracle_ceta_source_step(
+                        self._complete_period_anchor_controller_step(
+                            release,
+                            learning_rate_used=learning_rate,
+                        )
+                        if anchor_step
+                        else self._complete_oracle_ceta_source_step(
                             stacked_grads,
                             release,
                             learning_rate_used=learning_rate,
                         )
                     )
                 else:
+                    anchor_direction_log = None
                     if self._oracle_ceta_controller is not None:
                         raise RuntimeError(
                             "oracle C-eta pilot requires the configured Gaussian "
@@ -7836,20 +8078,20 @@ class OurTrainer(Trainer):
                     steps_in_epoch <= args.gradient_accumulation_steps
                     and (step + 1) == steps_in_epoch
                 ):
-                    for j in range(self.args.n):
-                        random_seed = int(all_random_seeds[j])
-                        scalar = learning_rate * noisy_mean_grad[j]
-                        torch.manual_seed(random_seed)
-                        for name, param in self.named_parameters_to_optim:
-                            z = torch.normal(
-                                mean=0,
-                                std=1,
-                                size=param.data.size(),
-                                device=param.data.device,
-                                dtype=param.data.dtype,
+                    if self._period_anchor_enabled() and not anchor_step:
+                        self._apply_seed_mixture_direction(
+                            self._active_anchor_direction["seeds"],
+                            self._active_anchor_direction["weights"],
+                            -float(learning_rate) * float(noisy_mean_grad[0].item()),
+                        )
+                    else:
+                        for j in range(directions_this_step):
+                            self._apply_seed_mixture_direction(
+                                (int(all_random_seeds[j]),),
+                                (1.0,),
+                                -float(learning_rate)
+                                * float(noisy_mean_grad[j].item()),
                             )
-                            param.data = param.data - scalar * z
-                            del z
 
                     # Decoupled weight decay is applied once per optimizer step.
                     if self.args.weight_decay:
@@ -7907,6 +8149,7 @@ class OurTrainer(Trainer):
                         if period_context.is_period_end:
                             self._active_period_start_c = None
                             self._active_period_start_eta = None
+                            self._active_anchor_direction = None
                         period_step_log["period_reset"] = period_reset_log
                         period_step_log["C_for_next_step"] = float(
                             self.dp_mechanism.clip_threshold
@@ -7975,7 +8218,13 @@ class OurTrainer(Trainer):
                         "epoch": float(self.state.epoch),
                         "max_steps": int(self.state.max_steps),
                         "method": self.args.method,
-                        "num_directions": int(self.args.n),
+                        "num_directions": int(directions_this_step),
+                        "configured_scalar_num_directions": int(self.args.n),
+                        "period_anchor_num_directions": (
+                            self._period_anchor_num_directions()
+                            if self._period_anchor_enabled()
+                            else 1
+                        ),
                         "learning_rate": learning_rate,
                         "accountant_steps": (
                             None
@@ -8056,6 +8305,8 @@ class OurTrainer(Trainer):
                         event["blockwise_direction_period"] = dict(
                             period_step_log
                         )
+                    if anchor_direction_log is not None:
+                        event["dp_aggzo_period_anchor"] = anchor_direction_log
                     if release is not None:
                         event.update(
                             {

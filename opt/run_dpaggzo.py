@@ -135,6 +135,11 @@ class OurArguments(TrainingArguments):
     # Blockwise-persistent ZO direction experiment.  One retains the original
     # per-step direction lifecycle exactly.
     zo_direction_period_length: int = 1
+    # Optional DP-AggZO anchor: the first step of each period uses this many
+    # public Gaussian directions, and the same noisy vector release is
+    # coefficient-normalized into the single direction used by later steps.
+    # One disables the anchor and preserves the historical periodic path.
+    zo_period_anchor_num_directions: int = 1
     sampler_seed: Optional[int] = None
     dp_noise_seed: Optional[int] = None
     privacy_rng_mode: str = "system"
@@ -491,6 +496,20 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         raise ValueError(
             "persistent directions require a non-negative --random_direction_seed"
         )
+    if (
+        isinstance(args.zo_period_anchor_num_directions, bool)
+        or not isinstance(args.zo_period_anchor_num_directions, int)
+        or args.zo_period_anchor_num_directions <= 0
+    ):
+        raise ValueError("--zo_period_anchor_num_directions must be positive")
+    if args.zo_period_anchor_num_directions > 1:
+        if args.zo_direction_period_length <= 1 or args.n != 1:
+            raise ValueError(
+                "a DP-AggZO period anchor requires period length > 1 and --n 1 "
+                "for every subsequent scalar Signed/DP-MeZO step"
+            )
+        if not args.dpzero or args.dp_epsilon <= 0:
+            raise ValueError("a DP-AggZO period anchor requires private DP-ZO")
     if args.dp_noise_seed == -1:
         args.dp_noise_seed = None
     if args.dp_noise_seed is not None and args.dp_noise_seed < 0:

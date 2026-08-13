@@ -156,6 +156,19 @@ def test_empty_batch_holds_and_advances_without_fabricating_a_decision() -> None
     assert controller.next_step == 1
 
 
+def test_unavailable_signed_anchor_holds_without_claiming_empty_batch() -> None:
+    controller = _controller("joint")
+    observation = controller.observe_unavailable(
+        0, "period_anchor_has_no_scalar_signed_sketch"
+    )
+    assert observation.empty_batch is False
+    assert observation.fallback is True
+    assert observation.fallback_reason == "period_anchor_has_no_scalar_signed_sketch"
+    assert observation.decision is None
+    assert observation.target_control.clipping_threshold == pytest.approx(10.0)
+    assert controller.next_step == 1
+
+
 def test_checkpoint_resume_reproduces_pending_pair_and_next_decision() -> None:
     first = _controller("joint", c_log_ema_rate=0.5)
     _observe(first, 0)

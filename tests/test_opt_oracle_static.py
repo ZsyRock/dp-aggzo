@@ -66,7 +66,7 @@ def test_oracle_training_selection_is_same_step_before_shadow_and_release() -> N
         "self._run_oracle_mse_every_step_shadow(", selector
     )
     strong_shadow = source.index("self._run_oracle_mse_snapshot(", every_step_shadow)
-    release = source.index("self.dp_mechanism.release(stacked_grads)", strong_shadow)
+    release = source.index("self.dp_mechanism.release(", strong_shadow)
     writer = source.index(
         "self._oracle_every_step_writer_instance().append(", release
     )
@@ -79,7 +79,7 @@ def test_oracle_training_selection_is_same_step_before_shadow_and_release() -> N
 def test_shadow_runs_before_real_release_and_final_archive_precedes_best_load() -> None:
     source = _source(TRAINER_PATH)
     loop_call = source.index("self._run_oracle_mse_snapshot(")
-    real_release = source.index("self.dp_mechanism.release(stacked_grads)", loop_call)
+    real_release = source.index("self.dp_mechanism.release(", loop_call)
     assert loop_call < real_release
 
     method_start = source.index("def _run_oracle_mse_snapshot(")
