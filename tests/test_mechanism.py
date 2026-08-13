@@ -178,6 +178,23 @@ def test_non_private_oracle_override_state_resumes_exactly():
     torch.testing.assert_close(actual.update, expected.update, rtol=0, atol=0)
 
 
+def test_release_postprocessing_threshold_does_not_mark_oracle_override():
+    mechanism = make_mechanism(
+        "slaclip",
+        signed_slaclip=SignedSlaClipConfig(
+            enabled=True,
+            num_bins=4,
+            controller_enabled=False,
+            min_c=1e-6,
+            max_c=1e12,
+        ),
+    )
+    mechanism.set_postprocessed_clip_threshold(0.75)
+    assert mechanism.clip_threshold == pytest.approx(0.75)
+    assert mechanism.non_private_oracle_override_count == 0
+    assert mechanism.last_non_private_oracle_threshold is None
+
+
 def test_non_private_oracle_override_is_bounded_and_baseline_only():
     baseline = make_mechanism(c_min=0.5, c_max=3.0)
     with pytest.raises(ValueError, match="within"):

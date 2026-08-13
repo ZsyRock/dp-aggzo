@@ -392,6 +392,33 @@ class DPAggZOMechanism:
         self._non_private_oracle_override_count += 1
         self._last_non_private_oracle_threshold = value
 
+    def set_postprocessed_clip_threshold(self, threshold: float) -> None:
+        """Install a threshold obtained solely from a previous DP release.
+
+        Adaptive clipping does not require another accountant event when the
+        threshold is a deterministic post-processing of already released
+        coordinates.  This setter deliberately does *not* increment the
+        non-private-oracle counters.  It is restricted to the joint Signed
+        SlaClip mechanism with its built-in MSE controller disabled, because
+        the external release-only C/eta controller owns the threshold state.
+        """
+
+        value = _finite_real("postprocessed clip threshold", threshold)
+        if not self.c_min <= value <= self.c_max:
+            raise ValueError(
+                "postprocessed clip threshold must lie within [c_min, c_max]"
+            )
+        if not (
+            self.method == "slaclip"
+            and self.signed_slaclip.enabled
+            and not self.signed_slaclip.controller_enabled
+        ):
+            raise RuntimeError(
+                "postprocessed threshold installation requires Signed SlaClip "
+                "with its built-in MSE controller disabled"
+            )
+        self._clip_threshold = value
+
     @property
     def non_private_oracle_override_count(self) -> int:
         """Number of NON-PRIVATE threshold installations (resume-persistent)."""

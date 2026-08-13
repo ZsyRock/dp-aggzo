@@ -448,9 +448,12 @@ class OurTrainer(Trainer):
             raise RuntimeError("period C/eta reset requires an oracle controller")
         target_step = int(self.state.global_step)
         discarded, anchor = controller.reset_control_at_step(target_step)
-        self.dp_mechanism.set_non_private_oracle_clip_threshold(
-            float(anchor.clipping_threshold)
+        setter = (
+            self.dp_mechanism.set_postprocessed_clip_threshold
+            if self._oracle_ceta_is_release_only_private()
+            else self.dp_mechanism.set_non_private_oracle_clip_threshold
         )
+        setter(float(anchor.clipping_threshold))
         return {
             "applied": True,
             "semantics": (
@@ -467,9 +470,9 @@ class OurTrainer(Trainer):
         """Return the LR installed for the current mechanism step.
 
         The ordinary path remains the Hugging Face constant/scheduled learning
-        rate.  A NON-PRIVATE C--eta oracle pilot owns an explicit lag-one
-        controller state instead; its pair for ``global_step`` is the only LR
-        allowed to reach the actual parameter update.
+        rate.  A lag-one C--eta controller may instead own the pair for
+        ``global_step``.  Its source is either an owner-only raw oracle or
+        post-processing of the previous joint Signed DP release.
         """
 
         controller = getattr(self, "_oracle_ceta_controller", None)
@@ -573,6 +576,102 @@ class OurTrainer(Trainer):
             )
         else:
             self._oracle_ceta_controller = OracleCetaController(envelope)
+
+    def _oracle_ceta_is_release_only_private(self) -> bool:
+        """Whether online C/eta control is DP-release-only post-processing."""
+
+        return bool(
+            getattr(self.args, "oracle_ceta_enabled", False)
+            and getattr(self.args, "oracle_ceta_live_source", "raw")
+            == "signed_release_projected"
+            and getattr(self.args, "oracle_ceta_visible_only_live", False)
+            and not getattr(self.args, "oracle_ceta_save_raw_scales", False)
+            and getattr(self.args, "oracle_ceta_selection_policy", "")
+            == "factorized_local"
+            and getattr(self.args, "logging_mode", "") == "dp_safe"
+            and getattr(self.args, "privacy_rng_mode", "") == "system"
+            and not getattr(self.args, "signed_slaclip_oracle_debug", False)
+            and not getattr(self.args, "signed_oracle_enabled", False)
+            and not getattr(self.args, "oracle_mse_training_controller", False)
+            and not getattr(self.args, "oracle_mse_every_step_enabled", False)
+        )
+
+    def _signed_release_only_factorized_decision(
+        self,
+        release,
+        *,
+        used_c: float,
+        used_eta: float,
+    ) -> Tuple[Dict[str, Any], FactorizedDecision]:
+        """Select a local action using only the projected joint DP release."""
+
+        if release.signed_cdf is None:
+            raise RuntimeError("release-only C/eta control requires a Signed CDF")
+        if not isinstance(
+            self._oracle_ceta_controller, FactorizedOracleCetaController
+        ):
+            raise RuntimeError("release-only C/eta control requires factorized_local")
+        cdf = release.signed_cdf
+        config = self._oracle_ceta_controller.factorized_config
+        candidates = torch.tensor(
+            [used_c / config.c_factor, used_c],
+            dtype=torch.float64,
+            device=cdf.bin_lower.device,
+        )
+        values = candidates.to(dtype=cdf.bin_lower.dtype)
+        first, second, _ = self._oracle_ceta_piecewise_survival_moments(
+            values,
+            bin_lower=cdf.bin_lower,
+            bin_upper=cdf.bin_upper,
+            signed_survival=cdf.signed_survival_imbalance,
+            absolute_survival=cdf.s_abs,
+        )
+        objectives = objectives_from_fixed_b0_release_moments(
+            first.to(torch.float64),
+            second.to(torch.float64),
+            candidates,
+            expected_batch_size=float(self.dp_mechanism.expected_batch_size),
+            noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+            tolerance=float(self._oracle_ceta_controller.config.denominator_tolerance),
+        )
+        source = "single_actual_noisy_signed_PAVA_plugin_fixed_batch_sensitivity"
+        decision = surrogate_factorized_decision(
+            candidates.detach().cpu(),
+            objectives.aggregate_mean_b0.detach().cpu(),
+            objectives.q_fixed.detach().cpu(),
+            current_c=used_c,
+            current_eta=used_eta,
+            c_factor=config.c_factor,
+            eta_factor=config.eta_factor,
+            valid_mask=objectives.valid_fixed.detach().cpu(),
+            deadband=config.deadband,
+            anchor_tolerance=config.anchor_tolerance,
+            source=source,
+        )
+        payload = {
+            "objective_scope": "conditional_fixed_realized_minibatch",
+            "moment_units": "sum_over_public_expected_batch_size_B0",
+            "moment_source": "projected_coordinates_of_one_joint_DP_release",
+            "Q_formula": "A(C)^2 + (sigma*C/B0)^2",
+            "candidates": candidates.detach().cpu().tolist(),
+            "aggregate_first_moment_A": (
+                objectives.aggregate_mean_b0.detach().cpu().tolist()
+            ),
+            "aggregate_first_moment_square": (
+                objectives.aggregate_mean_square.detach().cpu().tolist()
+            ),
+            "gaussian_noise_variance": (
+                objectives.noise_variance.detach().cpu().tolist()
+            ),
+            "Q_fixed": objectives.q_fixed.detach().cpu().tolist(),
+            "valid": objectives.valid_fixed.detach().cpu().tolist(),
+            "factorized_decision": decision.as_log_dict(),
+            "nonlinear_projection_warning": (
+                "PAVA/plugin square is a sensitivity estimator, not an unbiased "
+                "estimate of A(C)^2"
+            ),
+        }
+        return payload, decision
 
     @staticmethod
     def _oracle_ceta_piecewise_survival_moments(
@@ -1367,35 +1466,50 @@ class OurTrainer(Trainer):
 
         if stacked_grads.shape[1] == 0:
             shadows = None
-            observation = controller.observe(
-                source_step,
-                stacked_grads[0].detach(),
-                expected_batch_size=float(
-                    self.dp_mechanism.expected_batch_size
-                ),
-                sampling_probability=float(self.args.dp_sample_rate),
-                noise_multiplier=float(self.dp_mechanism.noise_multiplier),
-            )
+            if self._oracle_ceta_is_release_only_private() and isinstance(
+                controller, FactorizedOracleCetaController
+            ):
+                observation = controller.observe_empty(source_step)
+            else:
+                observation = controller.observe(
+                    source_step,
+                    stacked_grads[0].detach(),
+                    expected_batch_size=float(
+                        self.dp_mechanism.expected_batch_size
+                    ),
+                    sampling_probability=float(self.args.dp_sample_rate),
+                    noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+                )
             scales = None
         else:
             if stacked_grads.shape[0] != 1:
                 raise RuntimeError("oracle C-eta pilot supports scalar DP-ZO only")
             scales = stacked_grads[0].detach()
-            shadows, signed_live_decision = self._oracle_ceta_signed_shadows(
-                scales,
-                release,
-                used_c=float(used.clipping_threshold),
-                used_eta=float(used.learning_rate),
-            )
             live_source = str(
                 getattr(self.args, "oracle_ceta_live_source", "raw")
             )
             if live_source == "signed_release_projected":
-                if signed_live_decision is None:
-                    raise RuntimeError("projected Signed live decision is missing")
-                signed_payload = shadows["signed_release_projected"][
-                    "factorized_decision"
-                ]
+                if self._oracle_ceta_is_release_only_private():
+                    signed_payload, signed_live_decision = (
+                        self._signed_release_only_factorized_decision(
+                            release,
+                            used_c=float(used.clipping_threshold),
+                            used_eta=float(used.learning_rate),
+                        )
+                    )
+                    shadows = None
+                else:
+                    shadows, signed_live_decision = self._oracle_ceta_signed_shadows(
+                        scales,
+                        release,
+                        used_c=float(used.clipping_threshold),
+                        used_eta=float(used.learning_rate),
+                    )
+                    if signed_live_decision is None:
+                        raise RuntimeError("projected Signed live decision is missing")
+                    signed_payload = shadows["signed_release_projected"][
+                        "factorized_decision"
+                    ]
                 observation = controller.observe_decision(
                     source_step,
                     signed_live_decision,
@@ -1412,6 +1526,12 @@ class OurTrainer(Trainer):
                     ),
                 )
             else:
+                shadows, _ = self._oracle_ceta_signed_shadows(
+                    scales,
+                    release,
+                    used_c=float(used.clipping_threshold),
+                    used_eta=float(used.learning_rate),
+                )
                 observation = controller.observe(
                     source_step,
                     scales,
@@ -1424,9 +1544,12 @@ class OurTrainer(Trainer):
 
         target = observation.target_control
         if str(self.args.oracle_ceta_mode) != "fixed":
-            self.dp_mechanism.set_non_private_oracle_clip_threshold(
-                float(target.clipping_threshold)
+            setter = (
+                self.dp_mechanism.set_postprocessed_clip_threshold
+                if self._oracle_ceta_is_release_only_private()
+                else self.dp_mechanism.set_non_private_oracle_clip_threshold
             )
+            setter(float(target.clipping_threshold))
         if not math.isclose(
             float(self.dp_mechanism.clip_threshold),
             float(target.clipping_threshold),
@@ -1435,10 +1558,13 @@ class OurTrainer(Trainer):
         ):
             raise RuntimeError("oracle C for target step was not installed")
 
+        release_only_private = self._oracle_ceta_is_release_only_private()
         report: Dict[str, Any] = {
             "schema_version": 1,
             "privacy_classification": (
-                "OWNER_ONLY_NON_PRIVATE_RAW_SCALE_ORACLE_INVALIDATES_DP_CLAIM"
+                "DP_RELEASE_ONLY_POSTPROCESSING"
+                if release_only_private
+                else "OWNER_ONLY_NON_PRIVATE_RAW_SCALE_ORACLE_INVALIDATES_DP_CLAIM"
             ),
             "causal_semantics": (
                 "source_step_t_statistics_select_only_target_step_t_plus_1"
@@ -1457,7 +1583,7 @@ class OurTrainer(Trainer):
             "target_step": int(target.step),
             "used_control": used.as_log_dict(),
             "target_control": target.as_log_dict(),
-            "raw_oracle": observation.as_log_dict(),
+            "raw_oracle": None if release_only_private else observation.as_log_dict(),
             "raw_oracle_field_is_live_controller_legacy_alias": (
                 str(getattr(self.args, "oracle_ceta_live_source", "raw"))
                 != "raw"
@@ -1472,6 +1598,7 @@ class OurTrainer(Trainer):
             "raw_scales_saved": bool(
                 self.args.oracle_ceta_save_raw_scales and scales is not None
             ),
+            "uses_unreleased_coefficients_for_decision": not release_only_private,
         }
         if bool(self.args.oracle_ceta_save_raw_scales) and scales is not None:
             report["raw_scales"] = [
@@ -6568,7 +6695,11 @@ class OurTrainer(Trainer):
             "oracle_ceta": {
                 "enabled": bool(self.args.oracle_ceta_enabled),
                 "privacy_classification": (
-                    "OWNER_ONLY_NON_PRIVATE_RAW_SCALE_ORACLE_INVALIDATES_DP_CLAIM"
+                    (
+                        "DP_RELEASE_ONLY_POSTPROCESSING"
+                        if self._oracle_ceta_is_release_only_private()
+                        else "OWNER_ONLY_NON_PRIVATE_RAW_SCALE_ORACLE_INVALIDATES_DP_CLAIM"
+                    )
                     if self.args.oracle_ceta_enabled
                     else "disabled"
                 ),
@@ -6618,16 +6749,23 @@ class OurTrainer(Trainer):
                     )
                     else None
                 ),
-                "signed_shadow_levels": [
-                    "raw_common_visible",
-                    "signed_noiseless_k_bin",
-                    "signed_release_raw_affine",
-                    "signed_release_projected",
-                ],
+                "signed_shadow_levels": (
+                    []
+                    if self._oracle_ceta_is_release_only_private()
+                    else [
+                        "raw_common_visible",
+                        "signed_noiseless_k_bin",
+                        "signed_release_raw_affine",
+                        "signed_release_projected",
+                    ]
+                ),
                 "raw_scales_saved": bool(
                     self.args.oracle_ceta_save_raw_scales
                 ),
-                "online_signed_controller": False,
+                "online_signed_controller": bool(
+                    self._oracle_ceta_is_release_only_private()
+                ),
+                "accountant_updates_per_optimizer_step": 1,
             },
         }
         if self._period_features_active():
@@ -6777,7 +6915,11 @@ class OurTrainer(Trainer):
             "schema_version": 2,
             "method": self.args.method,
             "method_label": (
-                "NON-PRIVATE Oracle-Ceta-controlled SignedSlaClip+DPZero"
+                (
+                    "Release-only adaptive SignedSlaClip+DPZero"
+                    if self._oracle_ceta_is_release_only_private()
+                    else "NON-PRIVATE Oracle-Ceta-controlled SignedSlaClip+DPZero"
+                )
                 if self.args.oracle_ceta_enabled
                 else (
                     "NON-PRIVATE Oracle-MSE-controlled DPZero"
@@ -6817,12 +6959,18 @@ class OurTrainer(Trainer):
             "logging_mode": self.args.logging_mode,
             "model_update_mechanism_accounted": not bool(
                 self.args.oracle_mse_training_controller
-                or self.args.oracle_ceta_enabled
+                or (
+                    self.args.oracle_ceta_enabled
+                    and not self._oracle_ceta_is_release_only_private()
+                )
             ),
             "nominal_accountant_updates_recorded": True,
             "accountant_is_privacy_guarantee": not bool(
                 self.args.oracle_mse_training_controller
-                or self.args.oracle_ceta_enabled
+                or (
+                    self.args.oracle_ceta_enabled
+                    and not self._oracle_ceta_is_release_only_private()
+                )
             ),
             "oracle_ceta_enabled": bool(self.args.oracle_ceta_enabled),
             "oracle_ceta_mode": str(self.args.oracle_ceta_mode),
@@ -6893,7 +7041,10 @@ class OurTrainer(Trainer):
                     "clipping_threshold_and_learning_rate_selected_from_"
                     "unreleased_prior_batch_coefficients"
                 )
-                if self.args.oracle_ceta_enabled
+                if (
+                    self.args.oracle_ceta_enabled
+                    and not self._oracle_ceta_is_release_only_private()
+                )
                 else (
                     "threshold_selected_from_unreleased_current_batch_coefficients"
                     if self.args.oracle_mse_training_controller
@@ -6905,7 +7056,10 @@ class OurTrainer(Trainer):
             ),
             "training_event_artifact_claim_eligible": (
                 not self.args.oracle_mse_training_controller
-                and not self.args.oracle_ceta_enabled
+                and (
+                    not self.args.oracle_ceta_enabled
+                    or self._oracle_ceta_is_release_only_private()
+                )
                 and self.args.privacy_rng_mode == "system"
                 and self.args.logging_mode == "dp_safe"
             ),
@@ -6914,7 +7068,10 @@ class OurTrainer(Trainer):
                 "nominal_only_not_a_privacy_guarantee"
                 if (
                     self.args.oracle_mse_training_controller
-                    or self.args.oracle_ceta_enabled
+                    or (
+                        self.args.oracle_ceta_enabled
+                        and not self._oracle_ceta_is_release_only_private()
+                    )
                 )
                 else "per_arm_training_update_and_slack_releases"
             ),
@@ -6922,7 +7079,10 @@ class OurTrainer(Trainer):
                 "nominal_counter_only_non_private_oracle_controller"
                 if (
                     self.args.oracle_mse_training_controller
-                    or self.args.oracle_ceta_enabled
+                    or (
+                        self.args.oracle_ceta_enabled
+                        and not self._oracle_ceta_is_release_only_private()
+                    )
                 )
                 else "cumulative_per_arm_through_mechanism_step"
             ),
@@ -6932,7 +7092,10 @@ class OurTrainer(Trainer):
                 "ineligible_data_dependent_non_private_oracle_controller"
                 if (
                     self.args.oracle_mse_training_controller
-                    or self.args.oracle_ceta_enabled
+                    or (
+                        self.args.oracle_ceta_enabled
+                        and not self._oracle_ceta_is_release_only_private()
+                    )
                 )
                 else (
                     "eligible_under_stated_rng_and_data_assumptions"
@@ -6978,13 +7141,22 @@ class OurTrainer(Trainer):
                 "The reported accountant/epsilon values are nominal diagnostics "
                 "and provide no DP guarantee for this trajectory."
             )
-        if self.args.oracle_ceta_enabled:
+        if (
+            self.args.oracle_ceta_enabled
+            and not self._oracle_ceta_is_release_only_private()
+        ):
             logger.warning(
                 "NON-PRIVATE ORACLE C/ETA CONTROLLER is enabled: exact "
                 "unreleased coefficients from step t select the clipping "
                 "threshold and learning rate used at step t+1. Accountant and "
                 "epsilon values are nominal diagnostics and provide no DP "
                 "guarantee for this trajectory."
+            )
+        elif self._oracle_ceta_is_release_only_private():
+            logger.info(
+                "Signed C/eta control is release-only DP post-processing: no "
+                "raw/noiseless shadows are computed or retained and the joint "
+                "mechanism accountant is updated exactly once per step."
             )
         if self.args.oracle_mse_every_step_enabled:
             logger.warning(
@@ -7815,13 +7987,19 @@ class OurTrainer(Trainer):
                         "model_update_mechanism_accounted": (
                             release is not None
                             and not self.args.oracle_mse_training_controller
-                            and not self.args.oracle_ceta_enabled
+                            and (
+                                not self.args.oracle_ceta_enabled
+                                or self._oracle_ceta_is_release_only_private()
+                            )
                         ),
                         "nominal_accountant_update_recorded": release is not None,
                         "accountant_is_privacy_guarantee": (
                             release is not None
                             and not self.args.oracle_mse_training_controller
-                            and not self.args.oracle_ceta_enabled
+                            and (
+                                not self.args.oracle_ceta_enabled
+                                or self._oracle_ceta_is_release_only_private()
+                            )
                         ),
                         "oracle_ceta_enabled": bool(
                             self.args.oracle_ceta_enabled
@@ -7864,7 +8042,10 @@ class OurTrainer(Trainer):
                         "training_event_artifact_claim_eligible": (
                             release is not None
                             and not self.args.oracle_mse_training_controller
-                            and not self.args.oracle_ceta_enabled
+                            and (
+                                not self.args.oracle_ceta_enabled
+                                or self._oracle_ceta_is_release_only_private()
+                            )
                             and self.args.privacy_rng_mode == "system"
                             and self.args.logging_mode == "dp_safe"
                         ),
@@ -7894,7 +8075,10 @@ class OurTrainer(Trainer):
                                     "nominal_counter_only_non_private_oracle_controller"
                                     if (
                                         self.args.oracle_mse_training_controller
-                                        or self.args.oracle_ceta_enabled
+                                        or (
+                                            self.args.oracle_ceta_enabled
+                                            and not self._oracle_ceta_is_release_only_private()
+                                        )
                                     )
                                     else "cumulative_per_arm_through_mechanism_step"
                                 ),
@@ -7902,7 +8086,10 @@ class OurTrainer(Trainer):
                                     "nominal_only_not_a_privacy_guarantee"
                                     if (
                                         self.args.oracle_mse_training_controller
-                                        or self.args.oracle_ceta_enabled
+                                        or (
+                                            self.args.oracle_ceta_enabled
+                                            and not self._oracle_ceta_is_release_only_private()
+                                        )
                                     )
                                     else "per_arm_training_update_and_slack_releases"
                                 ),
@@ -7937,9 +8124,12 @@ class OurTrainer(Trainer):
                             raise RuntimeError(
                                 "oracle C-eta report does not match committed step"
                             )
-                        event["oracle_ceta_non_private"] = (
-                            self._oracle_ceta_step_report
+                        report_key = (
+                            "signed_release_ceta"
+                            if self._oracle_ceta_is_release_only_private()
+                            else "oracle_ceta_non_private"
                         )
+                        event[report_key] = self._oracle_ceta_step_report
 
                     if self.args.logging_mode == "diagnostic_non_private":
                         event["diagnostic_schema_version"] = 1

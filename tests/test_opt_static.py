@@ -265,17 +265,14 @@ def test_opt_launcher_separates_methods_and_preserves_outputs() -> None:
     assert '--oracle_ceta_selection_policy "$ORACLE_CETA_SELECTION_POLICY"' in source
 
 
-def test_oracle_ceta_is_never_labelled_as_a_private_artifact() -> None:
+def test_only_release_only_ceta_can_be_labelled_as_a_private_artifact() -> None:
     source = _source(TRAINER_PATH)
 
     assert (
         '"clipping_threshold_and_learning_rate_selected_from_"\n'
         '                    "unreleased_prior_batch_coefficients"'
     ) in source
-    assert source.count(
-        "self.args.oracle_mse_training_controller\n"
-        "                    or self.args.oracle_ceta_enabled"
-    ) >= 3
+    assert source.count("and not self._oracle_ceta_is_release_only_private()") >= 3
     eligibility = source[
         source.index('"training_event_artifact_claim_eligible": (') :
         source.index('"whole_output_artifact_dp_status"', source.index(
@@ -283,6 +280,8 @@ def test_oracle_ceta_is_never_labelled_as_a_private_artifact() -> None:
         ))
     ]
     assert "not self.args.oracle_ceta_enabled" in eligibility
+    assert "or self._oracle_ceta_is_release_only_private()" in eligibility
     assert (
         "NON-PRIVATE ORACLE C/ETA CONTROLLER is enabled"
     ) in source
+    assert "DP_RELEASE_ONLY_POSTPROCESSING" in source

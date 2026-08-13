@@ -191,6 +191,35 @@ def test_actual_projected_signed_release_can_drive_lag_one_control() -> None:
     )
 
 
+def test_release_only_signed_controller_never_builds_raw_or_noiseless_shadows() -> None:
+    trainer = _trainer(mode="joint", live_source="signed_release_projected")
+    trainer.args.oracle_ceta_visible_only_live = True
+    trainer.args.oracle_ceta_save_raw_scales = False
+    trainer.args.logging_mode = "dp_safe"
+    trainer.args.privacy_rng_mode = "system"
+    trainer.args.signed_slaclip_oracle_debug = False
+    trainer.args.signed_oracle_enabled = False
+    trainer.args.oracle_mse_training_controller = False
+    trainer.args.oracle_mse_every_step_enabled = False
+    assert trainer._oracle_ceta_is_release_only_private()
+
+    coefficients = torch.tensor([[3.0, 1.0, -0.5]], dtype=torch.float32)
+    release = trainer.dp_mechanism.release(coefficients)
+    report = trainer._complete_oracle_ceta_source_step(
+        coefficients, release, learning_rate_used=0.1
+    )
+
+    assert report["privacy_classification"] == "DP_RELEASE_ONLY_POSTPROCESSING"
+    assert report["uses_unreleased_coefficients_for_decision"] is False
+    assert report["raw_oracle"] is None
+    assert report["shadows"] is None
+    assert report["raw_scales_saved"] is False
+    assert report["live_controller"]["decision_source"].startswith(
+        "single_actual_noisy_signed"
+    )
+    assert trainer.dp_mechanism.non_private_oracle_override_count == 0
+
+
 def test_factorized_controller_state_round_trips_with_mechanism_artifact() -> None:
     trainer = _trainer(mode="c_only")
     coefficients = torch.tensor([[3.0, 1.0, -0.5]], dtype=torch.float32)

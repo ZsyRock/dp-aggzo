@@ -1012,6 +1012,19 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         raise ValueError(
             "--oracle_ceta_reset_each_period requires --oracle_ceta_enabled"
         )
+    release_only_ceta = bool(
+        args.oracle_ceta_enabled
+        and args.oracle_ceta_live_source == "signed_release_projected"
+        and args.oracle_ceta_visible_only_live
+        and not args.oracle_ceta_save_raw_scales
+        and args.oracle_ceta_selection_policy == "factorized_local"
+        and args.logging_mode == "dp_safe"
+        and args.privacy_rng_mode == "system"
+        and not args.signed_slaclip_oracle_debug
+        and not args.signed_oracle_enabled
+        and not args.oracle_mse_training_controller
+        and not args.oracle_mse_every_step_enabled
+    )
     if args.oracle_ceta_enabled:
         if (
             not args.dpzero
@@ -1024,14 +1037,16 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
                 "oracle C-eta pilot requires private-mechanism scalar DP-ZO "
                 "with positive max_steps"
             )
-        if (
+        if not release_only_ceta and (
             args.logging_mode != "diagnostic_non_private"
             or args.privacy_rng_mode != "reproducible_non_private"
             or args.random_direction_seed < 0
         ):
             raise ValueError(
-                "oracle C-eta pilot requires owner-only diagnostics and "
-                "persisted reproducible research RNG streams"
+                "raw/shadow oracle C-eta pilots require owner-only diagnostics "
+                "and persisted reproducible research RNG streams; a private "
+                "run must use the projected Signed release, visible-only live "
+                "control, no raw scales/debug shadows, system RNG, and dp_safe logging"
             )
         if (
             args.method != "slaclip"
