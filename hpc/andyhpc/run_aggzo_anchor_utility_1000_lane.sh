@@ -32,7 +32,9 @@ for row in rows:
     if row.get("num_directions")!=m or row.get("direction_source")!="DP_AggZO_m_anchor_joint_release": raise SystemExit("anchor query mismatch")
     if row.get("signed_auxiliary_emitted") is not False: raise SystemExit("anchor emitted Signed query")
     anchor=row.get("dp_aggzo_period_anchor") or {}
-    if anchor.get("anchor_num_directions")!=m or anchor.get("additional_private_query") is not False or not math.isclose(anchor.get("direction_weight_l2",0),1,rel_tol=1e-6): raise SystemExit("invalid anchor direction")
+    if anchor.get("anchor_num_directions")!=m or anchor.get("additional_private_query") is not False: raise SystemExit("invalid anchor direction")
+    if not math.isclose(anchor.get("coefficient_unit_weight_l2",0),1,rel_tol=1e-6) or not math.isclose(anchor.get("model_space_rms_after_rescaling",0),1,rel_tol=1e-12): raise SystemExit("invalid model-space RMS anchor")
+    if anchor.get("trainable_dimension",0)<=0 or anchor.get("anchor_rescale_factor",0)<=0: raise SystemExit("invalid anchor normalization metadata")
   else:
     if row.get("num_directions")!=1 or row.get("direction_source")!="RMS_normalized_previous_DP_AggZO_release": raise SystemExit("scalar direction mismatch")
     if arm=="signed":

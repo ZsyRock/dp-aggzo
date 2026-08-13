@@ -18,6 +18,8 @@ rows=[json.loads(x) for x in open(sys.argv[1]) if x.strip()]
 assert len(rows)==2
 assert rows[0]["num_directions"]==16 and rows[0]["signed_auxiliary_emitted"] is False
 assert rows[0]["dp_aggzo_period_anchor"]["additional_accountant_step"] is False
+assert abs(rows[0]["dp_aggzo_period_anchor"]["model_space_rms_after_rescaling"]-1.0) < 1e-12
+assert rows[0]["dp_aggzo_period_anchor"]["trainable_dimension"] > 0
 assert rows[0]["signed_release_ceta"]["signed_statistics_available"] is False
 assert rows[1]["num_directions"]==1 and rows[1]["signed_auxiliary_emitted"] is True
 assert rows[1]["direction_source"]=="RMS_normalized_previous_DP_AggZO_release"

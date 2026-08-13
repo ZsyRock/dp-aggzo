@@ -18,6 +18,7 @@ def test_runner_enforces_anchor_then_scalar_signed_without_oracle():
  assert 'row.get("signed_auxiliary_emitted") is not False' in source
  assert 'row.get("signed_auxiliary_emitted") is not True' in source
  assert "ORACLE_CETA_VISIBLE_ONLY_LIVE=true" in source and "ORACLE_CETA_SAVE_RAW_SCALES=false" in source
+ assert "model_space_rms_after_rescaling" in source
 def test_one_a100_one_allocation_no_arrays_or_nested_submission():
  batch=SBATCH.read_text(); submit=SUBMIT.read_text(); runner=RUNNER.read_text()
  assert "#SBATCH --gres=gpu:a100:1" in batch and "#SBATCH --array" not in batch
@@ -31,3 +32,4 @@ def test_gpu_smoke_supplies_distinct_cuda_metrics_outputs():
  assert source.index("training_runtime_metrics.json") < source.index("validation_runtime_metrics.json")
  assert 'DPAGGZO_SIGNAL_RELAY_MARKER="$OUT/SIGNAL_RELAY_SENT.json"' in source
  assert 'DPAGGZO_TRAINER_PID_FILE="$OUT/trainer.pid"' in source
+ assert '"model_space_rms_after_rescaling"' in source

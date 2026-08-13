@@ -338,6 +338,8 @@ def test_dpaggzo_anchor_release_builds_resumable_release_only_direction() -> Non
     trainer.args.oracle_mse_every_step_enabled = False
     context = trainer._direction_period_for_step(0)
     assert len(context.direction_seeds) == 3
+    anchor_parameter = torch.nn.Parameter(torch.zeros(4096, dtype=torch.float32))
+    trainer.named_parameters_to_optim = [("anchor", anchor_parameter)]
 
     coefficients = torch.tensor(
         [[3.0, 1.0, -0.5], [0.25, -2.0, 1.0], [4.0, 0.0, -1.0]],
@@ -351,7 +353,19 @@ def test_dpaggzo_anchor_release_builds_resumable_release_only_direction() -> Non
         release, learning_rate_used=0.1
     )
     assert direction["additional_private_query"] is False
-    assert direction["direction_weight_l2"] == pytest.approx(1.0)
+    assert direction["coefficient_unit_weight_l2"] == pytest.approx(1.0)
+    assert direction["model_space_rms_after_rescaling"] == pytest.approx(1.0)
+    assert direction["trainable_dimension"] == anchor_parameter.numel()
+    trainer._apply_seed_mixture_direction(
+        trainer._active_anchor_direction["seeds"],
+        trainer._active_anchor_direction["weights"],
+        1.0,
+    )
+    assert anchor_parameter.square().mean().sqrt().item() == pytest.approx(
+        1.0, rel=2e-6
+    )
+    with torch.no_grad():
+        anchor_parameter.zero_()
     assert report["signed_statistics_available"] is False
     assert report["uses_unreleased_coefficients_for_decision"] is False
     assert trainer.dp_mechanism.non_private_oracle_override_count == 0
@@ -361,7 +375,7 @@ def test_dpaggzo_anchor_release_builds_resumable_release_only_direction() -> Non
     trainer.state.global_step = 1
     state = trainer._mechanism_state_for_artifact()
     period = state[trainer._PERIOD_STATE_KEY]
-    assert period["version"] == 2
+    assert period["version"] == 3
     assert len(period["anchor_direction"]["weights"]) == 3
 
     resumed = _trainer(mode="joint", live_source="signed_release_projected")
@@ -375,12 +389,13 @@ def test_dpaggzo_anchor_release_builds_resumable_release_only_direction() -> Non
     resumed.args.signed_oracle_enabled = False
     resumed.args.oracle_mse_training_controller = False
     resumed.args.oracle_mse_every_step_enabled = False
+    resumed.named_parameters_to_optim = [("anchor", anchor_parameter)]
     resumed.state.global_step = 1
     resumed._restore_mechanism_state(state)
     assert resumed._active_anchor_direction == trainer._active_anchor_direction
 
 
-def test_seed_mixture_is_one_rms_direction_and_replays_exactly() -> None:
+def test_seed_mixture_replays_exactly() -> None:
     trainer = _trainer(enabled=False)
     parameter = torch.nn.Parameter(torch.zeros(7, dtype=torch.float32))
     trainer.named_parameters_to_optim = [("p", parameter)]

@@ -408,7 +408,7 @@ class OurTrainer(Trainer):
         if self._period_anchor_enabled() and mid_period and anchor is None:
             raise RuntimeError("mid-period anchor checkpoint lacks its DP direction")
         return {
-            "version": 2 if self._period_anchor_enabled() else 1,
+            "version": 3 if self._period_anchor_enabled() else 1,
             "next_global_step": next_step,
             "period_length_T": context.period_length,
             "period_id": context.period_id,
@@ -416,7 +416,7 @@ class OurTrainer(Trainer):
             "direction_id": context.direction_id,
             "current_direction_seeds": list(context.direction_seeds),
             "direction_state_representation": (
-                "DP_release_coefficient_normalized_public_seed_mixture"
+                "DP_release_model_space_RMS_normalized_public_seed_mixture"
                 if self._period_anchor_enabled()
                 else "public_seeds_regenerate_exact_model_sized_gaussian_z"
             ),
@@ -429,6 +429,13 @@ class OurTrainer(Trainer):
                     "weights": list(anchor["weights"]),
                     "normalization": anchor["normalization"],
                     "source_period_id": int(anchor["source_period_id"]),
+                    "trainable_dimension": int(anchor["trainable_dimension"]),
+                    "model_space_rms_before": float(
+                        anchor["model_space_rms_before"]
+                    ),
+                    "anchor_rescale_factor": float(
+                        anchor["anchor_rescale_factor"]
+                    ),
                 }
             ),
             "C_at_period_start": float(start_c) if mid_period else None,
@@ -441,7 +448,7 @@ class OurTrainer(Trainer):
     def _restore_period_state(self, state: Mapping[str, Any]) -> None:
         """Validate and restore the period-local metadata at resume."""
 
-        expected_version = 2 if self._period_anchor_enabled() else 1
+        expected_version = 3 if self._period_anchor_enabled() else 1
         if not isinstance(state, Mapping) or state.get("version") != expected_version:
             raise RuntimeError("unsupported blockwise direction period state")
         expected = self._direction_period_for_step(int(self.state.global_step))
@@ -477,11 +484,27 @@ class OurTrainer(Trainer):
                     raise RuntimeError("checkpoint DP anchor direction shape mismatch")
                 if not all(math.isfinite(value) for value in weights):
                     raise RuntimeError("checkpoint DP anchor weights are non-finite")
+                trainable_dimension = int(anchor.get("trainable_dimension", 0))
+                model_space_rms_before = float(
+                    anchor.get("model_space_rms_before", float("nan"))
+                )
+                anchor_rescale_factor = float(
+                    anchor.get("anchor_rescale_factor", float("nan"))
+                )
+                if trainable_dimension <= 0:
+                    raise RuntimeError("checkpoint DP anchor dimension is invalid")
+                if not math.isfinite(model_space_rms_before) or model_space_rms_before <= 0:
+                    raise RuntimeError("checkpoint DP anchor RMS is invalid")
+                if not math.isfinite(anchor_rescale_factor) or anchor_rescale_factor <= 0:
+                    raise RuntimeError("checkpoint DP anchor rescale factor is invalid")
                 self._active_anchor_direction = {
                     "seeds": seeds,
                     "weights": weights,
                     "normalization": str(anchor.get("normalization")),
                     "source_period_id": int(anchor.get("source_period_id")),
+                    "trainable_dimension": trainable_dimension,
+                    "model_space_rms_before": model_space_rms_before,
+                    "anchor_rescale_factor": anchor_rescale_factor,
                 }
         else:
             self._active_period_start_c = None
@@ -595,6 +618,67 @@ class OurTrainer(Trainer):
             param.data.add_(direction.to(param.data.dtype), alpha=float(scalar))
             del direction
 
+    def _seed_mixture_model_space_norm(
+        self,
+        seeds: Sequence[int],
+        weights: Sequence[float],
+    ) -> Tuple[float, float, int]:
+        """Return ``(||v||_2, RMS(v), d)`` for ``v=sum_j w_j z_j``.
+
+        The public Gaussian directions are replayed from their seeds without
+        materializing a model-sized persistent vector.  Accumulation and the
+        final parameter-dtype cast match :meth:`_apply_seed_mixture_direction`.
+        This is post-processing of public directions and already-DP weights.
+        """
+
+        if len(seeds) <= 1 or len(seeds) != len(weights):
+            raise ValueError("model-space anchor normalization requires a seed mixture")
+        values = tuple(float(weight) for weight in weights)
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("direction weights must be finite")
+        if not self.named_parameters_to_optim:
+            raise RuntimeError("model-space anchor normalization has no trainable parameters")
+
+        generators: Dict[str, Tuple[torch.Generator, ...]] = {}
+        squared_norm = 0.0
+        dimension = 0
+        for _name, param in self.named_parameters_to_optim:
+            device = param.data.device
+            key = str(device)
+            if key not in generators:
+                streams = []
+                for seed in seeds:
+                    generator = torch.Generator(device=device)
+                    generator.manual_seed(int(seed))
+                    streams.append(generator)
+                generators[key] = tuple(streams)
+            accumulation_dtype = (
+                torch.float32
+                if param.data.dtype in {torch.float16, torch.bfloat16}
+                else param.data.dtype
+            )
+            direction = torch.zeros_like(param.data, dtype=accumulation_dtype)
+            for generator, value in zip(generators[key], values):
+                z = torch.normal(
+                    mean=0,
+                    std=1,
+                    size=param.data.size(),
+                    generator=generator,
+                    device=device,
+                    dtype=param.data.dtype,
+                )
+                direction.add_(z.to(accumulation_dtype), alpha=value)
+                del z
+            applied = direction.to(param.data.dtype)
+            squared_norm += float(applied.to(torch.float64).square().sum().item())
+            dimension += int(applied.numel())
+            del applied, direction
+
+        if dimension <= 0 or not math.isfinite(squared_norm) or squared_norm <= 0.0:
+            raise RuntimeError("model-space anchor direction has an invalid norm")
+        norm = math.sqrt(squared_norm)
+        return norm, norm / math.sqrt(dimension), dimension
+
     def _install_dp_anchor_direction(
         self,
         period_context: DirectionPeriod,
@@ -608,26 +692,59 @@ class OurTrainer(Trainer):
         expected = self._period_anchor_num_directions()
         if values.ndim != 1 or values.numel() != expected:
             raise ValueError("DP anchor release has the wrong number of coordinates")
-        norm = float(torch.linalg.vector_norm(values).item())
-        fallback = not math.isfinite(norm) or norm <= torch.finfo(torch.float64).tiny
+        coefficient_norm = float(torch.linalg.vector_norm(values).item())
+        fallback = (
+            not math.isfinite(coefficient_norm)
+            or coefficient_norm <= torch.finfo(torch.float64).tiny
+        )
         if fallback:
-            weights = torch.zeros_like(values); weights[0] = 1.0
+            coefficient_unit_weights = torch.zeros_like(values)
+            coefficient_unit_weights[0] = 1.0
         else:
-            weights = values / norm
+            coefficient_unit_weights = values / coefficient_norm
+        seeds = tuple(int(seed) for seed in period_context.direction_seeds)
+        model_norm_before, model_rms_before, dimension = (
+            self._seed_mixture_model_space_norm(
+                seeds, tuple(float(value) for value in coefficient_unit_weights.tolist())
+            )
+        )
+        rescale = 1.0 / model_rms_before
+        weights = coefficient_unit_weights * rescale
+        if not math.isfinite(rescale) or rescale <= 0.0:
+            raise RuntimeError("model-space anchor rescale factor is invalid")
+        if not bool(torch.isfinite(weights).all().item()):
+            raise RuntimeError("model-space RMS-normalized anchor weights are invalid")
         self._active_anchor_direction = {
-            "seeds": tuple(int(seed) for seed in period_context.direction_seeds),
+            "seeds": seeds,
             "weights": tuple(float(value) for value in weights.tolist()),
-            "normalization": "released_coefficient_l2_expected_RMS_one",
+            "normalization": "released_DP_surrogate_model_space_RMS_one",
             "source_period_id": int(period_context.period_id),
+            "trainable_dimension": dimension,
+            "model_space_rms_before": model_rms_before,
+            "anchor_rescale_factor": rescale,
         }
         return {
             "enabled": True,
             "anchor_num_directions": expected,
             "source": "same_noisy_DP_AggZO_vector_release_used_for_model_update",
-            "raw_released_coefficient_l2": norm if math.isfinite(norm) else None,
+            "raw_released_coefficient_l2": (
+                coefficient_norm if math.isfinite(coefficient_norm) else None
+            ),
+            "coefficient_unit_weight_l2": float(
+                torch.linalg.vector_norm(coefficient_unit_weights).item()
+            ),
             "direction_weight_l2": float(torch.linalg.vector_norm(weights).item()),
-            "normalization": "weights=a_tilde/||a_tilde||_2",
-            "expected_parameter_coordinate_RMS": 1.0,
+            "normalization": (
+                "v=sum_j(a_tilde_j/||a_tilde||_2)z_j; "
+                "z_anchor=v/RMS_model(v)"
+            ),
+            "trainable_dimension": dimension,
+            "model_space_l2_before": model_norm_before,
+            "model_space_rms_before": model_rms_before,
+            "anchor_rescale_factor": rescale,
+            "model_space_l2_target": math.sqrt(dimension),
+            "model_space_rms_target": 1.0,
+            "model_space_rms_after_rescaling": model_rms_before * rescale,
             "zero_norm_public_fallback": fallback,
             "additional_private_query": False,
             "additional_accountant_step": False,
@@ -6975,7 +7092,7 @@ class OurTrainer(Trainer):
                 "direction_seed_index": "period_id=floor(global_step/T)",
                 "direction_distribution": (
                     "period_start_m_direction_DP_AggZO_then_released_"
-                    "coefficient_normalized_seed_mixture"
+                    "model_space_RMS_normalized_seed_mixture"
                     if self._period_anchor_enabled()
                     else "unchanged_original_DP_ZO_Gaussian"
                 ),
@@ -6991,7 +7108,8 @@ class OurTrainer(Trainer):
                 ),
                 "subsequent_query_num_directions": int(self.args.n),
                 "anchor_direction_postprocessing": (
-                    "weights=a_tilde/||a_tilde||_2; z=sum_j weights_j z_j"
+                    "v=sum_j a_tilde_j*z_j; "
+                    "z_anchor=v/(||v||_2/sqrt(trainable_dimension))"
                     if self._period_anchor_enabled()
                     else None
                 ),

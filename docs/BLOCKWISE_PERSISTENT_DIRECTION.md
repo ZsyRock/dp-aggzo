@@ -23,6 +23,27 @@ the historical `direction_seeds(base_seed, global_step, n)` call. The supported
 study grid is `T in {1, 2, 4, 8, 16}`; the implementation accepts any positive
 integer. Persistent periods require a non-negative public direction seed.
 
+When `--zo_period_anchor_num_directions m` is greater than one, period step
+zero instead executes the ordinary vector DP-AggZO query and model update with
+`m` public Gaussian directions. Let `a_tilde` be that same already-private
+released coefficient vector. The direction retained for steps `1,...,T-1` is
+
+```text
+v_anchor = sum_j a_tilde[j] z_j
+z_anchor = v_anchor / RMS_model(v_anchor),
+RMS_model(v) = ||v||_2 / sqrt(number of trainable parameters).
+```
+
+This is model-space normalization, not merely normalization of `a_tilde`.
+Consequently `z_anchor` has coordinate RMS one, matching the original MeZO
+convention `z ~ N(0,I)` (whose expected coordinate RMS is one and whose
+expected L2 norm is `sqrt(d)`). The implementation streams over parameters
+and regenerates the public directions from seeds, so no model-sized anchor is
+stored. Only public seeds, post-processed DP weights, the rescale factor, and
+normalization metadata enter a checkpoint. The period-start update itself is
+unchanged; constructing and normalizing the persistent direction is only
+post-processing and does not add a private query or accountant step.
+
 ## Controller lifecycle
 
 Set `--oracle_ceta_reset_each_period true` to make every period an independent
@@ -62,9 +83,10 @@ actual post-reset controls. This distinction makes
 `stats_t -> control_(t+1) -> optional reset` unambiguous.
 
 `dp_runtime_state.pt` stores the next global step, period position, public
-direction seeds (the exact representation of `z`), period-start anchor, and
-controller state. A mid-period resume therefore regenerates the same direction
-and continues without mixing the previous or next period's controller state.
+direction seeds, RMS-normalized anchor weights and rescale metadata,
+period-start control anchor, and controller state. A mid-period resume therefore
+regenerates the same direction and continues without mixing the previous or
+next period's controller state.
 
 ## Recommended comparison
 

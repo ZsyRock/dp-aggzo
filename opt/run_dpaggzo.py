@@ -136,8 +136,9 @@ class OurArguments(TrainingArguments):
     # per-step direction lifecycle exactly.
     zo_direction_period_length: int = 1
     # Optional DP-AggZO anchor: the first step of each period uses this many
-    # public Gaussian directions, and the same noisy vector release is
-    # coefficient-normalized into the single direction used by later steps.
+    # public Gaussian directions.  The same noisy vector release is combined
+    # with those directions and model-space RMS-normalized to the original
+    # coordinate-wise standard-Gaussian MeZO scale for later steps.
     # One disables the anchor and preserves the historical periodic path.
     zo_period_anchor_num_directions: int = 1
     sampler_seed: Optional[int] = None
