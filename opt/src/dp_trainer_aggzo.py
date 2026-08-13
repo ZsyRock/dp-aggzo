@@ -7572,7 +7572,16 @@ class OurTrainer(Trainer):
                 learning_rate = self._current_mezo_learning_rate()
                 period_step_log = None
                 if self._period_features_active():
-                    c_before_step = float(self.dp_mechanism.clip_threshold)
+                    # A persistent public direction is also a meaningful
+                    # non-private MeZO ablation.  In that case no Gaussian DP
+                    # mechanism exists, so log the configured C anchor only as
+                    # inert experiment metadata.  The private path is bit-for-
+                    # bit unchanged and continues to read the live mechanism C.
+                    c_before_step = float(
+                        self.dp_mechanism.clip_threshold
+                        if self.dp_mechanism is not None
+                        else self.args.dpzero_clip_threshold
+                    )
                     if period_context.is_period_start:
                         self._active_period_start_c = c_before_step
                         self._active_period_start_eta = float(learning_rate)
@@ -7698,6 +7707,8 @@ class OurTrainer(Trainer):
                         else:
                             c_after_step = float(
                                 self.dp_mechanism.clip_threshold
+                                if self.dp_mechanism is not None
+                                else c_before_step
                             )
                             eta_after_step = float(learning_rate)
                         period_step_log.update(
@@ -7727,6 +7738,8 @@ class OurTrainer(Trainer):
                         period_step_log["period_reset"] = period_reset_log
                         period_step_log["C_for_next_step"] = float(
                             self.dp_mechanism.clip_threshold
+                            if self.dp_mechanism is not None
+                            else c_after_step
                         )
                         period_step_log["eta_for_next_step"] = (
                             float(
