@@ -110,7 +110,7 @@ class FactorizedOracleConfig:
 
 @dataclass(frozen=True)
 class FactorizedOracleObservation:
-    """One raw-scale local decision and the control applied one step later."""
+    """One factorized local decision and the control applied one step later."""
 
     source_step: int
     target_step: int
@@ -122,6 +122,7 @@ class FactorizedOracleObservation:
     sampling_probability: Optional[float]
     noise_multiplier: Optional[float]
     decision: Optional[FactorizedDecision]
+    decision_source: str
     mode: str
     selected_family: str
     selected_choice: Optional[LocalChoice]
@@ -138,11 +139,14 @@ class FactorizedOracleObservation:
             {
                 "schema_version": 1,
                 "privacy_classification": (
-                    "NON_PRIVATE_RAW_SCALE_FACTORIZED_ORACLE_INVALIDATES_DP_CLAIM"
+                    "RELEASE_ONLY_SIGNED_FACTORIZED_LIVE_DECISION"
+                    if self.decision_source.startswith("single_actual_noisy_signed")
+                    else "NON_PRIVATE_RAW_SCALE_FACTORIZED_ORACLE_INVALIDATES_DP_CLAIM"
                 ),
                 "causal_semantics": (
-                    "raw_stats_at_source_step_t_select_only_target_step_t_plus_1"
+                    "source_step_t_decision_selects_only_target_step_t_plus_1"
                 ),
+                "decision_source": self.decision_source,
                 "selection_policy": "factorized_local",
                 "objective_scope": "conditional_fixed_realized_minibatch",
                 "objective_formula": (
@@ -412,6 +416,60 @@ class FactorizedOracleCetaController:
             anchor_tolerance=self.factorized_config.anchor_tolerance,
             source="raw_exact_fixed_realized_batch_sum_over_B0",
         )
+        return self.observe_decision(
+            step,
+            decision,
+            realized_batch_size=int(work.numel()),
+            expected_batch_size=batch0,
+            sampling_probability=probability,
+            noise_multiplier=sigma,
+            moment_curves={
+                "semantics": "raw_exact_fixed_realized_batch_sum_over_B0",
+                "candidates": objectives.candidates,
+                "aggregate_first_moment_A": objectives.aggregate_mean_b0,
+                "aggregate_first_moment_square": objectives.aggregate_mean_square,
+                "gaussian_noise_variance": objectives.noise_variance,
+                "Q_fixed": objectives.q_fixed,
+                "valid": objectives.valid_fixed,
+                "realized_batch_size": int(work.numel()),
+                "expected_batch_size_B0": batch0,
+            },
+            decision_source="raw_exact_fixed_realized_batch_sum_over_B0",
+        )
+
+    def observe_decision(
+        self,
+        step: int,
+        decision: FactorizedDecision,
+        *,
+        realized_batch_size: int,
+        expected_batch_size: float,
+        sampling_probability: float,
+        noise_multiplier: float,
+        moment_curves: Mapping[str, Any],
+        decision_source: str,
+    ) -> FactorizedOracleObservation:
+        """Install a lag-one action from an already reconstructed decision.
+
+        This path lets the actual noisy Signed joint release drive the same
+        stabilization and lifecycle used by the raw oracle.  The caller must
+        supply a decision computed for the controller's current ``(C, eta)``.
+        """
+
+        used = self.control_for_step(step)
+        if not isinstance(decision, FactorizedDecision):
+            raise TypeError("decision must be a FactorizedDecision")
+        if not isinstance(decision_source, str) or not decision_source.strip():
+            raise ValueError("decision_source must be nonempty")
+        if isinstance(realized_batch_size, bool) or realized_batch_size < 0:
+            raise ValueError("realized_batch_size must be non-negative")
+        batch0 = _positive("expected_batch_size", expected_batch_size)
+        probability = _finite("sampling_probability", sampling_probability)
+        if not 0.0 < probability <= 1.0:
+            raise ValueError("sampling_probability must lie in (0, 1]")
+        sigma = _nonnegative("noise_multiplier", noise_multiplier)
+        if not isinstance(moment_curves, Mapping):
+            raise TypeError("moment_curves must be a mapping")
         choice = self._choice(decision)
         update_allowed, hold_reason = self._scheduled_update_for_target(step + 1)
         fallback = not choice.valid
@@ -446,32 +504,22 @@ class FactorizedOracleCetaController:
             scheduled_hold = False
             hold_reason = None
 
-        curves = {
-            "semantics": "raw_exact_fixed_realized_batch_sum_over_B0",
-            "candidates": objectives.candidates,
-            "aggregate_first_moment_A": objectives.aggregate_mean_b0,
-            "aggregate_first_moment_square": objectives.aggregate_mean_square,
-            "gaussian_noise_variance": objectives.noise_variance,
-            "Q_fixed": objectives.q_fixed,
-            "valid": objectives.valid_fixed,
-            "realized_batch_size": int(work.numel()),
-            "expected_batch_size_B0": batch0,
-        }
         observation = FactorizedOracleObservation(
             source_step=step,
             target_step=step + 1,
             used_control=used,
             requested_control=requested,
             target_control=target,
-            realized_batch_size=int(work.numel()),
+            realized_batch_size=int(realized_batch_size),
             expected_batch_size=batch0,
             sampling_probability=probability,
             noise_multiplier=sigma,
             decision=decision,
+            decision_source=decision_source,
             mode=self.config.mode,
             selected_family=("joint" if self.config.mode == "fixed" else self.config.mode),
             selected_choice=choice,
-            moment_curves=curves,
+            moment_curves=moment_curves,
             fallback=fallback,
             fallback_reason=fallback_reason,
             scheduled_hold=scheduled_hold,
@@ -505,6 +553,7 @@ class FactorizedOracleCetaController:
             sampling_probability=sampling_probability,
             noise_multiplier=noise_multiplier,
             decision=None,
+            decision_source=reason,
             mode=self.config.mode,
             selected_family=("joint" if self.config.mode == "fixed" else self.config.mode),
             selected_choice=None,

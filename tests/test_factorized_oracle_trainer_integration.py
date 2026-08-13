@@ -39,7 +39,11 @@ def _mechanism(seed: int = 17) -> DPAggZOMechanism:
     )
 
 
-def _args(enabled: bool = True, mode: str = "joint") -> SimpleNamespace:
+def _args(
+    enabled: bool = True,
+    mode: str = "joint",
+    live_source: str = "raw",
+) -> SimpleNamespace:
     return SimpleNamespace(
         oracle_ceta_enabled=enabled,
         oracle_ceta_mode=mode,
@@ -66,6 +70,7 @@ def _args(enabled: bool = True, mode: str = "joint") -> SimpleNamespace:
         oracle_ceta_warmup_steps=0,
         oracle_ceta_update_frequency=1,
         oracle_ceta_visible_only_live=False,
+        oracle_ceta_live_source=live_source,
         oracle_ceta_save_raw_scales=True,
         oracle_ceta_reset_each_period=False,
         dpzero_clip_threshold=2.0,
@@ -78,9 +83,13 @@ def _args(enabled: bool = True, mode: str = "joint") -> SimpleNamespace:
     )
 
 
-def _trainer(enabled: bool = True, mode: str = "joint") -> OurTrainer:
+def _trainer(
+    enabled: bool = True,
+    mode: str = "joint",
+    live_source: str = "raw",
+) -> OurTrainer:
     trainer = OurTrainer.__new__(OurTrainer)
-    trainer.args = _args(enabled, mode)
+    trainer.args = _args(enabled, mode, live_source)
     trainer.state = SimpleNamespace(global_step=0)
     trainer.dp_mechanism = _mechanism()
     trainer._setup_oracle_ceta_controller()
@@ -159,6 +168,27 @@ def test_real_release_logs_matching_raw_noiseless_and_noisy_local_actions() -> N
     assert "nonlinear_projection_warning" in shadows[
         "signed_release_projected"
     ]["factorized_decision"]
+
+
+def test_actual_projected_signed_release_can_drive_lag_one_control() -> None:
+    trainer = _trainer(mode="joint", live_source="signed_release_projected")
+    coefficients = torch.tensor([[3.0, 1.0, -0.5]], dtype=torch.float32)
+    release = trainer.dp_mechanism.release(coefficients)
+    report = trainer._complete_oracle_ceta_source_step(
+        coefficients, release, learning_rate_used=0.1
+    )
+
+    expected = report["shadows"]["signed_release_projected"][
+        "factorized_decision"
+    ]["factorized_decision"]["families"]["joint"]
+    live = report["live_controller"]
+    assert report["live_source"] == "signed_release_projected"
+    assert live["decision_source"].startswith("single_actual_noisy_signed")
+    assert live["selected_choice"] == expected
+    assert report["target_control"] == live["target_control"]
+    assert report["next_control_installed"]["C"] == pytest.approx(
+        live["target_control"]["C"]
+    )
 
 
 def test_factorized_controller_state_round_trips_with_mechanism_artifact() -> None:

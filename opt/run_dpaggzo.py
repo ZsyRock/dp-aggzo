@@ -315,6 +315,10 @@ class OurArguments(TrainingArguments):
     oracle_ceta_warmup_steps: int = 0
     oracle_ceta_update_frequency: int = 1
     oracle_ceta_visible_only_live: bool = False
+    # Which estimator causally installs the lag-one control.  The signed
+    # option uses only the already released projected Signed coordinates;
+    # raw statistics may still be logged in explicitly non-private audits.
+    oracle_ceta_live_source: str = "raw"
     oracle_ceta_save_raw_scales: bool = False
     # Experimental period boundary: discard the pending lag-one control and
     # reinstall (dpzero_clip_threshold, learning_rate).  This is independent
@@ -934,6 +938,17 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         raise ValueError(
             "--oracle_ceta_selection_policy must be curve_optimum or "
             "factorized_local"
+        )
+    if args.oracle_ceta_live_source not in {"raw", "signed_release_projected"}:
+        raise ValueError(
+            "--oracle_ceta_live_source must be raw or signed_release_projected"
+        )
+    if (
+        args.oracle_ceta_live_source == "signed_release_projected"
+        and args.oracle_ceta_selection_policy != "factorized_local"
+    ):
+        raise ValueError(
+            "release-only Signed live control requires factorized_local selection"
         )
     for name in (
         "oracle_ceta_factorized_c_factor",

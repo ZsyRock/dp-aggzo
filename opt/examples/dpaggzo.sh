@@ -150,6 +150,7 @@ SIGNED_ORACLE_OBSERVATION_SENSITIVITY_MULTIPLIERS=${SIGNED_ORACLE_OBSERVATION_SE
 # arm installs a data-dependent pair for the next step.
 ORACLE_CETA_ENABLED=${ORACLE_CETA_ENABLED:-false}
 ORACLE_CETA_MODE=${ORACLE_CETA_MODE:-fixed}
+ORACLE_CETA_LIVE_SOURCE=${ORACLE_CETA_LIVE_SOURCE:-raw}
 ORACLE_CETA_SELECTION_POLICY=${ORACLE_CETA_SELECTION_POLICY:-curve_optimum}
 ORACLE_CETA_FACTORIZED_C_FACTOR=${ORACLE_CETA_FACTORIZED_C_FACTOR:-1.25}
 ORACLE_CETA_FACTORIZED_ETA_FACTOR=${ORACLE_CETA_FACTORIZED_ETA_FACTOR:-2}
@@ -371,6 +372,7 @@ if [[ "$ORACLE_CETA_ENABLED" == "true" ]]; then
     PRIVACY_ARGS+=(
         --oracle_ceta_enabled
         --oracle_ceta_mode "$ORACLE_CETA_MODE"
+        --oracle_ceta_live_source "$ORACLE_CETA_LIVE_SOURCE"
         --oracle_ceta_selection_policy "$ORACLE_CETA_SELECTION_POLICY"
         --oracle_ceta_factorized_c_factor "$ORACLE_CETA_FACTORIZED_C_FACTOR"
         --oracle_ceta_factorized_eta_factor "$ORACLE_CETA_FACTORIZED_ETA_FACTOR"

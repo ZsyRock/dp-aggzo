@@ -153,3 +153,33 @@ The trainer's redundant dense Signed simulations are disabled in this profile,
 so it receives the minimum valid count of two; the analyzer's 256 Monte Carlo
 releases still estimate the behavior of one release and are never averaged
 into a lower-noise controller input.
+
+## 512-step causal periodic follow-up
+
+The follow-up profile `periodic-signed-512` separates three causal arms for
+each `T` and common-random-number seed:
+
+1. fixed `C0=10`, `eta0=2e-6`;
+2. a non-private raw-moment oracle controller;
+3. a controller driven by one actual noisy, projected Signed release.
+
+The third arm uses `oracle_ceta_live_source=signed_release_projected`. Its live
+choice is computed exclusively from the already generated joint Signed
+release; raw scales remain diagnostic shadows and cannot affect the installed
+next-step `C` or `eta`. The whole artifact is nevertheless labelled
+`OWNER_ONLY_NON_PRIVATE_CAUSAL_AUDIT`, because it deliberately stores those raw
+oracle shadows for scientific comparison.
+
+The experiment scans `T={4,8,16,32,64}` for 512 steps with three seeds. All 45
+lanes execute sequentially in one one-A100 Slurm allocation. At each period
+boundary the direction is resampled and both controller states return to the
+same anchor. Checkpoints are written every 64 steps, retain the most recent two
+committed states, and support resuming the same lane and manifest after a wall
+time interruption.
+
+The primary claim gate is intentionally stronger than an oracle-only result:
+the noisy-Signed arm must improve paired held-out loss AUC on at least two of
+three seeds, be non-worse in terminal F1 on at least two of three seeds, and
+retain adequate valid-decision rate and agreement with the raw oracle. This is
+still a 512-step single-model/single-task pilot, not a final generalization or
+full-training claim.

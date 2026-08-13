@@ -168,7 +168,10 @@ from dp_aggzo.oracle_ceta_controller import (
     poisson_plugin_from_raw_scales,
     select_ceta_policy,
 )
-from dp_aggzo.factorized_local_action import surrogate_factorized_decision
+from dp_aggzo.factorized_local_action import (
+    FactorizedDecision,
+    surrogate_factorized_decision,
+)
 from dp_aggzo.factorized_oracle_controller import (
     FactorizedOracleCetaController,
     FactorizedOracleConfig,
@@ -730,7 +733,7 @@ class OurTrainer(Trainer):
         *,
         used_c: float,
         used_eta: float,
-    ) -> Dict[str, Any]:
+    ) -> Tuple[Dict[str, Any], Optional[FactorizedDecision]]:
         """Compare raw, noiseless-K, and actual noisy-Signed visible policies."""
 
         if release.signed_cdf is None:
@@ -1071,6 +1074,7 @@ class OurTrainer(Trainer):
         # historical comparability; they are not substitutes for this
         # fixed-realized-batch factorized diagnostic.
         factorized_payloads: Dict[str, Dict[str, Any]] = {}
+        factorized_decisions: Dict[str, FactorizedDecision] = {}
         if isinstance(
             self._oracle_ceta_controller, FactorizedOracleCetaController
         ):
@@ -1098,6 +1102,7 @@ class OurTrainer(Trainer):
                     anchor_tolerance=factor_config.anchor_tolerance,
                     source=source,
                 )
+                factorized_decisions[source] = decision
                 return {
                     "objective_scope": "conditional_fixed_realized_minibatch",
                     "moment_units": "sum_over_public_expected_batch_size_B0",
@@ -1268,7 +1273,7 @@ class OurTrainer(Trainer):
                 result["factorized_decision"] = factorized
             return result
 
-        return {
+        payloads = {
             "comparison_grid_semantics": (
                 "positive Signed-SlaClip bin boundaries; all C <= C_t"
             ),
@@ -1322,6 +1327,12 @@ class OurTrainer(Trainer):
             "max_non_private_extended_vector_norm": max_extended_norm,
             "certified_extended_vector_norm_bound": float(used_c),
         }
+        return (
+            payloads,
+            factorized_decisions.get(
+                "single_actual_noisy_signed_PAVA_plugin_fixed_batch_sensitivity"
+            ),
+        )
 
     def _complete_oracle_ceta_source_step(
         self,
@@ -1370,21 +1381,46 @@ class OurTrainer(Trainer):
             if stacked_grads.shape[0] != 1:
                 raise RuntimeError("oracle C-eta pilot supports scalar DP-ZO only")
             scales = stacked_grads[0].detach()
-            shadows = self._oracle_ceta_signed_shadows(
+            shadows, signed_live_decision = self._oracle_ceta_signed_shadows(
                 scales,
                 release,
                 used_c=float(used.clipping_threshold),
                 used_eta=float(used.learning_rate),
             )
-            observation = controller.observe(
-                source_step,
-                scales,
-                expected_batch_size=float(
-                    self.dp_mechanism.expected_batch_size
-                ),
-                sampling_probability=float(self.args.dp_sample_rate),
-                noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+            live_source = str(
+                getattr(self.args, "oracle_ceta_live_source", "raw")
             )
+            if live_source == "signed_release_projected":
+                if signed_live_decision is None:
+                    raise RuntimeError("projected Signed live decision is missing")
+                signed_payload = shadows["signed_release_projected"][
+                    "factorized_decision"
+                ]
+                observation = controller.observe_decision(
+                    source_step,
+                    signed_live_decision,
+                    realized_batch_size=int(scales.numel()),
+                    expected_batch_size=float(
+                        self.dp_mechanism.expected_batch_size
+                    ),
+                    sampling_probability=float(self.args.dp_sample_rate),
+                    noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+                    moment_curves=signed_payload,
+                    decision_source=(
+                        "single_actual_noisy_signed_PAVA_plugin_fixed_batch_"
+                        "sensitivity"
+                    ),
+                )
+            else:
+                observation = controller.observe(
+                    source_step,
+                    scales,
+                    expected_batch_size=float(
+                        self.dp_mechanism.expected_batch_size
+                    ),
+                    sampling_probability=float(self.args.dp_sample_rate),
+                    noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+                )
 
         target = observation.target_control
         if str(self.args.oracle_ceta_mode) != "fixed":
@@ -1414,11 +1450,19 @@ class OurTrainer(Trainer):
                     "curve_optimum",
                 )
             ),
+            "live_source": str(
+                getattr(self.args, "oracle_ceta_live_source", "raw")
+            ),
             "source_step": source_step,
             "target_step": int(target.step),
             "used_control": used.as_log_dict(),
             "target_control": target.as_log_dict(),
             "raw_oracle": observation.as_log_dict(),
+            "raw_oracle_field_is_live_controller_legacy_alias": (
+                str(getattr(self.args, "oracle_ceta_live_source", "raw"))
+                != "raw"
+            ),
+            "live_controller": observation.as_log_dict(),
             "shadows": shadows,
             "next_control_installed": {
                 "step": int(target.step),
