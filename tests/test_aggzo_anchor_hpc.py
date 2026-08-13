@@ -5,6 +5,7 @@ MANIFEST=ROOT/"hpc/andyhpc/aggzo-anchor-utility-1000-manifest.py"
 RUNNER=ROOT/"hpc/andyhpc/run_aggzo_anchor_utility_1000_lane.sh"
 SBATCH=ROOT/"hpc/andyhpc/aggzo-anchor-utility-1000-a100.sbatch"
 SUBMIT=ROOT/"hpc/andyhpc/submit_aggzo_anchor_utility_1000.sh"
+SMOKE=ROOT/"hpc/andyhpc/run_aggzo_anchor_smoke.sh"
 def module():
  spec=importlib.util.spec_from_file_location("anchor_manifest",MANIFEST); value=importlib.util.module_from_spec(spec); spec.loader.exec_module(value); return value
 def test_manifest_has_requested_m16_t8_t16_and_direct_baseline():
@@ -23,3 +24,8 @@ def test_one_a100_one_allocation_no_arrays_or_nested_submission():
  assert "--gres gpu:a100:1" in submit and "lane_count\":15" in submit
  assert batch.count("srun ")==2 and "sbatch" not in runner
  assert "run_aggzo_anchor_smoke.sh" in batch
+def test_gpu_smoke_supplies_distinct_cuda_metrics_outputs():
+ source=SMOKE.read_text()
+ assert 'DPAGGZO_CUDA_METRICS_FILE="$OUT/training_runtime_metrics.json"' in source
+ assert 'DPAGGZO_CUDA_METRICS_FILE="$OUT/validation_runtime_metrics.json"' in source
+ assert source.index("training_runtime_metrics.json") < source.index("validation_runtime_metrics.json")
