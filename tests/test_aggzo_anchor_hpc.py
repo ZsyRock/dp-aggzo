@@ -29,3 +29,5 @@ def test_gpu_smoke_supplies_distinct_cuda_metrics_outputs():
  assert 'DPAGGZO_CUDA_METRICS_FILE="$OUT/training_runtime_metrics.json"' in source
  assert 'DPAGGZO_CUDA_METRICS_FILE="$OUT/validation_runtime_metrics.json"' in source
  assert source.index("training_runtime_metrics.json") < source.index("validation_runtime_metrics.json")
+ assert 'DPAGGZO_SIGNAL_RELAY_MARKER="$OUT/SIGNAL_RELAY_SENT.json"' in source
+ assert 'DPAGGZO_TRAINER_PID_FILE="$OUT/trainer.pid"' in source
