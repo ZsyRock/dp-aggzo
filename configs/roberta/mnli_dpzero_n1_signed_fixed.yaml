@@ -1,0 +1,64 @@
+schema_version: 1
+name: mnli-dpzero-n1-signed-fixed
+description: >-
+  Scalar DPZero baseline versus signed SlaClip with K=40 and fixed C=200.
+  The auxiliary signed CDF is released but no adaptive controller is active.
+backend: roberta
+
+launcher:
+  workdir: roberta
+  wrapper: examples/dpaggzo.sh
+  output_root: outputs/paired/roberta
+
+runtime:
+  cuda_visible_devices: inherit
+  num_gpu: 1
+  python_bin: python
+  run_test: false
+  privacy_rng_mode: system
+  logging_mode: dp_safe
+  diagnostic_hist_bins: 32
+
+experiment:
+  base_algorithm: dpzero
+  task: MNLI
+  model: roberta-large
+  num_k_shot: 512
+
+training:
+  steps: 5000
+  eval_steps: 100
+  batch_size: 64
+  learning_rate: 2.0e-6
+  zero_order_eps: 1.0e-3
+  weight_decay: 0.0
+
+zeroth_order:
+  num_directions: 1
+
+dp:
+  clip_threshold: 200.0
+  epsilon: 2.0
+  delta: 1.0e-5
+  sample_rate: 0.0416
+  expected_batch_size: null
+  adjacency: add_remove
+
+slaclip:
+  num_slack_bins: 40
+  eta: 0.2
+  beta: 0.5
+  c_min: 1.0e-6
+  c_max: 1.0e+12
+
+signed_slaclip:
+  enabled: true
+  num_bins: 40
+  cdf_projection: true
+  controller_enabled: false
+
+seeds:
+  model_and_data: 42
+  random_direction: 100
+  sampler: null
+  dp_noise: null

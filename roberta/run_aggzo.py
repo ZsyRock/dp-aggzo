@@ -1,11 +1,19 @@
 """Finetuning the library models for sequence classification on GLUE."""
 
 import dataclasses
+import json
 import logging
+import math
 import os
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Dict, Optional, Union, List
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 import torch
 import torch.nn.functional as F
 
@@ -25,8 +33,29 @@ from src.processors import processors_mapping, num_labels_mapping, output_modes_
 from filelock import FileLock
 from datetime import datetime
 
+from dp_aggzo.metrics import classification_metrics_from_logits
+from dp_aggzo.signed_slaclip import signed_slaclip_config_from_namespace
+
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+
+def _json_safe(value):
+    """Convert metric artifacts to strict JSON, mapping undefined values to null."""
+
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, np.generic):
+        return _json_safe(value.item())
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Path):
+        return str(value)
+    if hasattr(value, "value"):
+        return _json_safe(value.value)
+    return value
 
 
 @dataclass
@@ -185,7 +214,7 @@ class DynamicDataTrainingArguments(DataTrainingArguments):
 
     demo_filter_rate: float = field(
         default=0.5,
-        metadata={"help": "Only use top-x\% similar instances in demonstrations"}
+        metadata={"help": "Only use top-x% similar instances in demonstrations"}
     )
 
     demo_filter_model: str = field(
@@ -456,7 +485,7 @@ class DynamicTrainingArguments(TrainingArguments):
         metadata={"help": "Tune the head only"}
     )
 
-    # DPZERO args
+    # DPZero / DP-AggZO privacy arguments
     dpzero: bool = field(
         default=False,
         metadata={
@@ -464,7 +493,9 @@ class DynamicTrainingArguments(TrainingArguments):
     )
     dpzero_clip_threshold: float = field(
         default=1.0,
-        metadata={"help": "DPZero clip threshold"}
+        metadata={
+            "help": "Fixed baseline threshold C and SlaClip initial threshold C_0."
+        }
     )
     dp_epsilon: float = field(
         default=6.0,
@@ -478,20 +509,127 @@ class DynamicTrainingArguments(TrainingArguments):
         default=0.9,
         metadata={"help": "DP sampling rate for batch selection"}
     )
+    expected_batch_size: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "Public normalization constant B. Defaults to sample_rate * training-set size."
+        },
+    )
+    accountant: str = field(
+        default="rdp",
+        metadata={"help": "Privacy accountant used to calibrate and report epsilon (currently: rdp)."},
+    )
+    adjacency: str = field(
+        default="add_remove",
+        metadata={"help": "Dataset adjacency relation (currently: add_remove)."},
+    )
     # DP-AggZO args
     n: int = field(
         default=1,
-        metadata={'help': 'number of random z\'s per record.'}
+        metadata={'help': 'Legacy alias for --num_directions.'}
+    )
+    num_directions: Optional[int] = field(
+        default=None,
+        metadata={"help": "Number of public random directions per record."},
     )
     random_direction_seed: int = field(
         default=-1,
-        metadata={"help": "Base seed for random directions and DP noise (Gaussian and Laplace) in DPZero. When set, ensures reproducible but different random values across iterations. When -1, uses truly random seeds."}
+        metadata={"help": "Base seed for public random directions only. -1 uses system entropy."}
     )
-    # Debugging
-    sampler_seed: int = field(
+    sampler_seed: Optional[int] = field(
         default=None,
-        metadata={"help": "Seed for the UniformWithReplacementSampler to ensure reproducible batch sampling across runs. When not set, falls back to data_seed or args.seed."}
+        metadata={
+            "help": "Poisson sampler seed for reproducible_non_private runs only. "
+            "Formal system-mode runs use unpersisted system entropy."
+        }
     )
+    dp_noise_seed: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": "DP-noise seed for reproducible public-data diagnostics only; forbidden in system RNG mode."
+        },
+    )
+    privacy_rng_mode: str = field(
+        default="system",
+        metadata={"help": "DP RNG mode: system or reproducible_non_private."},
+    )
+
+    # The only comparison switch. DPZero/DP-AggZO is selected by n.
+    method: str = field(
+        default="baseline",
+        metadata={"help": "Clipping method: baseline or slaclip."},
+    )
+    num_slack_bins: Optional[int] = field(
+        default=None,
+        metadata={"help": "SlaClip extension dimension. Omit for the paper auto-selection rule."},
+    )
+    slaclip_eta: float = field(
+        default=0.2,
+        metadata={"help": "SlaClip multiplicative threshold-update step size."},
+    )
+    slaclip_beta: float = field(
+        default=0.5,
+        metadata={"help": "Canonical SlaClip controller weight (must be 0.5)."},
+    )
+    slaclip_c_min: float = field(
+        default=1e-6,
+        metadata={"help": "Lower numerical guard for the adaptive threshold."},
+    )
+    slaclip_c_max: float = field(
+        default=1e12,
+        metadata={"help": "Upper numerical guard for the adaptive threshold."},
+    )
+    logging_mode: str = field(
+        default="dp_safe",
+        metadata={
+            "help": "Logging mode: dp_safe or analysis-only diagnostic_non_private."
+        },
+    )
+    diagnostic_hist_bins: int = field(
+        default=32,
+        metadata={
+            "help": "Number of [0,C] bins before the overflow bin in exact diagnostics."
+        },
+    )
+
+    signed_slaclip_enabled: bool = field(default=False)
+    signed_slaclip_num_bins: int = field(default=40)
+    signed_slaclip_cdf_projection: bool = field(default=True)
+    signed_slaclip_controller_enabled: bool = field(default=False)
+    signed_slaclip_update_frequency: int = field(default=1)
+    signed_slaclip_warmup_steps: int = field(default=0)
+    signed_slaclip_tail_mode: str = field(default="normalized")
+    signed_slaclip_m_plus_lower: Optional[float] = field(default=None)
+    signed_slaclip_m_plus_upper: Optional[float] = field(default=None)
+    signed_slaclip_m_minus_lower: Optional[float] = field(default=None)
+    signed_slaclip_m_minus_upper: Optional[float] = field(default=None)
+    signed_slaclip_alpha_plus_lower: Optional[float] = field(default=None)
+    signed_slaclip_alpha_plus_upper: Optional[float] = field(default=None)
+    signed_slaclip_alpha_minus_lower: Optional[float] = field(default=None)
+    signed_slaclip_alpha_minus_upper: Optional[float] = field(default=None)
+    signed_slaclip_tail_probability_plus_lower: Optional[float] = field(default=None)
+    signed_slaclip_tail_probability_plus_upper: Optional[float] = field(default=None)
+    signed_slaclip_tail_probability_minus_lower: Optional[float] = field(default=None)
+    signed_slaclip_tail_probability_minus_upper: Optional[float] = field(default=None)
+    signed_slaclip_conditional_excess_plus_lower: Optional[float] = field(default=None)
+    signed_slaclip_conditional_excess_plus_upper: Optional[float] = field(default=None)
+    signed_slaclip_conditional_excess_minus_lower: Optional[float] = field(default=None)
+    signed_slaclip_conditional_excess_minus_upper: Optional[float] = field(default=None)
+    signed_slaclip_tail_grid_size: int = field(default=5)
+    signed_slaclip_candidate_grid: str = field(default="bin_boundaries")
+    signed_slaclip_dense_grid_size: int = field(default=161)
+    signed_slaclip_selection_policy: str = field(default="minimax_regret")
+    signed_slaclip_epsilon: float = field(default=0.1)
+    signed_slaclip_relative_epsilon: bool = field(default=True)
+    signed_slaclip_tail_prior_weights: Optional[str] = field(default=None)
+    signed_slaclip_ema_rate: float = field(default=0.2)
+    signed_slaclip_min_c: float = field(default=1e-6)
+    signed_slaclip_max_c: float = field(default=1e12)
+    signed_slaclip_max_relative_change: Optional[float] = field(default=0.25)
+    signed_slaclip_expand_if_censored: bool = field(default=False)
+    signed_slaclip_expansion_factor: float = field(default=1.25)
+    signed_slaclip_expansion_patience: int = field(default=2)
+    signed_slaclip_oracle_debug: bool = field(default=False)
 
 @dataclass
 class MyDataCollatorWithPadding:
@@ -525,6 +663,10 @@ class MyDataCollatorWithPadding:
     return_tensors: str = "pt"
 
     def __call__(self, features):
+        if not features:
+            # Poisson sampling can legitimately produce an empty minibatch.
+            # The trainer still executes a pure-noise mechanism step.
+            return {}
         mask_pos = []
         standard_features = []
         if features[0].sfc_input_ids is not None:
@@ -563,6 +705,146 @@ class MyDataCollatorWithPadding:
         return batch
 
 
+def validate_dp_aggzo_args(training_args: DynamicTrainingArguments) -> None:
+    """Fail fast on configurations that would invalidate a paired DP run."""
+
+    if training_args.method not in {"baseline", "slaclip"}:
+        raise ValueError("--method must be exactly one of: baseline, slaclip")
+    if training_args.num_directions is not None:
+        if training_args.n != 1 and training_args.n != training_args.num_directions:
+            raise ValueError("--n and --num_directions disagree")
+        training_args.n = training_args.num_directions
+    training_args.num_directions = training_args.n
+    if training_args.n <= 0:
+        raise ValueError("--n/num_directions must be a positive integer")
+    if not 0 < training_args.dp_sample_rate <= 1:
+        raise ValueError("--dp_sample_rate must be in (0, 1]")
+    if training_args.dp_delta <= 0 or training_args.dp_delta >= 1:
+        raise ValueError("--dp_delta must be in (0, 1)")
+    if training_args.dpzero_clip_threshold <= 0:
+        raise ValueError("--dpzero_clip_threshold must be > 0")
+    if training_args.expected_batch_size is not None and training_args.expected_batch_size <= 0:
+        raise ValueError("--expected_batch_size must be > 0")
+    if training_args.accountant != "rdp":
+        raise ValueError("Only --accountant rdp is currently supported")
+    if training_args.adjacency != "add_remove":
+        raise ValueError("Only --adjacency add_remove is currently supported")
+
+    if training_args.sampler_seed == -1:
+        training_args.sampler_seed = None
+    if training_args.sampler_seed is not None and training_args.sampler_seed < 0:
+        raise ValueError("--sampler_seed must be a non-negative integer when provided")
+    if training_args.random_direction_seed < -1:
+        raise ValueError("--random_direction_seed must be -1 or a non-negative integer")
+    if training_args.dp_noise_seed == -1:
+        training_args.dp_noise_seed = None
+    if training_args.privacy_rng_mode not in {"system", "reproducible_non_private"}:
+        raise ValueError("--privacy_rng_mode must be system or reproducible_non_private")
+    if training_args.privacy_rng_mode == "system" and training_args.dp_noise_seed is not None:
+        raise ValueError("--dp_noise_seed is forbidden with --privacy_rng_mode system")
+    if training_args.privacy_rng_mode == "system" and training_args.sampler_seed is not None:
+        raise ValueError("--sampler_seed is forbidden with --privacy_rng_mode system")
+    if training_args.privacy_rng_mode == "reproducible_non_private" and training_args.dp_noise_seed is None:
+        raise ValueError("reproducible_non_private mode requires --dp_noise_seed")
+    if (
+        training_args.privacy_rng_mode == "reproducible_non_private"
+        and training_args.sampler_seed is None
+    ):
+        raise ValueError("reproducible_non_private mode requires --sampler_seed")
+
+    if training_args.logging_mode not in {"dp_safe", "diagnostic_non_private"}:
+        raise ValueError("--logging_mode must be dp_safe or diagnostic_non_private")
+    if training_args.diagnostic_hist_bins <= 0:
+        raise ValueError("--diagnostic_hist_bins must be positive")
+    if training_args.method == "slaclip":
+        if not training_args.dpzero or training_args.dp_epsilon <= 0:
+            raise ValueError("SlaClip requires a private DPZero/DP-AggZO run")
+        if training_args.num_slack_bins is not None and training_args.num_slack_bins <= 0:
+            raise ValueError("--num_slack_bins must be positive")
+        if training_args.slaclip_eta <= 0:
+            raise ValueError("--slaclip_eta must be > 0")
+        if not math.isclose(training_args.slaclip_beta, 0.5, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError("--slaclip_beta must be 0.5 for canonical SlaClip")
+        if not (
+            0
+            < training_args.slaclip_c_min
+            <= training_args.dpzero_clip_threshold
+            <= training_args.slaclip_c_max
+        ):
+            raise ValueError(
+                "SlaClip bounds must satisfy 0 < c_min <= initial threshold <= c_max"
+            )
+
+    signed_config = signed_slaclip_config_from_namespace(training_args)
+    if signed_config.enabled:
+        if training_args.method != "slaclip":
+            raise ValueError("signed SlaClip requires --method slaclip")
+        if training_args.n != 1:
+            raise ValueError("signed SlaClip currently requires --num_directions 1")
+        if (
+            training_args.num_slack_bins is not None
+            and training_args.num_slack_bins != signed_config.num_bins
+        ):
+            raise ValueError(
+                "--num_slack_bins and --signed_slaclip_num_bins must agree"
+            )
+        if not (
+            training_args.slaclip_c_min
+            <= signed_config.min_c
+            <= training_args.dpzero_clip_threshold
+            <= signed_config.max_c
+            <= training_args.slaclip_c_max
+        ):
+            raise ValueError(
+                "signed threshold bounds must lie within SlaClip bounds and contain C_0"
+            )
+    if (
+        training_args.method == "slaclip"
+        and training_args.signed_slaclip_controller_enabled
+        and not training_args.signed_slaclip_enabled
+    ):
+        raise ValueError("signed controller requires --signed_slaclip_enabled")
+    if (
+        training_args.method == "slaclip"
+        and training_args.signed_slaclip_oracle_debug
+        and not training_args.signed_slaclip_enabled
+    ):
+        raise ValueError("signed oracle debug requires --signed_slaclip_enabled")
+    if signed_config.oracle_debug:
+        if training_args.logging_mode != "diagnostic_non_private":
+            raise ValueError(
+                "signed oracle debug requires --logging_mode diagnostic_non_private"
+            )
+        if training_args.privacy_rng_mode != "reproducible_non_private":
+            raise ValueError(
+                "signed oracle debug requires reproducible_non_private RNG mode"
+            )
+
+    if training_args.dpzero and training_args.dp_epsilon <= 0 and training_args.method != "baseline":
+        raise ValueError("Non-private runs only support --method baseline")
+    if training_args.zero_order_optim and training_args.dp_epsilon > 0 and not training_args.dpzero:
+        raise ValueError("Private zero-order training requires --dpzero")
+    if training_args.dpzero and not training_args.zero_order_optim:
+        raise ValueError("--dpzero requires --zero_order_optim")
+    if training_args.dpzero and training_args.gradient_accumulation_steps != 1:
+        raise ValueError("DP-AggZO currently requires gradient_accumulation_steps=1")
+    if training_args.dpzero and training_args.dp_epsilon > 0:
+        if training_args.trainer != "standard":
+            raise ValueError("Private DP-AggZO runs require --trainer standard")
+        if training_args.from_linearhead:
+            raise ValueError(
+                "--from_linearhead performs unaccounted private pretraining and is "
+                "forbidden in private DP-AggZO runs"
+            )
+    if training_args.dpzero and training_args.world_size != 1:
+        raise ValueError("The audited DP-AggZO path currently supports one process only")
+    if training_args.dpzero and training_args.n_gpu > 1:
+        raise ValueError("The audited DP-AggZO path currently supports at most one GPU")
+    if training_args.zero_order_optim and str(training_args.lr_scheduler_type) != "SchedulerType.CONSTANT":
+        if str(training_args.lr_scheduler_type).lower() != "constant":
+            raise ValueError("The custom DP-AggZO update currently supports only a constant LR schedule")
+
+
 def main():
     parser = HfArgumentParser((ModelArguments, DynamicDataTrainingArguments, DynamicTrainingArguments))
     if len(sys.argv) == 2 and sys.argv[1].endswith(".json"):
@@ -571,6 +853,25 @@ def main():
         model_args, data_args, training_args = parser.parse_json_file(json_file=os.path.abspath(sys.argv[1]))
     else:
         model_args, data_args, training_args = parser.parse_args_into_dataclasses()
+
+    validate_dp_aggzo_args(training_args)
+    if training_args.dpzero and training_args.dp_epsilon > 0:
+        if model_args.few_shot_type != "prompt":
+            raise ValueError(
+                "Private DP-AggZO currently requires --few_shot_type prompt. "
+                "Demo prompts can make one sampled item depend on several private "
+                "records, and the finetune model path does not expose per-example loss."
+            )
+    if (
+        training_args.dpzero
+        and training_args.dp_epsilon > 0
+        and training_args.logging_mode == "dp_safe"
+        and data_args.debug_mode
+    ):
+        raise ValueError(
+            "--debug_mode can print private query and demonstration text and is "
+            "forbidden for private runs with --logging_mode dp_safe"
+        )
 
     if training_args.sweep:
         now = datetime.now()
@@ -787,14 +1088,15 @@ def main():
                 param.requires_grad_(False)
 
     # Build metric
-    def build_compute_metrics_fn(task_name: str) -> Callable[[EvalPrediction], Dict]:
+    def build_compute_metrics_fn(
+        task_name: str, num_sample: int
+    ) -> Callable[[EvalPrediction], Dict]:
         def compute_metrics_fn(p: EvalPrediction):
             # Note: the eval dataloader is sequential, so the examples are in order.
             # We average the logits over each sample for using demonstrations.
             predictions = p.predictions
             num_logits = predictions.shape[-1]
 
-            num_sample = test_dataset.num_sample if eval_dataset is None else eval_dataset.num_sample
             logits = predictions.reshape([num_sample, -1, num_logits])
             logits = logits.mean(axis=0)
 
@@ -805,12 +1107,14 @@ def main():
 
             # Just for sanity, assert label ids are the same.
             label_ids = p.label_ids.reshape([num_sample, -1])
-            label_ids_avg = label_ids.mean(axis=0)
-            label_ids_avg = label_ids_avg.astype(p.label_ids.dtype)
-            assert (label_ids_avg - label_ids[0]).mean() < 1e-2
+            if not np.all(label_ids == label_ids[0]):
+                raise RuntimeError("repeated demonstration labels are inconsistent")
             label_ids = label_ids[0]
 
-            return compute_metrics_mapping[task_name](task_name, preds, label_ids)
+            metrics = compute_metrics_mapping[task_name](task_name, preds, label_ids)
+            if output_modes_mapping[task_name] == "classification":
+                metrics.update(classification_metrics_from_logits(logits, label_ids))
+            return metrics
 
         return compute_metrics_fn
 
@@ -826,7 +1130,11 @@ def main():
         args=training_args,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
-        compute_metrics=build_compute_metrics_fn(data_args.task_name),
+        compute_metrics=(
+            build_compute_metrics_fn(data_args.task_name, eval_dataset.num_sample)
+            if eval_dataset is not None
+            else None
+        ),
         data_collator=MyDataCollatorWithPadding(tokenizer),
         task_name=data_args.task_name,
         **trainer_kwargs
@@ -876,10 +1184,9 @@ def main():
                 trainer.model.load_state_dict(trainer.best_model_ckpt)
 
     # Evaluation
-    final_result = {
-        'time': str(datetime.today()),
-        'output_dir': training_args.output_dir
-    }
+    final_result = {'output_dir': training_args.output_dir}
+    if training_args.logging_mode == "diagnostic_non_private":
+        final_result["time"] = str(datetime.today())
 
     eval_results = {}
     if training_args.do_eval:
@@ -888,7 +1195,9 @@ def main():
         eval_datasets = [eval_dataset]
 
         for eval_dataset in eval_datasets:
-            trainer.compute_metrics = build_compute_metrics_fn(eval_dataset.args.task_name)
+            trainer.compute_metrics = build_compute_metrics_fn(
+                eval_dataset.args.task_name, eval_dataset.num_sample
+            )
             output = trainer.evaluate(eval_dataset=eval_dataset)
             eval_result = output.metrics
 
@@ -916,7 +1225,9 @@ def main():
         #     )
 
         for test_dataset in test_datasets:
-            trainer.compute_metrics = build_compute_metrics_fn(test_dataset.args.task_name)
+            trainer.compute_metrics = build_compute_metrics_fn(
+                test_dataset.args.task_name, test_dataset.num_sample
+            )
             output = trainer.evaluate(eval_dataset=test_dataset)
             test_result = output.metrics
 
@@ -941,7 +1252,73 @@ def main():
 
 
     if trainer.is_world_process_zero():
-        with FileLock('log.lock'):
+        os.makedirs(training_args.output_dir, exist_ok=True)
+        final_result.update(
+            {
+                "method": training_args.method,
+                "method_variant": (
+                    "signed_slaclip"
+                    if training_args.method == "slaclip"
+                    and training_args.signed_slaclip_enabled
+                    else training_args.method
+                ),
+                "baseline": "dpzero" if training_args.n == 1 else "dpaggzo",
+                "num_directions": training_args.n,
+                "signed_slaclip": signed_slaclip_config_from_namespace(
+                    training_args
+                ).state_dict(),
+                "pair_id": os.environ.get("DPAGGZO_PAIR_ID"),
+                "pair_config_hash": os.environ.get("DPAGGZO_CONFIG_HASH"),
+                "run_id": os.environ.get("DPAGGZO_RUN_ID"),
+            }
+        )
+        model_update_accounted = bool(
+            training_args.dpzero and training_args.dp_epsilon > 0
+        )
+        privacy_tracker = getattr(trainer, "privacy_tracker", None)
+        final_result["privacy"] = {
+            "model_update_mechanism_accounted": model_update_accounted,
+            "accountant_scope": "per_arm_training_update_and_slack_releases",
+            "epsilon_semantics": "cumulative_per_arm_at_final_mechanism_step",
+            "accountant_steps": (
+                None if privacy_tracker is None else int(privacy_tracker.steps)
+            ),
+            "cumulative_epsilon": (
+                None
+                if privacy_tracker is None
+                else float(privacy_tracker.epsilon())
+            ),
+            "delta": (
+                float(training_args.dp_delta) if model_update_accounted else None
+            ),
+            "contains_non_private_data": (
+                training_args.logging_mode == "diagnostic_non_private"
+            ),
+            "training_event_artifact_claim_eligible": (
+                model_update_accounted
+                and training_args.privacy_rng_mode == "system"
+                and training_args.logging_mode == "dp_safe"
+            ),
+            "whole_output_artifact_dp_status": "not_established",
+            "metrics_dp_status": (
+                "postprocessing_only_if_evaluation_data_is_public"
+            ),
+            "evaluation_data_assumption": "public_required_not_verified",
+            "joint_pair_release_requires_composition": True,
+        }
+        with open(os.path.join(training_args.output_dir, "final_metrics.json"), "w") as f:
+            json.dump(
+                _json_safe(final_result),
+                f,
+                indent=2,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        # Keep the coordination file beside the selected result log. A fixed
+        # lock in the source tree dirties an otherwise clean checkout after the
+        # first arm and changes the immutable pair provenance seen by a later
+        # ``--only`` arm.
+        with FileLock(training_args.log_file + ".lock"):
             with open(training_args.log_file, 'a') as f:
                 final_result.update(vars(model_args))
                 final_result.update(vars(training_args))

@@ -1,0 +1,61 @@
+schema_version: 1
+name: mnli-dpaggzo-n64-analysis
+description: >-
+  Analysis-only MNLI DP-AggZO pair. The model-update mechanism and accountant
+  remain enabled, while exact private directional-coefficient diagnostics make
+  the complete output artifact ineligible for a DP release claim.
+backend: roberta
+
+launcher:
+  workdir: roberta
+  wrapper: examples/dpaggzo.sh
+  output_root: outputs/analysis/roberta
+
+runtime:
+  cuda_visible_devices: inherit
+  num_gpu: 1
+  python_bin: python
+  run_test: false
+  privacy_rng_mode: system
+  logging_mode: diagnostic_non_private
+  diagnostic_hist_bins: 32
+
+experiment:
+  base_algorithm: dpaggzo
+  task: MNLI
+  model: roberta-large
+  num_k_shot: 512
+
+training:
+  steps: 1000
+  eval_steps: 100
+  batch_size: 64
+  learning_rate: 8.0e-5
+  zero_order_eps: 1.0e-3
+  weight_decay: 0.0
+
+zeroth_order:
+  num_directions: 64
+
+dp:
+  # Baseline keeps this threshold fixed; SlaClip uses the same value as C_0.
+  clip_threshold: 5.0
+  epsilon: 2.0
+  delta: 1.0e-5
+  sample_rate: 0.0416
+  expected_batch_size: null
+  adjacency: add_remove
+
+slaclip:
+  num_slack_bins: null
+  eta: 0.2
+  beta: 0.5
+  # These bounds constrain SlaClip's dynamically updated threshold.
+  c_min: 1.0e-6
+  c_max: 1.0e+12
+
+seeds:
+  model_and_data: 42
+  random_direction: 100
+  sampler: null
+  dp_noise: null

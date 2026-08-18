@@ -2,7 +2,7 @@ from .templates import *
 from .utils import temp_seed
 import json
 import os
-from datasets import load_dataset
+from datasets import load_dataset, load_from_disk
 from dataclasses import dataclass
 from typing import List, Union
 import string
@@ -362,7 +362,12 @@ class SQuADDataset(Dataset):
         self.load_dataset()
         
     def load_dataset(self):
-        dataset = load_dataset("squad")
+        local_dataset = os.environ.get("DPAGGZO_SQUAD_DATASET")
+        dataset = (
+            load_from_disk(local_dataset)
+            if local_dataset
+            else load_dataset("squad")
+        )
         train_examples = dataset["train"]
         valid_examples = dataset["validation"]
 

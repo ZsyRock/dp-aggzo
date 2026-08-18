@@ -1,8 +1,14 @@
-# HF_ENDPOINT=https://hf-mirror.com CUDA_VISIBLE_DEVICES=0 MODEL=facebook/opt-1.3b TASK=SST2 MODE=ft LR=5e-6 EPS=1e-3 DP_SAMPLE_RATE=0.064 DP_EPS=2.0 STEPS=1000 N=64 DP_CLIP=25 bash examples/dpaggzo.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+cd "$SCRIPT_DIR/.."
 
 MODEL=${MODEL:-facebook/opt-1.3b}
-MODEL_NAME=(${MODEL//\// })
-MODEL_NAME="${MODEL_NAME[-1]}"
+MODEL_NAME=${MODEL##*/}
+PYTHON_BIN=${PYTHON_BIN:-python}
+TASK=${TASK:-SST2}
+MODE=${MODE:-ft}
 
 LR=${LR:-1e-5}
 EPS=${EPS:-1e-3}
@@ -12,90 +18,446 @@ DEV=${DEV:-500}
 EVAL=${EVAL:-1000}
 STEPS=${STEPS:-20000}
 EVAL_STEPS=${EVAL_STEPS:-4000}
-DP_EPS=${DP_EPS:-6.0}
-DP_CLIP=${DP_CLIP:-10.0}
+LOAD_BEST_MODEL_AT_END=${LOAD_BEST_MODEL_AT_END:-true}
 
-# poisson sample rate
-DP_SAMPLE_RATE=${DP_SAMPLE_RATE:-0.008}
-# number of directions
-N=${N:-10}
-
-MODE=${MODE:-ft}
-EXTRA_ARGS=""
-if [ "$MODE" == "prefix" ]; then
-    EXTRA_ARGS="--prefix_tuning --num_prefix 5 --no_reparam --prefix_init_by_real_act"
-elif [ "$MODE" == "lora" ]; then
-    EXTRA_ARGS="--lora"
-fi
-TAG=dpzero-$MODE-$STEPS-$DP_SAMPLE_RATE-$LR-$EPS-$SEED-$DP_EPS-$DP_CLIP
-
-TASK_ARGS=""
-case $TASK in
-    # For Copa, ReCoRD, SQuAD, DROP, we set --train_as_classification False; for others, set this flag to True
-    CB) # It has <1000 training examples. Only use 100 for dev
-        DEV=100
-        ;;
-    Copa) # It has <1000 training examples. Only use 100 for dev
-        DEV=100
-        TASK_ARGS="--train_as_classification False"
-        ;;
-    ReCoRD) 
-        TASK_ARGS="--train_as_classification False"
-        ;;
-    DROP) 
-        TASK_ARGS="--train_as_classification False"
-        ;;
-    SQuAD)
-        TASK_ARGS="--train_as_classification False"
+case "${LOAD_BEST_MODEL_AT_END,,}" in
+    true|1|yes|on) BEST_MODEL_ARGS=(--load_best_model_at_end) ;;
+    false|0|no|off) BEST_MODEL_ARGS=() ;;
+    *)
+        echo "LOAD_BEST_MODEL_AT_END must be a boolean, got: $LOAD_BEST_MODEL_AT_END" >&2
+        exit 2
         ;;
 esac
 
-echo $TAG
-echo $TASK
-echo "Poisson sample rate: $DP_SAMPLE_RATE"
-echo "Expected BS $(echo "$DP_SAMPLE_RATE * 1000" | bc)" 
-echo "LR: $LR"
-echo "EPS: $EPS"
-echo "SEED: $SEED"
-echo "TRAIN/EVAL STEPS: $STEPS/$EVAL_STEPS"
-echo "MODE: $MODE"
-echo "DP_EPS: $DP_EPS"
-echo "DP_CLIP: $DP_CLIP"
-echo "number of directions: $N"
-# echo "Extra args: $EXTRA_ARGS $TASK_ARGS"
+DP_EPS=${DP_EPS:-6.0}
+DP_DELTA=${DP_DELTA:-1e-5}
+DP_CLIP=${DP_CLIP:-10.0}
+DP_SAMPLE_RATE=${DP_SAMPLE_RATE:-0.008}
+EXPECTED_BATCH_SIZE=${EXPECTED_BATCH_SIZE:-}
+DP_ACCOUNTING_HORIZON_STEPS=${DP_ACCOUNTING_HORIZON_STEPS:-}
+ACCOUNTANT=${ACCOUNTANT:-rdp}
+ADJACENCY=${ADJACENCY:-add_remove}
+N=${N:-10}
 
-python run_dpaggzo.py \
-    --model_name $MODEL \
-    --task_name $TASK \
-    --output_dir result/$TASK-${MODEL_NAME}-$TAG --tag $TAG --train_set_seed $SEED --num_train $TRAIN --num_dev $DEV --num_eval $EVAL --logging_steps 10 \
-    --max_steps $STEPS \
-    --trainer zo --load_float16 \
-    --learning_rate $LR --zo_eps $EPS --lr_scheduler_type "constant" \
-    --load_best_model_at_end --evaluation_strategy steps --save_strategy steps --save_total_limit 1 \
-    --eval_steps $EVAL_STEPS --save_steps $EVAL_STEPS \
+METHOD=${METHOD:-baseline}
+NUM_SLACK_BINS=${NUM_SLACK_BINS:-}
+SLACLIP_ETA=${SLACLIP_ETA:-0.2}
+SLACLIP_BETA=${SLACLIP_BETA:-0.5}
+SLACLIP_C_MIN=${SLACLIP_C_MIN:-1e-6}
+SLACLIP_C_MAX=${SLACLIP_C_MAX:-1e12}
+
+SIGNED_SLACLIP_ENABLED=${SIGNED_SLACLIP_ENABLED:-false}
+VECTOR_SIGNED_SLACLIP_ENABLED=${VECTOR_SIGNED_SLACLIP_ENABLED:-false}
+VECTOR_SIGNED_SLACLIP_ORACLE_DEBUG=${VECTOR_SIGNED_SLACLIP_ORACLE_DEBUG:-false}
+VECTOR_SIGNED_SLACLIP_ORACLE_LOSS_REPEATS=${VECTOR_SIGNED_SLACLIP_ORACLE_LOSS_REPEATS:-8}
+VECTOR_SIGNED_SLACLIP_ORACLE_SEED=${VECTOR_SIGNED_SLACLIP_ORACLE_SEED:-20260818}
+SIGNED_SLACLIP_NUM_BINS=${SIGNED_SLACLIP_NUM_BINS:-40}
+SIGNED_SLACLIP_CDF_PROJECTION=${SIGNED_SLACLIP_CDF_PROJECTION:-true}
+SIGNED_SLACLIP_CONTROLLER_ENABLED=${SIGNED_SLACLIP_CONTROLLER_ENABLED:-false}
+SIGNED_SLACLIP_UPDATE_FREQUENCY=${SIGNED_SLACLIP_UPDATE_FREQUENCY:-1}
+SIGNED_SLACLIP_WARMUP_STEPS=${SIGNED_SLACLIP_WARMUP_STEPS:-0}
+SIGNED_SLACLIP_TAIL_MODE=${SIGNED_SLACLIP_TAIL_MODE:-normalized}
+SIGNED_SLACLIP_M_PLUS_LOWER=${SIGNED_SLACLIP_M_PLUS_LOWER:-}
+SIGNED_SLACLIP_M_PLUS_UPPER=${SIGNED_SLACLIP_M_PLUS_UPPER:-}
+SIGNED_SLACLIP_M_MINUS_LOWER=${SIGNED_SLACLIP_M_MINUS_LOWER:-}
+SIGNED_SLACLIP_M_MINUS_UPPER=${SIGNED_SLACLIP_M_MINUS_UPPER:-}
+SIGNED_SLACLIP_ALPHA_PLUS_LOWER=${SIGNED_SLACLIP_ALPHA_PLUS_LOWER:-}
+SIGNED_SLACLIP_ALPHA_PLUS_UPPER=${SIGNED_SLACLIP_ALPHA_PLUS_UPPER:-}
+SIGNED_SLACLIP_ALPHA_MINUS_LOWER=${SIGNED_SLACLIP_ALPHA_MINUS_LOWER:-}
+SIGNED_SLACLIP_ALPHA_MINUS_UPPER=${SIGNED_SLACLIP_ALPHA_MINUS_UPPER:-}
+SIGNED_SLACLIP_TAIL_PROBABILITY_PLUS_LOWER=${SIGNED_SLACLIP_TAIL_PROBABILITY_PLUS_LOWER:-}
+SIGNED_SLACLIP_TAIL_PROBABILITY_PLUS_UPPER=${SIGNED_SLACLIP_TAIL_PROBABILITY_PLUS_UPPER:-}
+SIGNED_SLACLIP_TAIL_PROBABILITY_MINUS_LOWER=${SIGNED_SLACLIP_TAIL_PROBABILITY_MINUS_LOWER:-}
+SIGNED_SLACLIP_TAIL_PROBABILITY_MINUS_UPPER=${SIGNED_SLACLIP_TAIL_PROBABILITY_MINUS_UPPER:-}
+SIGNED_SLACLIP_CONDITIONAL_EXCESS_PLUS_LOWER=${SIGNED_SLACLIP_CONDITIONAL_EXCESS_PLUS_LOWER:-}
+SIGNED_SLACLIP_CONDITIONAL_EXCESS_PLUS_UPPER=${SIGNED_SLACLIP_CONDITIONAL_EXCESS_PLUS_UPPER:-}
+SIGNED_SLACLIP_CONDITIONAL_EXCESS_MINUS_LOWER=${SIGNED_SLACLIP_CONDITIONAL_EXCESS_MINUS_LOWER:-}
+SIGNED_SLACLIP_CONDITIONAL_EXCESS_MINUS_UPPER=${SIGNED_SLACLIP_CONDITIONAL_EXCESS_MINUS_UPPER:-}
+SIGNED_SLACLIP_TAIL_GRID_SIZE=${SIGNED_SLACLIP_TAIL_GRID_SIZE:-5}
+SIGNED_SLACLIP_CANDIDATE_GRID=${SIGNED_SLACLIP_CANDIDATE_GRID:-bin_boundaries}
+SIGNED_SLACLIP_DENSE_GRID_SIZE=${SIGNED_SLACLIP_DENSE_GRID_SIZE:-161}
+SIGNED_SLACLIP_SELECTION_POLICY=${SIGNED_SLACLIP_SELECTION_POLICY:-minimax_regret}
+SIGNED_SLACLIP_EPSILON=${SIGNED_SLACLIP_EPSILON:-0.1}
+SIGNED_SLACLIP_RELATIVE_EPSILON=${SIGNED_SLACLIP_RELATIVE_EPSILON:-true}
+SIGNED_SLACLIP_TAIL_PRIOR_WEIGHTS=${SIGNED_SLACLIP_TAIL_PRIOR_WEIGHTS:-}
+SIGNED_SLACLIP_EMA_RATE=${SIGNED_SLACLIP_EMA_RATE:-0.2}
+SIGNED_SLACLIP_MIN_C=${SIGNED_SLACLIP_MIN_C:-$SLACLIP_C_MIN}
+SIGNED_SLACLIP_MAX_C=${SIGNED_SLACLIP_MAX_C:-$SLACLIP_C_MAX}
+SIGNED_SLACLIP_MAX_RELATIVE_CHANGE=${SIGNED_SLACLIP_MAX_RELATIVE_CHANGE-0.25}
+SIGNED_SLACLIP_EXPAND_IF_CENSORED=${SIGNED_SLACLIP_EXPAND_IF_CENSORED:-false}
+SIGNED_SLACLIP_EXPANSION_FACTOR=${SIGNED_SLACLIP_EXPANSION_FACTOR:-1.25}
+SIGNED_SLACLIP_EXPANSION_PATIENCE=${SIGNED_SLACLIP_EXPANSION_PATIENCE:-2}
+SIGNED_SLACLIP_ORACLE_DEBUG=${SIGNED_SLACLIP_ORACLE_DEBUG:-false}
+
+PRIVACY_RNG_MODE=${PRIVACY_RNG_MODE:-system}
+DP_NOISE_SEED=${DP_NOISE_SEED:-}
+RANDOM_DIRECTION_SEED=${RANDOM_DIRECTION_SEED:--1}
+ZO_DIRECTION_PERIOD_LENGTH=${ZO_DIRECTION_PERIOD_LENGTH:-1}
+ZO_PERIOD_ANCHOR_NUM_DIRECTIONS=${ZO_PERIOD_ANCHOR_NUM_DIRECTIONS:-1}
+SAMPLER_SEED=${SAMPLER_SEED:--1}
+LOGGING_MODE=${LOGGING_MODE:-dp_safe}
+DIAGNOSTIC_HIST_BINS=${DIAGNOSTIC_HIST_BINS:-32}
+
+# Optional owner-only oracle-MSE pilot. Values are completed-update states,
+# for example "0,100,500,900".  The final theta is archived separately.
+ORACLE_MSE_STEPS=${ORACLE_MSE_STEPS:-}
+ORACLE_MSE_NOISE_PAIRS=${ORACLE_MSE_NOISE_PAIRS:-8}
+ORACLE_MSE_SEED=${ORACLE_MSE_SEED:-20260724}
+ORACLE_MSE_PROBE_BATCHES=${ORACLE_MSE_PROBE_BATCHES:-1}
+ORACLE_MSE_C_MIN=${ORACLE_MSE_C_MIN:-1e-8}
+ORACLE_MSE_C_MAX=${ORACLE_MSE_C_MAX:-}
+ORACLE_MSE_SAVE_FINAL=${ORACLE_MSE_SAVE_FINAL:-true}
+ORACLE_MSE_PRIMARY_REFERENCE=${ORACLE_MSE_PRIMARY_REFERENCE:-expected_batch_size}
+ORACLE_MSE_SNAPSHOT_MODE=${ORACLE_MSE_SNAPSHOT_MODE:-full}
+ORACLE_MSE_TRAINING_CONTROLLER=${ORACLE_MSE_TRAINING_CONTROLLER:-false}
+ORACLE_MSE_EVERY_STEP_ENABLED=${ORACLE_MSE_EVERY_STEP_ENABLED:-false}
+ORACLE_MSE_EVERY_STEP_NOISE_PAIRS=${ORACLE_MSE_EVERY_STEP_NOISE_PAIRS:-1}
+ORACLE_MSE_EVERY_STEP_PROBE_BATCHES=${ORACLE_MSE_EVERY_STEP_PROBE_BATCHES:-1}
+ORACLE_MSE_EVERY_STEP_PROBE_POLICY=${ORACLE_MSE_EVERY_STEP_PROBE_POLICY:-rotating}
+ORACLE_MSE_COMPARISON_MULTIPLIERS=${ORACLE_MSE_COMPARISON_MULTIPLIERS:-0.25,0.5,1,1.5,2}
+ORACLE_MSE_ABSOLUTE_THRESHOLDS=${ORACLE_MSE_ABSOLUTE_THRESHOLDS:-}
+ORACLE_MSE_EVERY_STEP_COMPARISON_MULTIPLIERS=${ORACLE_MSE_EVERY_STEP_COMPARISON_MULTIPLIERS:-}
+ORACLE_MSE_EVERY_STEP_ABSOLUTE_THRESHOLDS=${ORACLE_MSE_EVERY_STEP_ABSOLUTE_THRESHOLDS:-}
+
+# OWNER-ONLY/NON-PRIVATE Signed SlaClip C x LR oracle feasibility study.  The
+# explicit enable flag keeps every new option off the baseline execution path.
+SIGNED_ORACLE_ENABLED=${SIGNED_ORACLE_ENABLED:-false}
+SIGNED_ORACLE_STEPS=${SIGNED_ORACLE_STEPS:-}
+# An explicitly empty value is meaningful: callers that provide exact
+# checkpoint steps use it to disable all fraction-derived checkpoints.
+SIGNED_ORACLE_CHECKPOINT_FRACTIONS=${SIGNED_ORACLE_CHECKPOINT_FRACTIONS-0,0.25,0.5,0.75,0.9}
+SIGNED_ORACLE_C_MULTIPLIERS=${SIGNED_ORACLE_C_MULTIPLIERS:-0.125,0.16666666666666666,0.25,0.3333333333333333,0.5,0.6666666666666666,1,1.5,2,3,4,6,8}
+SIGNED_ORACLE_LOSS_C_MULTIPLIERS=${SIGNED_ORACLE_LOSS_C_MULTIPLIERS:-0.0625,0.125,0.16666666666666666,0.25,0.3333333333333333,0.5,0.6666666666666666,1,1.5,2,3,4,6,8}
+SIGNED_ORACLE_ETA_MULTIPLIERS=${SIGNED_ORACLE_ETA_MULTIPLIERS:-0,0.0625,0.125,0.25,0.5,1,2,4,8,16}
+SIGNED_ORACLE_NUM_NOISE_REPEATS=${SIGNED_ORACLE_NUM_NOISE_REPEATS:-32}
+SIGNED_ORACLE_EVAL_NUM_BATCHES=${SIGNED_ORACLE_EVAL_NUM_BATCHES:-1}
+SIGNED_ORACLE_CONFIRMATORY_NUM_NOISE_REPEATS=${SIGNED_ORACLE_CONFIRMATORY_NUM_NOISE_REPEATS:-400}
+SIGNED_ORACLE_CONFIRMATORY_EVAL_NUM_BATCHES=${SIGNED_ORACLE_CONFIRMATORY_EVAL_NUM_BATCHES:-4}
+SIGNED_ORACLE_CONFIRMATORY_SEED=${SIGNED_ORACLE_CONFIRMATORY_SEED:-20260729}
+SIGNED_ORACLE_STEP_MODE=${SIGNED_ORACLE_STEP_MODE:-plain_directional_step}
+SIGNED_ORACLE_NUM_BINS=${SIGNED_ORACLE_NUM_BINS:-40}
+SIGNED_ORACLE_SIGNED_RELEASE_REPEATS=${SIGNED_ORACLE_SIGNED_RELEASE_REPEATS:-32}
+SIGNED_ORACLE_FINITE_DIFFERENCE_RADII=${SIGNED_ORACLE_FINITE_DIFFERENCE_RADII:-1e-5,3e-5,1e-4}
+SIGNED_ORACLE_USE_PAIRED_NOISE=${SIGNED_ORACLE_USE_PAIRED_NOISE:-true}
+SIGNED_ORACLE_USE_ANTITHETIC_NOISE=${SIGNED_ORACLE_USE_ANTITHETIC_NOISE:-true}
+SIGNED_ORACLE_COMPUTE_QUADRATIC_FIT=${SIGNED_ORACLE_COMPUTE_QUADRATIC_FIT:-true}
+SIGNED_ORACLE_SIMULATE_NOISELESS_BINS=${SIGNED_ORACLE_SIMULATE_NOISELESS_BINS:-true}
+SIGNED_ORACLE_SIMULATE_NOISY_RELEASE=${SIGNED_ORACLE_SIMULATE_NOISY_RELEASE:-true}
+SIGNED_ORACLE_COMPUTE_IID_PROXY=${SIGNED_ORACLE_COMPUTE_IID_PROXY:-true}
+SIGNED_ORACLE_OUTPUT_DIR=${SIGNED_ORACLE_OUTPUT_DIR:-}
+SIGNED_ORACLE_SAVE_RAW_SCALES=${SIGNED_ORACLE_SAVE_RAW_SCALES:-false}
+SIGNED_ORACLE_SEED=${SIGNED_ORACLE_SEED:-20260728}
+SIGNED_ORACLE_CDF_PROJECTION=${SIGNED_ORACLE_CDF_PROJECTION:-true}
+SIGNED_ORACLE_OBSERVATION_SENSITIVITY_MULTIPLIERS=${SIGNED_ORACLE_OBSERVATION_SENSITIVITY_MULTIPLIERS:-1,4}
+
+# OWNER-ONLY/NON-PRIVATE lag-one C--eta pilot.  Both the fixed and adaptive
+# arms use the real K-dimensional Signed joint release; only the raw-oracle
+# arm installs a data-dependent pair for the next step.
+ORACLE_CETA_ENABLED=${ORACLE_CETA_ENABLED:-false}
+ORACLE_CETA_MODE=${ORACLE_CETA_MODE:-fixed}
+ORACLE_CETA_LIVE_SOURCE=${ORACLE_CETA_LIVE_SOURCE:-raw}
+ORACLE_CETA_SELECTION_POLICY=${ORACLE_CETA_SELECTION_POLICY:-curve_optimum}
+ORACLE_CETA_FACTORIZED_C_FACTOR=${ORACLE_CETA_FACTORIZED_C_FACTOR:-1.25}
+ORACLE_CETA_FACTORIZED_ETA_FACTOR=${ORACLE_CETA_FACTORIZED_ETA_FACTOR:-2}
+ORACLE_CETA_FACTORIZED_DEADBAND=${ORACLE_CETA_FACTORIZED_DEADBAND:-1e-2}
+ORACLE_CETA_FACTORIZED_ANCHOR_TOLERANCE=${ORACLE_CETA_FACTORIZED_ANCHOR_TOLERANCE:-1e-12}
+ORACLE_CETA_CANDIDATE_MULTIPLIERS=${ORACLE_CETA_CANDIDATE_MULTIPLIERS:-0.25,0.375,0.5,0.625,0.75,0.875,1,1.25,1.5,2,3,4}
+ORACLE_CETA_ABSOLUTE_CANDIDATES=${ORACLE_CETA_ABSOLUTE_CANDIDATES:-}
+ORACLE_CETA_NUM_BINS=${ORACLE_CETA_NUM_BINS:-40}
+ORACLE_CETA_C_MIN=${ORACLE_CETA_C_MIN:-0.25}
+ORACLE_CETA_C_MAX=${ORACLE_CETA_C_MAX:-40}
+ORACLE_CETA_ETA_MIN=${ORACLE_CETA_ETA_MIN:-0}
+ORACLE_CETA_ETA_MAX=${ORACLE_CETA_ETA_MAX:-1e-4}
+ORACLE_CETA_C_EMA_RATE=${ORACLE_CETA_C_EMA_RATE:-0.5}
+ORACLE_CETA_ETA_EMA_RATE=${ORACLE_CETA_ETA_EMA_RATE:-0.5}
+ORACLE_CETA_C_MAX_RELATIVE_CHANGE=${ORACLE_CETA_C_MAX_RELATIVE_CHANGE:-0.25}
+ORACLE_CETA_ETA_MAX_RELATIVE_CHANGE=${ORACLE_CETA_ETA_MAX_RELATIVE_CHANGE:-1}
+ORACLE_CETA_WEAK_SIGNAL_TOLERANCE=${ORACLE_CETA_WEAK_SIGNAL_TOLERANCE:-1e-12}
+ORACLE_CETA_TIE_TOLERANCE=${ORACLE_CETA_TIE_TOLERANCE:-1e-12}
+ORACLE_CETA_MIN_RELATIVE_IMPROVEMENT=${ORACLE_CETA_MIN_RELATIVE_IMPROVEMENT:-1e-2}
+ORACLE_CETA_FLAT_OBJECTIVE_TOLERANCE=${ORACLE_CETA_FLAT_OBJECTIVE_TOLERANCE:-1e-2}
+ORACLE_CETA_WARMUP_STEPS=${ORACLE_CETA_WARMUP_STEPS:-0}
+ORACLE_CETA_UPDATE_FREQUENCY=${ORACLE_CETA_UPDATE_FREQUENCY:-1}
+ORACLE_CETA_VISIBLE_ONLY_LIVE=${ORACLE_CETA_VISIBLE_ONLY_LIVE:-false}
+ORACLE_CETA_SAVE_RAW_SCALES=${ORACLE_CETA_SAVE_RAW_SCALES:-false}
+ORACLE_CETA_RESET_EACH_PERIOD=${ORACLE_CETA_RESET_EACH_PERIOD:-false}
+
+if [[ "$METHOD" != "baseline" && "$METHOD" != "slaclip" ]]; then
+    echo "METHOD must be exactly baseline or slaclip" >&2
+    exit 2
+fi
+if [[ "$LOGGING_MODE" == "diagnostic_non_private" ]]; then
+    # Analysis artifacts contain exact private training statistics.
+    umask 077
+fi
+
+MODE_ARGS=()
+case "$MODE" in
+    ft)
+        ;;
+    prefix)
+        MODE_ARGS+=(--prefix_tuning --num_prefix 5 --no_reparam --prefix_init_by_real_act)
+        ;;
+    lora)
+        MODE_ARGS+=(--lora)
+        ;;
+    *)
+        echo "MODE must be ft, prefix, or lora" >&2
+        exit 2
+        ;;
+esac
+
+TASK_ARGS=()
+case "$TASK" in
+    CB)
+        DEV=100
+        ;;
+    Copa)
+        DEV=100
+        TASK_ARGS+=(--train_as_classification False)
+        ;;
+    ReCoRD|DROP|SQuAD)
+        TASK_ARGS+=(--train_as_classification False)
+        ;;
+esac
+
+BATCH_TAG=${EXPECTED_BATCH_SIZE:-auto}
+BINS_TAG=${NUM_SLACK_BINS:-auto}
+SIGNED_TAG=sgn${SIGNED_SLACLIP_ENABLED}-sk${SIGNED_SLACLIP_NUM_BINS}-ctrl${SIGNED_SLACLIP_CONTROLLER_ENABLED}-${SIGNED_SLACLIP_SELECTION_POLICY}
+VECTOR_SIGNED_TAG=
+if [[ "$VECTOR_SIGNED_SLACLIP_ENABLED" == "true" ]]; then
+    VECTOR_SIGNED_TAG=-vsgntrue
+fi
+TAG=${TAG:-${METHOD}-${MODE}-n${N}-steps${STEPS}-q${DP_SAMPLE_RATE}-b${BATCH_TAG}-lr${LR}-zoeps${EPS}-seed${SEED}-eps${DP_EPS}-delta${DP_DELTA}-adj${ADJACENCY}-c0${DP_CLIP}-bins${BINS_TAG}-${SIGNED_TAG}${VECTOR_SIGNED_TAG}-octrl${ORACLE_MSE_TRAINING_CONTROLLER}-oevery${ORACLE_MSE_EVERY_STEP_ENABLED}-eta${SLACLIP_ETA}-beta${SLACLIP_BETA}-cmin${SLACLIP_C_MIN}-cmax${SLACLIP_C_MAX}-rdir${RANDOM_DIRECTION_SEED}-dirT${ZO_DIRECTION_PERIOD_LENGTH}-preset${ORACLE_CETA_RESET_EACH_PERIOD}-sampler${SAMPLER_SEED}-rng${PRIVACY_RNG_MODE}-dnoise${DP_NOISE_SEED:-none}-log${LOGGING_MODE}-hist${DIAGNOSTIC_HIST_BINS}}
+OUTPUT_DIR=${OUTPUT_DIR:-result/${TASK}-${MODEL_NAME}-${TAG}}
+RESULT_FILE=${RESULT_FILE:-$OUTPUT_DIR/final_metrics.json}
+
+PRIVACY_ARGS=(
+    --method "$METHOD"
+    --accountant "$ACCOUNTANT"
+    --adjacency "$ADJACENCY"
+    --privacy_rng_mode "$PRIVACY_RNG_MODE"
+    --logging_mode "$LOGGING_MODE"
+    --diagnostic_hist_bins "$DIAGNOSTIC_HIST_BINS"
+    --slaclip_eta "$SLACLIP_ETA"
+    --slaclip_beta "$SLACLIP_BETA"
+    --slaclip_c_min "$SLACLIP_C_MIN"
+    --slaclip_c_max "$SLACLIP_C_MAX"
+    --random_direction_seed "$RANDOM_DIRECTION_SEED"
+    --zo_direction_period_length "$ZO_DIRECTION_PERIOD_LENGTH"
+    --zo_period_anchor_num_directions "$ZO_PERIOD_ANCHOR_NUM_DIRECTIONS"
+    --sampler_seed "$SAMPLER_SEED"
+    --vector_signed_slaclip_oracle_loss_repeats "$VECTOR_SIGNED_SLACLIP_ORACLE_LOSS_REPEATS"
+    --vector_signed_slaclip_oracle_seed "$VECTOR_SIGNED_SLACLIP_ORACLE_SEED"
+    --signed_slaclip_num_bins "$SIGNED_SLACLIP_NUM_BINS"
+    --signed_slaclip_cdf_projection "$SIGNED_SLACLIP_CDF_PROJECTION"
+    --signed_slaclip_update_frequency "$SIGNED_SLACLIP_UPDATE_FREQUENCY"
+    --signed_slaclip_warmup_steps "$SIGNED_SLACLIP_WARMUP_STEPS"
+    --signed_slaclip_tail_mode "$SIGNED_SLACLIP_TAIL_MODE"
+    --signed_slaclip_tail_grid_size "$SIGNED_SLACLIP_TAIL_GRID_SIZE"
+    --signed_slaclip_candidate_grid "$SIGNED_SLACLIP_CANDIDATE_GRID"
+    --signed_slaclip_dense_grid_size "$SIGNED_SLACLIP_DENSE_GRID_SIZE"
+    --signed_slaclip_selection_policy "$SIGNED_SLACLIP_SELECTION_POLICY"
+    --signed_slaclip_epsilon "$SIGNED_SLACLIP_EPSILON"
+    --signed_slaclip_relative_epsilon "$SIGNED_SLACLIP_RELATIVE_EPSILON"
+    --signed_slaclip_ema_rate "$SIGNED_SLACLIP_EMA_RATE"
+    --signed_slaclip_min_c "$SIGNED_SLACLIP_MIN_C"
+    --signed_slaclip_max_c "$SIGNED_SLACLIP_MAX_C"
+    --signed_slaclip_expansion_factor "$SIGNED_SLACLIP_EXPANSION_FACTOR"
+    --signed_slaclip_expansion_patience "$SIGNED_SLACLIP_EXPANSION_PATIENCE"
+)
+if [[ -n "$SIGNED_SLACLIP_MAX_RELATIVE_CHANGE" ]]; then
+    PRIVACY_ARGS+=(--signed_slaclip_max_relative_change "$SIGNED_SLACLIP_MAX_RELATIVE_CHANGE")
+else
+    PRIVACY_ARGS+=(--signed_slaclip_max_relative_change -1)
+fi
+if [[ "$SIGNED_SLACLIP_ENABLED" == "true" ]]; then
+    PRIVACY_ARGS+=(--signed_slaclip_enabled)
+fi
+if [[ "$VECTOR_SIGNED_SLACLIP_ENABLED" == "true" ]]; then
+    PRIVACY_ARGS+=(--vector_signed_slaclip_enabled)
+fi
+if [[ "$VECTOR_SIGNED_SLACLIP_ORACLE_DEBUG" == "true" ]]; then
+    PRIVACY_ARGS+=(--vector_signed_slaclip_oracle_debug)
+fi
+if [[ "$SIGNED_SLACLIP_CONTROLLER_ENABLED" == "true" ]]; then
+    PRIVACY_ARGS+=(--signed_slaclip_controller_enabled)
+fi
+if [[ "$SIGNED_SLACLIP_EXPAND_IF_CENSORED" == "true" ]]; then
+    PRIVACY_ARGS+=(--signed_slaclip_expand_if_censored)
+fi
+if [[ "$SIGNED_SLACLIP_ORACLE_DEBUG" == "true" ]]; then
+    PRIVACY_ARGS+=(--signed_slaclip_oracle_debug)
+fi
+for SIGNED_BOUND in \
+    M_PLUS_LOWER M_PLUS_UPPER M_MINUS_LOWER M_MINUS_UPPER \
+    ALPHA_PLUS_LOWER ALPHA_PLUS_UPPER ALPHA_MINUS_LOWER ALPHA_MINUS_UPPER \
+    TAIL_PROBABILITY_PLUS_LOWER TAIL_PROBABILITY_PLUS_UPPER \
+    TAIL_PROBABILITY_MINUS_LOWER TAIL_PROBABILITY_MINUS_UPPER \
+    CONDITIONAL_EXCESS_PLUS_LOWER CONDITIONAL_EXCESS_PLUS_UPPER \
+    CONDITIONAL_EXCESS_MINUS_LOWER CONDITIONAL_EXCESS_MINUS_UPPER; do
+    SIGNED_VALUE_NAME="SIGNED_SLACLIP_${SIGNED_BOUND}"
+    SIGNED_VALUE=${!SIGNED_VALUE_NAME}
+    if [[ -n "$SIGNED_VALUE" ]]; then
+        SIGNED_ARG=$(printf '%s' "$SIGNED_BOUND" | tr '[:upper:]' '[:lower:]')
+        PRIVACY_ARGS+=("--signed_slaclip_${SIGNED_ARG}" "$SIGNED_VALUE")
+    fi
+done
+if [[ -n "$SIGNED_SLACLIP_TAIL_PRIOR_WEIGHTS" ]]; then
+    PRIVACY_ARGS+=(--signed_slaclip_tail_prior_weights "$SIGNED_SLACLIP_TAIL_PRIOR_WEIGHTS")
+fi
+if [[ -n "$EXPECTED_BATCH_SIZE" ]]; then
+    PRIVACY_ARGS+=(--expected_batch_size "$EXPECTED_BATCH_SIZE")
+fi
+if [[ -n "$DP_ACCOUNTING_HORIZON_STEPS" ]]; then
+    PRIVACY_ARGS+=(
+        --dp_accounting_horizon_steps "$DP_ACCOUNTING_HORIZON_STEPS"
+    )
+fi
+if [[ -n "$NUM_SLACK_BINS" ]]; then
+    PRIVACY_ARGS+=(--num_slack_bins "$NUM_SLACK_BINS")
+fi
+if [[ -n "$DP_NOISE_SEED" ]]; then
+    PRIVACY_ARGS+=(--dp_noise_seed "$DP_NOISE_SEED")
+fi
+if [[ -n "$ORACLE_MSE_STEPS" || "$ORACLE_MSE_TRAINING_CONTROLLER" == "true" || "$ORACLE_MSE_EVERY_STEP_ENABLED" == "true" ]]; then
+    PRIVACY_ARGS+=(
+        --oracle_mse_c_min "$ORACLE_MSE_C_MIN"
+        --oracle_mse_primary_reference "$ORACLE_MSE_PRIMARY_REFERENCE"
+        --oracle_mse_comparison_multipliers "$ORACLE_MSE_COMPARISON_MULTIPLIERS"
+        --oracle_mse_absolute_thresholds "$ORACLE_MSE_ABSOLUTE_THRESHOLDS"
+        --oracle_mse_every_step_comparison_multipliers "$ORACLE_MSE_EVERY_STEP_COMPARISON_MULTIPLIERS"
+        --oracle_mse_every_step_absolute_thresholds "$ORACLE_MSE_EVERY_STEP_ABSOLUTE_THRESHOLDS"
+    )
+    if [[ -n "$ORACLE_MSE_C_MAX" ]]; then
+        PRIVACY_ARGS+=(--oracle_mse_c_max "$ORACLE_MSE_C_MAX")
+    fi
+fi
+if [[ -n "$ORACLE_MSE_STEPS" ]]; then
+    PRIVACY_ARGS+=(
+        --oracle_mse_steps "$ORACLE_MSE_STEPS"
+        --oracle_mse_noise_pairs "$ORACLE_MSE_NOISE_PAIRS"
+        --oracle_mse_seed "$ORACLE_MSE_SEED"
+        --oracle_mse_probe_batches "$ORACLE_MSE_PROBE_BATCHES"
+        --oracle_mse_save_final "$ORACLE_MSE_SAVE_FINAL"
+        --oracle_mse_snapshot_mode "$ORACLE_MSE_SNAPSHOT_MODE"
+    )
+fi
+if [[ "$ORACLE_MSE_TRAINING_CONTROLLER" == "true" ]]; then
+    PRIVACY_ARGS+=(--oracle_mse_training_controller)
+fi
+if [[ "$ORACLE_MSE_EVERY_STEP_ENABLED" == "true" ]]; then
+    PRIVACY_ARGS+=(
+        --oracle_mse_every_step_enabled
+        --oracle_mse_every_step_noise_pairs "$ORACLE_MSE_EVERY_STEP_NOISE_PAIRS"
+        --oracle_mse_every_step_probe_batches "$ORACLE_MSE_EVERY_STEP_PROBE_BATCHES"
+        --oracle_mse_every_step_probe_policy "$ORACLE_MSE_EVERY_STEP_PROBE_POLICY"
+    )
+fi
+if [[ "$SIGNED_ORACLE_ENABLED" == "true" ]]; then
+    PRIVACY_ARGS+=(
+        --signed_oracle_enabled
+        --signed_oracle_steps "$SIGNED_ORACLE_STEPS"
+        --signed_oracle_checkpoint_fractions "$SIGNED_ORACLE_CHECKPOINT_FRACTIONS"
+        --signed_oracle_c_multipliers "$SIGNED_ORACLE_C_MULTIPLIERS"
+        --signed_oracle_loss_c_multipliers "$SIGNED_ORACLE_LOSS_C_MULTIPLIERS"
+        --signed_oracle_eta_multipliers "$SIGNED_ORACLE_ETA_MULTIPLIERS"
+        --signed_oracle_num_noise_repeats "$SIGNED_ORACLE_NUM_NOISE_REPEATS"
+        --signed_oracle_eval_num_batches "$SIGNED_ORACLE_EVAL_NUM_BATCHES"
+        --signed_oracle_confirmatory_num_noise_repeats "$SIGNED_ORACLE_CONFIRMATORY_NUM_NOISE_REPEATS"
+        --signed_oracle_confirmatory_eval_num_batches "$SIGNED_ORACLE_CONFIRMATORY_EVAL_NUM_BATCHES"
+        --signed_oracle_confirmatory_seed "$SIGNED_ORACLE_CONFIRMATORY_SEED"
+        --signed_oracle_step_mode "$SIGNED_ORACLE_STEP_MODE"
+        --signed_oracle_num_bins "$SIGNED_ORACLE_NUM_BINS"
+        --signed_oracle_signed_release_repeats "$SIGNED_ORACLE_SIGNED_RELEASE_REPEATS"
+        --signed_oracle_finite_difference_radii "$SIGNED_ORACLE_FINITE_DIFFERENCE_RADII"
+        --signed_oracle_use_paired_noise "$SIGNED_ORACLE_USE_PAIRED_NOISE"
+        --signed_oracle_use_antithetic_noise "$SIGNED_ORACLE_USE_ANTITHETIC_NOISE"
+        --signed_oracle_compute_quadratic_fit "$SIGNED_ORACLE_COMPUTE_QUADRATIC_FIT"
+        --signed_oracle_simulate_noiseless_bins "$SIGNED_ORACLE_SIMULATE_NOISELESS_BINS"
+        --signed_oracle_simulate_noisy_release "$SIGNED_ORACLE_SIMULATE_NOISY_RELEASE"
+        --signed_oracle_compute_iid_proxy "$SIGNED_ORACLE_COMPUTE_IID_PROXY"
+        --signed_oracle_save_raw_scales "$SIGNED_ORACLE_SAVE_RAW_SCALES"
+        --signed_oracle_seed "$SIGNED_ORACLE_SEED"
+        --signed_oracle_cdf_projection "$SIGNED_ORACLE_CDF_PROJECTION"
+        --signed_oracle_observation_sensitivity_multipliers "$SIGNED_ORACLE_OBSERVATION_SENSITIVITY_MULTIPLIERS"
+    )
+    if [[ -n "$SIGNED_ORACLE_OUTPUT_DIR" ]]; then
+        PRIVACY_ARGS+=(--signed_oracle_output_dir "$SIGNED_ORACLE_OUTPUT_DIR")
+    fi
+fi
+if [[ "$ORACLE_CETA_ENABLED" == "true" ]]; then
+    PRIVACY_ARGS+=(
+        --oracle_ceta_enabled
+        --oracle_ceta_mode "$ORACLE_CETA_MODE"
+        --oracle_ceta_live_source "$ORACLE_CETA_LIVE_SOURCE"
+        --oracle_ceta_selection_policy "$ORACLE_CETA_SELECTION_POLICY"
+        --oracle_ceta_factorized_c_factor "$ORACLE_CETA_FACTORIZED_C_FACTOR"
+        --oracle_ceta_factorized_eta_factor "$ORACLE_CETA_FACTORIZED_ETA_FACTOR"
+        --oracle_ceta_factorized_deadband "$ORACLE_CETA_FACTORIZED_DEADBAND"
+        --oracle_ceta_factorized_anchor_tolerance "$ORACLE_CETA_FACTORIZED_ANCHOR_TOLERANCE"
+        --oracle_ceta_candidate_multipliers "$ORACLE_CETA_CANDIDATE_MULTIPLIERS"
+        --oracle_ceta_absolute_candidates "$ORACLE_CETA_ABSOLUTE_CANDIDATES"
+        --oracle_ceta_num_bins "$ORACLE_CETA_NUM_BINS"
+        --oracle_ceta_c_min "$ORACLE_CETA_C_MIN"
+        --oracle_ceta_c_max "$ORACLE_CETA_C_MAX"
+        --oracle_ceta_eta_min "$ORACLE_CETA_ETA_MIN"
+        --oracle_ceta_eta_max "$ORACLE_CETA_ETA_MAX"
+        --oracle_ceta_c_ema_rate "$ORACLE_CETA_C_EMA_RATE"
+        --oracle_ceta_eta_ema_rate "$ORACLE_CETA_ETA_EMA_RATE"
+        --oracle_ceta_c_max_relative_change "$ORACLE_CETA_C_MAX_RELATIVE_CHANGE"
+        --oracle_ceta_eta_max_relative_change "$ORACLE_CETA_ETA_MAX_RELATIVE_CHANGE"
+        --oracle_ceta_weak_signal_tolerance "$ORACLE_CETA_WEAK_SIGNAL_TOLERANCE"
+        --oracle_ceta_tie_tolerance "$ORACLE_CETA_TIE_TOLERANCE"
+        --oracle_ceta_min_relative_improvement "$ORACLE_CETA_MIN_RELATIVE_IMPROVEMENT"
+        --oracle_ceta_flat_objective_tolerance "$ORACLE_CETA_FLAT_OBJECTIVE_TOLERANCE"
+        --oracle_ceta_warmup_steps "$ORACLE_CETA_WARMUP_STEPS"
+        --oracle_ceta_update_frequency "$ORACLE_CETA_UPDATE_FREQUENCY"
+        --oracle_ceta_visible_only_live "$ORACLE_CETA_VISIBLE_ONLY_LIVE"
+        --oracle_ceta_save_raw_scales "$ORACLE_CETA_SAVE_RAW_SCALES"
+        --oracle_ceta_reset_each_period "$ORACLE_CETA_RESET_EACH_PERIOD"
+    )
+fi
+
+echo "Tag: $TAG"
+echo "Output: $OUTPUT_DIR"
+echo "Task/model: $TASK / $MODEL"
+echo "Method/directions: $METHOD / $N"
+echo "DP epsilon/delta/sample rate: $DP_EPS / $DP_DELTA / $DP_SAMPLE_RATE"
+echo "Expected batch size: ${EXPECTED_BATCH_SIZE:-sample_rate*public_train_size}"
+
+"$PYTHON_BIN" run_dpaggzo.py \
+    --model_name "$MODEL" \
+    --task_name "$TASK" \
+    --output_dir "$OUTPUT_DIR" \
+    --result_file "$RESULT_FILE" \
+    --tag "$TAG" \
+    --seed "$SEED" \
+    --train_set_seed "$SEED" \
+    --num_train "$TRAIN" \
+    --num_dev "$DEV" \
+    --num_eval "$EVAL" \
+    --logging_steps 10 \
+    --max_steps "$STEPS" \
+    --trainer zo \
+    --load_float16 \
+    --learning_rate "$LR" \
+    --zo_eps "$EPS" \
+    --lr_scheduler_type constant \
+    "${BEST_MODEL_ARGS[@]}" \
+    --evaluation_strategy steps \
+    --save_strategy steps \
+    --save_total_limit 1 \
+    --eval_steps "$EVAL_STEPS" \
+    --save_steps "$EVAL_STEPS" \
     --train_as_classification \
     --dpzero \
-    --dpzero_clip_threshold $DP_CLIP \
-    --dp_epsilon $DP_EPS \
-    --dp_delta 1e-5 \
-    --dp_sample_rate $DP_SAMPLE_RATE \
-    --n $N \
-    $EXTRA_ARGS \
-    $TASK_ARGS \
+    --dpzero_clip_threshold "$DP_CLIP" \
+    --dp_epsilon "$DP_EPS" \
+    --dp_delta "$DP_DELTA" \
+    --dp_sample_rate "$DP_SAMPLE_RATE" \
+    --n "$N" \
+    "${PRIVACY_ARGS[@]}" \
+    "${MODE_ARGS[@]}" \
+    "${TASK_ARGS[@]}" \
     "$@"
-
-echo $TAG
-echo $MODEL_NAME
-echo $TASK
-echo "Poisson sample rate: $DP_SAMPLE_RATE"
-echo "Expected BS $(echo "$DP_SAMPLE_RATE * 1000" | bc)" 
-echo "LR: $LR"
-echo "EPS: $EPS"
-echo "SEED: $SEED"
-echo "TRAIN/EVAL STEPS: $STEPS/$EVAL_STEPS"
-echo "MODE: $MODE"
-echo "DP_EPS: $DP_EPS"
-echo "DP_CLIP: $DP_CLIP"
-echo "number of directions: $N"
-# echo "Extra args: $EXTRA_ARGS $TASK_ARGS"
-

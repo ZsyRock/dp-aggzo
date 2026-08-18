@@ -1,0 +1,83 @@
+schema_version: 1
+name: mnli-dpzero-n1-signed-minimax
+description: >-
+  Signed SlaClip plus the default minimax-regret MSE controller. The normalized
+  tail bounds [0,0.5] are explicit experimental assumptions, not estimates
+  produced by the private signed-CDF release.
+backend: roberta
+
+launcher:
+  workdir: roberta
+  wrapper: examples/dpaggzo.sh
+  output_root: outputs/paired/roberta
+
+runtime:
+  cuda_visible_devices: inherit
+  num_gpu: 1
+  python_bin: python
+  run_test: false
+  privacy_rng_mode: system
+  logging_mode: dp_safe
+  diagnostic_hist_bins: 32
+
+experiment:
+  base_algorithm: dpzero
+  task: MNLI
+  model: roberta-large
+  num_k_shot: 512
+
+training:
+  steps: 5000
+  eval_steps: 100
+  batch_size: 64
+  learning_rate: 2.0e-6
+  zero_order_eps: 1.0e-3
+  weight_decay: 0.0
+
+zeroth_order:
+  num_directions: 1
+
+dp:
+  clip_threshold: 200.0
+  epsilon: 2.0
+  delta: 1.0e-5
+  sample_rate: 0.0416
+  expected_batch_size: null
+  adjacency: add_remove
+
+slaclip:
+  num_slack_bins: 40
+  eta: 0.2
+  beta: 0.5
+  c_min: 1.0e-6
+  c_max: 1.0e+12
+
+signed_slaclip:
+  enabled: true
+  num_bins: 40
+  cdf_projection: true
+  controller_enabled: true
+  update_frequency: 10
+  warmup_steps: 100
+  tail_mode: normalized
+  alpha_plus_lower: 0.0
+  alpha_plus_upper: 0.5
+  alpha_minus_lower: 0.0
+  alpha_minus_upper: 0.5
+  tail_grid_size: 5
+  candidate_grid: bin_boundaries
+  selection_policy: minimax_regret
+  epsilon: 0.1
+  relative_epsilon: true
+  ema_rate: 0.2
+  min_c: 1.0e-6
+  max_c: 1.0e+12
+  max_relative_change: 0.25
+  expand_if_censored: false
+  expansion_patience: 2
+
+seeds:
+  model_and_data: 42
+  random_direction: 100
+  sampler: null
+  dp_noise: null
