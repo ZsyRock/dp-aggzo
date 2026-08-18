@@ -155,8 +155,12 @@ class OurArguments(TrainingArguments):
     logging_mode: str = "dp_safe"
     diagnostic_hist_bins: int = 32
 
-    # Signed SlaClip variant for scalar DP-ZO (n=1).  Tail bounds are optional
-    # for a fixed-C sketch but must be explicit when the controller is enabled.
+    # Shared Vector Signed SlaClip supports any coefficient dimension.  The
+    # legacy Signed variant below remains scalar-only.
+    vector_signed_slaclip_enabled: bool = False
+    vector_signed_slaclip_oracle_debug: bool = False
+    vector_signed_slaclip_oracle_loss_repeats: int = 8
+    vector_signed_slaclip_oracle_seed: int = 20260818
     signed_slaclip_enabled: bool = False
     signed_slaclip_num_bins: int = 40
     signed_slaclip_cdf_projection: bool = True
@@ -544,6 +548,65 @@ def validate_dp_aggzo_args(args: OurArguments) -> None:
         if not 0 < args.slaclip_c_min <= args.dpzero_clip_threshold <= args.slaclip_c_max:
             raise ValueError(
                 "SlaClip bounds must satisfy 0 < c_min <= initial threshold <= c_max"
+            )
+
+    if args.vector_signed_slaclip_enabled:
+        if args.method != "slaclip":
+            raise ValueError("vector signed SlaClip requires --method slaclip")
+        if args.signed_slaclip_enabled:
+            raise ValueError(
+                "vector signed SlaClip and legacy signed SlaClip are mutually exclusive"
+            )
+        if not args.dpzero or args.dp_epsilon <= 0:
+            raise ValueError("vector signed SlaClip requires private DP-ZO")
+        if args.zo_direction_period_length != 1:
+            raise ValueError(
+                "vector signed SlaClip requires --zo_direction_period_length 1"
+            )
+        if args.zo_period_anchor_num_directions != 1:
+            raise ValueError(
+                "vector signed SlaClip requires --zo_period_anchor_num_directions 1"
+            )
+    if args.vector_signed_slaclip_oracle_debug:
+        if not args.vector_signed_slaclip_enabled:
+            raise ValueError(
+                "vector signed oracle debug requires "
+                "--vector_signed_slaclip_enabled"
+            )
+        if args.logging_mode != "diagnostic_non_private":
+            raise ValueError(
+                "vector signed oracle debug requires "
+                "--logging_mode diagnostic_non_private"
+            )
+        if args.privacy_rng_mode != "reproducible_non_private":
+            raise ValueError(
+                "vector signed oracle debug requires "
+                "--privacy_rng_mode reproducible_non_private"
+            )
+        if args.max_steps <= 0 or args.max_steps > 3:
+            raise ValueError(
+                "vector signed oracle debug requires 1 <= --max_steps <= 3"
+            )
+        if args.world_size != 1:
+            raise ValueError("vector signed oracle debug requires world_size == 1")
+        repeats = args.vector_signed_slaclip_oracle_loss_repeats
+        if isinstance(repeats, bool) or not isinstance(repeats, int):
+            raise TypeError(
+                "--vector_signed_slaclip_oracle_loss_repeats must be an integer"
+            )
+        if repeats <= 0 or repeats % 2 != 0:
+            raise ValueError(
+                "--vector_signed_slaclip_oracle_loss_repeats must be positive and even"
+            )
+        oracle_seed = args.vector_signed_slaclip_oracle_seed
+        if (
+            isinstance(oracle_seed, bool)
+            or not isinstance(oracle_seed, int)
+            or oracle_seed < 0
+            or oracle_seed > 2**63 - 1
+        ):
+            raise ValueError(
+                "--vector_signed_slaclip_oracle_seed must lie in [0, 2**63 - 1]"
             )
 
     signed_config = signed_slaclip_config_from_namespace(args)

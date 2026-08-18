@@ -106,6 +106,22 @@ def test_exact_diagnostics_are_not_forwarded_to_callbacks_or_stdout() -> None:
         assert private_field in scalar_block
 
 
+def test_analysis_mode_writes_structured_public_evaluation_trajectory() -> None:
+    source = _source(TRAINER_PATH)
+
+    assert "def _append_diagnostic_evaluation_event(" in source
+    assert 'output_dir / "evaluation_events.jsonl"' in source
+    assert '"event_type": "public_evaluation"' in source
+    assert '"whole_output_artifact_dp_status": "non_private_owner_only"' in source
+    assert "output.metrics, dataset_size=len(eval_dataloader.dataset)" in source
+    helper_source = source[
+        source.index("def _append_diagnostic_evaluation_event(") :
+        source.index("def _assert_per_example_loss(")
+    ]
+    assert "output.predictions" not in helper_source
+    assert '"labels"' not in helper_source
+
+
 def test_roberta_arguments_and_runtime_include_signed_controller_contract() -> None:
     run_source = _source(RUN_PATH)
     trainer_source = _source(TRAINER_PATH)

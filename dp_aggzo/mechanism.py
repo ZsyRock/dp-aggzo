@@ -31,6 +31,12 @@ from .signed_slaclip import (
     extended_vector_norms,
     reconstruct_signed_cdf,
 )
+from .vector_signed_slaclip import (
+    VectorSignedSlaClipResult,
+    build_three_block_query,
+    reconstruct_and_select_threshold,
+    split_scaled_auxiliary_blocks,
+)
 
 ALLOWED_METHODS: Tuple[str, str] = ("baseline", "slaclip")
 """The complete set of externally supported mechanism names."""
@@ -184,13 +190,15 @@ class MechanismRelease:
     signed_negative_indicator: Optional[torch.Tensor]
     signed_cdf: Optional[SignedCDFReconstruction]
     signed_controller_step: Optional[ControllerStep]
+    vector_signed_slaclip_result: Optional[VectorSignedSlaClipResult]
     diagnostics: Mapping[str, Any]
 
 
 class DPAggZOMechanism:
     """Stateful baseline/SlaClip Gaussian release for DP-AggZO coefficients."""
 
-    _STATE_VERSION = 3
+    _STATE_VERSION = 5
+    _VECTOR_SIGNED_CONTROLLER_POLICY = "legacy_local_exponential_envelope_v1"
     _SLACK_SEED_OFFSET = 0x1E3779B97F4A7C15
     _MAX_SEED = 2**63 - 1
 
@@ -210,6 +218,8 @@ class DPAggZOMechanism:
         update_generator: Optional[torch.Generator] = None,
         slack_generator: Optional[torch.Generator] = None,
         signed_slaclip: Optional[SignedSlaClipConfig] = None,
+        sample_rate: float = 1.0,
+        vector_signed_slaclip_enabled: bool = False,
     ) -> None:
         self.method = validate_method(method)
         self.noise_multiplier = _finite_real("noise_multiplier", noise_multiplier)
@@ -220,12 +230,18 @@ class DPAggZOMechanism:
         self.beta = _finite_real("beta", beta)
         self.c_min = _finite_real("c_min", c_min)
         self.c_max = _finite_real("c_max", c_max)
+        self.sample_rate = _finite_real("sample_rate", sample_rate)
+        if not isinstance(vector_signed_slaclip_enabled, bool):
+            raise TypeError("vector_signed_slaclip_enabled must be boolean")
+        self.vector_signed_slaclip_enabled = vector_signed_slaclip_enabled
         initial_clip = _finite_real("clip_threshold", clip_threshold)
 
         if self.noise_multiplier < 0:
             raise ValueError("noise_multiplier must be non-negative")
         if self.expected_batch_size <= 0:
             raise ValueError("expected_batch_size must be positive")
+        if not 0 < self.sample_rate <= 1:
+            raise ValueError("sample_rate must lie in (0, 1]")
         if self.eta <= 0:
             raise ValueError("eta must be positive")
         if not math.isclose(self.beta, 0.5, rel_tol=0.0, abs_tol=1e-12):
@@ -246,6 +262,13 @@ class DPAggZOMechanism:
             raise ValueError("signed SlaClip is a variant of method='slaclip'")
         if self.signed_slaclip.controller_enabled and not self.signed_slaclip.enabled:
             raise ValueError("the signed controller requires signed SlaClip")
+        if self.vector_signed_slaclip_enabled:
+            if self.method != "slaclip":
+                raise ValueError("vector signed SlaClip requires method='slaclip'")
+            if self.signed_slaclip.enabled:
+                raise ValueError(
+                    "vector signed SlaClip and legacy signed SlaClip are mutually exclusive"
+                )
 
         if num_bins is not None:
             num_bins = _positive_int("num_bins", num_bins)
@@ -543,11 +566,100 @@ class DPAggZOMechanism:
         signed_negative_indicator: Optional[torch.Tensor] = None
         signed_cdf: Optional[SignedCDFReconstruction] = None
         signed_controller_step: Optional[ControllerStep] = None
+        vector_signed_result: Optional[VectorSignedSlaClipResult] = None
         gamma_t: Optional[float] = None
         lambda_t: Optional[float] = None
         next_threshold = threshold
         signed_diagnostics: Optional[Dict[str, Any]] = None
-        if self.signed_slaclip.enabled and include_signed_auxiliary:
+        vector_signed_diagnostics: Optional[Dict[str, Any]] = None
+        if self.vector_signed_slaclip_enabled:
+            if self.num_bins is None:
+                raise RuntimeError("vector signed SlaClip requires num_bins")
+            slack_vectors = build_slack_vectors(norms, threshold, self.num_bins)
+            joint_query = build_three_block_query(work, threshold, slack_vectors)
+            joint_norms = torch.linalg.vector_norm(joint_query, ord=2, dim=0)
+            tolerance = 64.0 * torch.finfo(work_dtype).eps * max(1.0, threshold)
+            if bool((joint_norms > threshold + tolerance).any().item()):
+                raise RuntimeError(
+                    "vector signed SlaClip joint query violated its certified L2 bound"
+                )
+
+            scaled_radial, scaled_quadratic, scaled_directional = (
+                split_scaled_auxiliary_blocks(
+                    joint_query, work.shape[0], self.num_bins
+                )
+            )
+            auxiliary_dimension = (
+                2 * self.num_bins + self.num_bins * work.shape[0]
+            )
+            auxiliary_noise = self._draw_standard_normal(
+                (auxiliary_dimension,),
+                self._slack_generator,
+                dtype=work_dtype,
+                device=work.device,
+            )
+            cursor = 0
+            radial_noise = auxiliary_noise[cursor : cursor + self.num_bins]
+            cursor += self.num_bins
+            quadratic_noise = auxiliary_noise[cursor : cursor + self.num_bins]
+            cursor += self.num_bins
+            directional_noise = auxiliary_noise[cursor:].reshape(
+                self.num_bins, work.shape[0]
+            )
+            scaled_radial_release = (
+                scaled_radial.sum(dim=1) / self.expected_batch_size
+                + noise_std * radial_noise
+            )
+            scaled_quadratic_release = (
+                scaled_quadratic.sum(dim=1) / self.expected_batch_size
+                + noise_std * quadratic_noise
+            )
+            scaled_directional_release = (
+                scaled_directional.sum(dim=2) / self.expected_batch_size
+                + noise_std * directional_noise
+            )
+            vector_signed_result = reconstruct_and_select_threshold(
+                update,
+                scaled_radial_release,
+                scaled_quadratic_release,
+                scaled_directional_release,
+                current_threshold=threshold,
+                c_min=self.c_min,
+                c_max=self.c_max,
+                expected_batch_size=self.expected_batch_size,
+                sample_rate=self.sample_rate,
+                noise_multiplier=self.noise_multiplier,
+            )
+            next_threshold = vector_signed_result.selected_next_c
+            self._clip_threshold = next_threshold
+            vector_signed_diagnostics = {
+                "schema_version": 1,
+                "value_space": "dp_aggzo_coefficient_space",
+                "coefficient_dimension": int(work.shape[0]),
+                "joint_release_dimension": int(
+                    work.shape[0] + 2 * self.num_bins + work.shape[0] * self.num_bins
+                ),
+                "main_coordinate_only_updates_model": True,
+                "auxiliary_coordinates_are_postprocessing_only": True,
+                "accountant_steps_for_joint_release": 1,
+                "coordinate_noise_std": float(noise_std),
+                "normalization_denominator": float(self.expected_batch_size),
+                "normalization_source": "public_expected_batch_size",
+                "poisson_sample_rate": float(self.sample_rate),
+                "num_bins": int(self.num_bins),
+                "auxiliary_energy_split": "three_equal_scaled_blocks",
+                "extended_vector_norm_invariant_checked": True,
+                "extended_vector_norm_certified_upper_bound": float(threshold),
+                "max_observed_extended_vector_norm": None,
+                "contains_non_private_extended_norm": False,
+                "selection_interpretation": (
+                    "scalar_clipping_efficiency_with_fixed_eta"
+                    if work.shape[0] == 1
+                    else "coefficient_space_surrogate_with_fixed_eta"
+                ),
+                "controller": vector_signed_result.as_log_dict(),
+            }
+        elif self.signed_slaclip.enabled and include_signed_auxiliary:
             if work.shape[0] != 1:
                 raise ValueError(
                     "signed SlaClip currently supports scalar DP-ZO only; "
@@ -658,6 +770,14 @@ class DPAggZOMechanism:
             ),
             "signed_slaclip_enabled": self.signed_slaclip.enabled,
             "signed_slaclip": signed_diagnostics,
+            "vector_signed_slaclip_enabled": self.vector_signed_slaclip_enabled,
+            "vector_signed_controller_policy": (
+                self._VECTOR_SIGNED_CONTROLLER_POLICY
+            ),
+            "vector_signed_auxiliary_emitted": bool(
+                vector_signed_result is not None
+            ),
+            "vector_signed_slaclip": vector_signed_diagnostics,
         }
 
         return MechanismRelease(
@@ -673,6 +793,7 @@ class DPAggZOMechanism:
             signed_negative_indicator=signed_negative_indicator,
             signed_cdf=signed_cdf,
             signed_controller_step=signed_controller_step,
+            vector_signed_slaclip_result=vector_signed_result,
             diagnostics=MappingProxyType(diagnostics),
         )
 
@@ -685,12 +806,17 @@ class DPAggZOMechanism:
             "clip_threshold": self._clip_threshold,
             "noise_multiplier": self.noise_multiplier,
             "expected_batch_size": self.expected_batch_size,
+            "sample_rate": self.sample_rate,
             "num_bins": self.num_bins,
             "eta": self.eta,
             "beta": self.beta,
             "c_min": self.c_min,
             "c_max": self.c_max,
             "signed_slaclip": self.signed_slaclip.state_dict(),
+            "vector_signed_slaclip_enabled": self.vector_signed_slaclip_enabled,
+            "vector_signed_controller_policy": (
+                self._VECTOR_SIGNED_CONTROLLER_POLICY
+            ),
             "signed_controller_state": (
                 None
                 if self._signed_controller is None
@@ -716,10 +842,14 @@ class DPAggZOMechanism:
         if not isinstance(state, Mapping):
             raise TypeError("state must be a mapping")
         version = state.get("version")
-        if version not in {1, 2, self._STATE_VERSION}:
+        if version not in {1, 2, 3, 4, self._STATE_VERSION}:
             raise ValueError("unsupported mechanism state version")
         if version == 1 and self.signed_slaclip.enabled:
             raise ValueError("legacy mechanism state cannot restore signed SlaClip")
+        if version < self._STATE_VERSION and self.vector_signed_slaclip_enabled:
+            raise ValueError(
+                "legacy mechanism state cannot restore vector signed SlaClip"
+            )
 
         expected = {
             "method": self.method,
@@ -734,9 +864,25 @@ class DPAggZOMechanism:
         for key, value in expected.items():
             if state.get(key) != value:
                 raise ValueError(f"state configuration mismatch for {key}")
-        if version in {2, self._STATE_VERSION}:
+        if version >= 2:
             if state.get("signed_slaclip") != self.signed_slaclip.state_dict():
                 raise ValueError("state configuration mismatch for signed_slaclip")
+        if version == self._STATE_VERSION:
+            if state.get("sample_rate") != self.sample_rate:
+                raise ValueError("state configuration mismatch for sample_rate")
+            saved_vector_enabled = state.get("vector_signed_slaclip_enabled")
+            if saved_vector_enabled != self.vector_signed_slaclip_enabled:
+                raise ValueError(
+                    "state configuration mismatch for vector_signed_slaclip_enabled"
+                )
+            if (
+                state.get("vector_signed_controller_policy")
+                != self._VECTOR_SIGNED_CONTROLLER_POLICY
+            ):
+                raise ValueError(
+                    "state configuration mismatch for "
+                    "vector_signed_controller_policy"
+                )
 
         threshold = _finite_real("state clip_threshold", state.get("clip_threshold"))
         if not self.c_min <= threshold <= self.c_max:
@@ -756,7 +902,7 @@ class DPAggZOMechanism:
         self._update_generator.set_state(update_state)
         self._slack_generator.set_state(slack_state)
         self._clip_threshold = threshold
-        if version == self._STATE_VERSION:
+        if version >= 3:
             override_count = state.get("non_private_oracle_override_count")
             last_override = state.get("last_non_private_oracle_threshold")
             if (

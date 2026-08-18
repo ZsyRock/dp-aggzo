@@ -159,6 +159,9 @@ from transformers.utils import (
 from transformers.utils.generic import ContextManagers
 from opacus.accountants.utils import get_noise_multiplier
 from dp_aggzo.mechanism import DPAggZOMechanism
+from dp_aggzo.vector_signed_oracle_diagnostics import (
+    compute_vector_signed_oracle_diagnostics,
+)
 from dp_aggzo.oracle_every_step import EveryStepShadowWriter
 from dp_aggzo.oracle_mse import realized_batch_oracle_step
 from dp_aggzo.oracle_ceta_controller import (
@@ -3676,6 +3679,349 @@ class OurTrainer(Trainer):
             del frozen_parameters
             torch.cuda.empty_cache()
 
+    def _run_vector_signed_slaclip_oracle_debug(
+        self,
+        model: nn.Module,
+        coefficients: torch.Tensor,
+        random_seeds: Sequence[int],
+        release,
+        owner_inputs: Mapping[str, Any],
+        *,
+        learning_rate: float,
+    ) -> Dict[str, Any]:
+        """Write one owner-only diagnostic object for the completed release.
+
+        The live controller result is read verbatim. Raw B0-normalized moments
+        and scalar frozen-minibatch losses are analysis-only and never alter C,
+        eta, model state, mechanism state, RNG streams, or accounting.
+        """
+
+        controller = release.vector_signed_slaclip_result
+        if controller is None:
+            raise RuntimeError("vector signed oracle debug requires its DP release")
+        if coefficients.ndim != 2 or coefficients.shape[1] == 0:
+            raise ValueError("vector signed oracle debug requires a nonempty batch")
+        if coefficients.shape[0] != controller.mu_hat.shape[1]:
+            raise ValueError("oracle coefficient dimension does not match release")
+        if len(random_seeds) != coefficients.shape[0]:
+            raise ValueError("oracle direction seeds do not match coefficients")
+        if self.dp_mechanism is None or self.privacy_tracker is None:
+            raise RuntimeError("vector signed oracle debug requires private runtime")
+
+        state_step = int(self.state.global_step)
+        mechanism_step = state_step + 1
+        current_c = float(release.threshold_used)
+        candidates = controller.candidate_thresholds
+        raw = compute_vector_signed_oracle_diagnostics(
+            coefficients,
+            candidates,
+            current_threshold=current_c,
+            expected_batch_size=float(self.dp_mechanism.expected_batch_size),
+            sample_rate=float(self.args.dp_sample_rate),
+            noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+            controller=controller,
+        )
+
+        loss_rows: Dict[int, Mapping[str, Any]] = {}
+        selected_loss_index: Optional[int] = None
+        diagnostic_noise_seed: Optional[int] = None
+        guard_audit: Optional[Dict[str, bool]] = None
+        if coefficients.shape[0] == 1:
+            repeats = int(self.args.vector_signed_slaclip_oracle_loss_repeats)
+            base_seed = int(self.args.vector_signed_slaclip_oracle_seed)
+            seed_digest = hashlib.blake2b(
+                (
+                    "vector-signed-fixed-eta-loss-v2:"
+                    f"state:{state_step}:seed:{base_seed}"
+                ).encode("utf-8"),
+                digest_size=8,
+            ).digest()
+            diagnostic_noise_seed = int.from_bytes(seed_digest, "big") & (
+                (1 << 63) - 1
+            )
+            frozen_train_batches = [self._oracle_cpu_clone(owner_inputs)]
+            frozen = self._signed_oracle_capture_guard_state(model)
+            try:
+                self._signed_oracle_restore_branch_state(model, frozen)
+                loss_before = self._oracle_probe_loss_for_batches(
+                    model, frozen_train_batches
+                )
+                self._signed_oracle_restore_branch_state(model, frozen)
+
+                def branch_loss(update, eta, _context):
+                    self._signed_oracle_restore_branch_state(model, frozen)
+                    try:
+                        self._oracle_apply_update(
+                            update,
+                            random_seeds,
+                            float(eta),
+                            apply_weight_decay=True,
+                        )
+                        return self._oracle_probe_loss_for_batches(
+                            model, frozen_train_batches
+                        )
+                    finally:
+                        self._signed_oracle_restore_branch_state(model, frozen)
+
+                surface = run_c_eta_loss_surface(
+                    coefficients=coefficients,
+                    thresholds=tuple(
+                        float(value)
+                        for value in candidates.detach().to(torch.float64).cpu()
+                    ),
+                    learning_rates=(float(learning_rate),),
+                    expected_batch_size=float(
+                        self.dp_mechanism.expected_batch_size
+                    ),
+                    noise_multiplier=float(self.dp_mechanism.noise_multiplier),
+                    num_noise_repeats=repeats,
+                    noise_seed=diagnostic_noise_seed,
+                    loss_callback=branch_loss,
+                    use_paired_noise=True,
+                    antithetic=True,
+                    emulate_mechanism_dtype=True,
+                    step_mode="native_optimizer_step",
+                    objective_name="frozen_train_minibatch",
+                    objective_context={
+                        "state_step": state_step,
+                        "owner_inputs_sha256": self._oracle_object_sha256(
+                            frozen_train_batches
+                        ),
+                    },
+                    loss_before=loss_before,
+                    nonprivate_reference=None,
+                )
+                for cell in surface.report["surface_summary"]:
+                    if int(cell["learning_rate_index"]) != 0:
+                        raise RuntimeError(
+                            "vector signed fixed-eta diagnostic emitted another eta"
+                        )
+                    loss_rows[int(cell["threshold_index"])] = cell
+                optimum = surface.report["empirical_joint_optimum"]
+                if optimum is not None:
+                    selected_loss_index = int(optimum["threshold_index"])
+            finally:
+                self._signed_oracle_restore_guard_state(model, frozen)
+                guard_audit = self._signed_oracle_guard_audit(model, frozen)
+                if not all(guard_audit.values()):
+                    failed = sorted(
+                        key for key, passed in guard_audit.items() if not passed
+                    )
+                    raise RuntimeError(
+                        "vector signed oracle debug failed state isolation: "
+                        + ", ".join(failed)
+                    )
+                del frozen
+                torch.cuda.empty_cache()
+
+        candidates_cpu = candidates.detach().to(torch.float64).cpu()
+        bins = int(self.dp_mechanism.num_bins)
+
+        def number(tensor: torch.Tensor, index: int) -> Optional[float]:
+            value = float(tensor[index].detach().to(torch.float64).cpu().item())
+            return value if math.isfinite(value) else None
+
+        candidate_rows: List[Dict[str, Any]] = []
+        for index in range(candidates_cpu.numel()):
+            candidate = float(candidates_cpu[index].item())
+            loss_cell = loss_rows.get(index)
+            loss_summary = None if loss_cell is None else loss_cell["loss"]
+            row = {
+                "candidate_index": index,
+                "candidate_C": candidate,
+                "alpha": candidate / current_c,
+                "mu_hat_norm": number(
+                    torch.linalg.vector_norm(controller.mu_hat, dim=1), index
+                ),
+                "mu_raw_b0_norm": number(
+                    torch.linalg.vector_norm(raw.mu_raw_b0, dim=1), index
+                ),
+                "mu_abs_error": number(raw.mu_abs_error, index),
+                "mu_rel_error": number(raw.mu_rel_error, index),
+                "nu_hat": number(controller.nu_hat, index),
+                "nu_cv_b0": number(raw.nu_cv_b0, index),
+                "nu_direct_b0": number(raw.nu_direct_b0, index),
+                "nu_cv_minus_direct_expected": number(
+                    raw.nu_cv_minus_direct_expected, index
+                ),
+                "nu_cv_minus_direct_actual": number(
+                    raw.nu_cv_minus_direct_actual, index
+                ),
+                "nu_identity_residual": number(raw.nu_identity_residual, index),
+                "nu_cv_abs_error": number(raw.nu_cv_abs_error, index),
+                "nu_cv_rel_error": number(raw.nu_cv_rel_error, index),
+                "nu_direct_abs_difference": number(
+                    raw.nu_direct_abs_difference, index
+                ),
+                "signal_sq_hat": number(controller.signal_sq_hat, index),
+                "signal_sq_no_release_noise": number(
+                    raw.signal_sq_no_release_noise, index
+                ),
+                "signal_sq_abs_error": number(raw.signal_sq_abs_error, index),
+                "future_Q_hat": number(controller.future_q_hat, index),
+                "future_Q_no_release_noise": number(
+                    raw.future_q_no_release_noise, index
+                ),
+                "rho_hat": number(controller.rho, index),
+                "rho_no_release_noise_same_estimator": number(
+                    raw.rho_no_release_noise_same_estimator, index
+                ),
+                "rho_abs_error": number(raw.rho_abs_error, index),
+                "valid_hat": bool(controller.valid[index].item()),
+                "valid_no_release_noise": bool(
+                    raw.valid_no_release_noise[index].item()
+                ),
+                "v_mu_dp": number(raw.v_mu_dp, index),
+                "v_future_direct": number(raw.v_future_direct, index),
+                "reconstruction_dp_noise_inflation": number(
+                    raw.reconstruction_dp_noise_inflation, index
+                ),
+                "cosine_mu_raw_to_current_raw": (
+                    None
+                    if raw.cosine_mu_raw_to_current_raw is None
+                    else number(raw.cosine_mu_raw_to_current_raw, index)
+                ),
+                "cosine_mu_hat_to_current_hat": (
+                    None
+                    if controller.candidate_cosine_to_current is None
+                    else number(controller.candidate_cosine_to_current, index)
+                ),
+            }
+            if coefficients.shape[0] == 1:
+                row.update(
+                    {
+                        "one_step_loss_mean": (
+                            None if loss_summary is None else loss_summary["mean"]
+                        ),
+                        "one_step_loss_sample_std": (
+                            None
+                            if loss_summary is None
+                            else loss_summary["sample_std"]
+                        ),
+                        "one_step_loss_standard_error": (
+                            None
+                            if loss_summary is None
+                            else loss_summary["standard_error"]
+                        ),
+                        "one_step_loss_delta": (
+                            None
+                            if loss_cell is None
+                            else loss_cell["mean_loss_delta_from_frozen_theta"]
+                        ),
+                        "probability_loss_increases": (
+                            None
+                            if loss_cell is None
+                            else loss_cell[
+                                "probability_one_step_loss_increases"
+                            ]
+                        ),
+                    }
+                )
+            candidate_rows.append(row)
+
+        selected_dp = int(controller.selected_index)
+        selected_no_noise = int(raw.selected_index_no_release_noise)
+        artifact = {
+            "schema_version": 1,
+            "privacy_classification": (
+                "analysis_only_contains_exact_private_training_statistics"
+            ),
+            "whole_output_artifact_dp_status": "non_private_owner_only",
+            "step": mechanism_step,
+            "m": int(coefficients.shape[0]),
+            "K": bins,
+            "realized_batch_size": int(coefficients.shape[1]),
+            "expected_batch_size": float(self.dp_mechanism.expected_batch_size),
+            "sample_rate": float(self.args.dp_sample_rate),
+            "noise_multiplier": float(self.dp_mechanism.noise_multiplier),
+            "threshold_used": current_c,
+            "live_selected_C_next": float(controller.selected_next_c),
+            "no_release_noise_selected_C": float(
+                raw.selected_c_no_release_noise
+            ),
+            "fixed_eta_loss_selected_C": (
+                None
+                if selected_loss_index is None
+                else float(candidates_cpu[selected_loss_index].item())
+            ),
+            "restore_audit": guard_audit,
+            "candidate_rows": candidate_rows,
+            "live_selected_index": selected_dp,
+            "no_release_noise_selected_index": selected_no_noise,
+            "fixed_eta_loss_selected_index": selected_loss_index,
+            "live_selected_upper_boundary": bool(
+                controller.selected_upper_boundary
+            ),
+            "no_release_noise_selected_upper_boundary": bool(
+                raw.selected_upper_boundary_no_release_noise
+            ),
+            "fixed_eta": float(learning_rate),
+            "loss_repeats": (
+                int(self.args.vector_signed_slaclip_oracle_loss_repeats)
+                if coefficients.shape[0] == 1
+                else 0
+            ),
+            "diagnostic_noise_seed": diagnostic_noise_seed,
+            "loss_objective": (
+                "frozen_train_minibatch" if coefficients.shape[0] == 1 else None
+            ),
+            "live_controller_selection_unchanged": math.isclose(
+                float(release.threshold_next),
+                float(controller.selected_next_c),
+                rel_tol=0.0,
+                abs_tol=0.0,
+            ),
+        }
+        path = Path(self.args.output_dir) / "vector_signed_oracle_diagnostics.jsonl"
+        with path.open("a", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(
+                json.dumps(artifact, allow_nan=False, sort_keys=True) + "\n"
+            )
+
+        max_mu_rel = max(
+            value
+            for value in (
+                number(raw.mu_rel_error, index)
+                for index in range(candidates_cpu.numel())
+            )
+            if value is not None
+        )
+        max_nu_rel = max(
+            value
+            for value in (
+                number(raw.nu_cv_rel_error, index)
+                for index in range(candidates_cpu.numel())
+            )
+            if value is not None
+        )
+        summary = {
+            "step": mechanism_step,
+            "current_C": current_c,
+            "B": int(coefficients.shape[1]),
+            "B0": float(self.dp_mechanism.expected_batch_size),
+            "argmax_rho_hat_C": float(candidates_cpu[selected_dp].item()),
+            "argmax_rho_no_release_noise_C": float(
+                candidates_cpu[selected_no_noise].item()
+            ),
+            "argmin_fixed_eta_loss_C": artifact[
+                "fixed_eta_loss_selected_C"
+            ],
+            "rho_hat_selected_alpha": (
+                float(candidates_cpu[selected_dp].item()) / current_c
+            ),
+            "rho_no_release_noise_selected_alpha": (
+                float(candidates_cpu[selected_no_noise].item()) / current_c
+            ),
+            "max_mu_rel_error": max_mu_rel,
+            "max_nu_cv_rel_error": max_nu_rel,
+            "restore_audit_passed": (
+                None if guard_audit is None else all(guard_audit.values())
+            ),
+        }
+        logger.info("Vector Signed oracle diagnostic summary: %s", summary)
+        return summary
+
     def _oracle_save_rng_state(self, model_directory: Path) -> None:
         """Persist RNG state using the Transformers 4.28 resume contract.
 
@@ -6929,6 +7275,10 @@ class OurTrainer(Trainer):
             update_generator=update_generator,
             slack_generator=slack_generator,
             signed_slaclip=signed_config,
+            sample_rate=self.args.dp_sample_rate,
+            vector_signed_slaclip_enabled=(
+                self.args.vector_signed_slaclip_enabled
+            ),
         )
         self._setup_oracle_ceta_controller()
         self.privacy_tracker = PrivacyTracker(
@@ -6947,6 +7297,28 @@ class OurTrainer(Trainer):
             "num_directions": int(self.args.n),
             "initial_clip_threshold": float(self.args.dpzero_clip_threshold),
             "num_slack_bins": self.dp_mechanism.num_bins,
+            "vector_signed_slaclip_enabled": bool(
+                self.args.vector_signed_slaclip_enabled
+            ),
+            "vector_signed_slaclip_oracle_debug": {
+                "enabled": bool(
+                    getattr(
+                        self.args,
+                        "vector_signed_slaclip_oracle_debug",
+                        False,
+                    )
+                ),
+                "privacy_classification": (
+                    "NON_PRIVATE_RAW_COEFFICIENT_ORACLE"
+                    if getattr(
+                        self.args,
+                        "vector_signed_slaclip_oracle_debug",
+                        False,
+                    )
+                    else "disabled"
+                ),
+                "training_decision_source": "dp_release_only",
+            },
             "slaclip_eta": float(self.args.slaclip_eta),
             "slaclip_beta": float(self.args.slaclip_beta),
             "slaclip_c_min": float(self.args.slaclip_c_min),
@@ -8151,6 +8523,21 @@ class OurTrainer(Trainer):
                             )
                     noisy_mean_grad = release.update
                     self.privacy_tracker.step()
+                    if bool(
+                        getattr(
+                            self.args,
+                            "vector_signed_slaclip_oracle_debug",
+                            False,
+                        )
+                    ):
+                        self._run_vector_signed_slaclip_oracle_debug(
+                            model,
+                            stacked_grads,
+                            [int(seed) for seed in all_random_seeds],
+                            release,
+                            inputs,
+                            learning_rate=float(learning_rate),
+                        )
                     anchor_direction_log = None
                     if anchor_step:
                         anchor_direction_log = self._install_dp_anchor_direction(

@@ -2,6 +2,7 @@
 
 import collections
 import inspect
+import json
 import math
 import os
 import re
@@ -195,6 +196,55 @@ class Trainer(LinearHeadTrainer):
         self.privacy_tracker = None
         self.dp_artifacts = None
         self.dp_privacy_contract = None
+        self._diagnostic_evaluation_call_index = 0
+
+    def _append_diagnostic_evaluation_event(
+        self, metrics: Dict[str, Any], dataset_size: int
+    ) -> None:
+        """Append public evaluation metrics to the owner-only analysis ledger.
+
+        This is deliberately separate from ``privacy_events.jsonl``: an
+        analysis run already contains exact private-training diagnostics, while
+        the evaluation data is assumed public by the repository privacy
+        contract.  No examples, logits, labels, or per-example losses are
+        retained here.
+        """
+
+        if (
+            not getattr(self.args, "dpzero", False)
+            or self.args.logging_mode != "diagnostic_non_private"
+        ):
+            return
+
+        self._diagnostic_evaluation_call_index += 1
+        json_metrics: Dict[str, Any] = {}
+        for key, value in metrics.items():
+            if isinstance(value, np.generic):
+                value = value.item()
+            if isinstance(value, (bool, int, float, str)) or value is None:
+                json_metrics[str(key)] = value
+            else:
+                json_metrics[str(key)] = str(value)
+
+        event = {
+            "schema_version": 1,
+            "event_type": "public_evaluation",
+            "privacy_classification": (
+                "analysis_only_run_with_public_evaluation_metrics"
+            ),
+            "whole_output_artifact_dp_status": "non_private_owner_only",
+            "evaluation_call_index": self._diagnostic_evaluation_call_index,
+            "step": int(getattr(self.state, "global_step", 0)),
+            "epoch": float(getattr(self, "epoch", 0.0)),
+            "dataset_size": int(dataset_size),
+            "metrics": json_metrics,
+        }
+        output_dir = Path(self.args.output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path = output_dir / "evaluation_events.jsonl"
+        with path.open("a", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(json.dumps(event, sort_keys=True, allow_nan=False) + "\n")
 
     @staticmethod
     def _assert_per_example_loss(
@@ -1179,6 +1229,9 @@ class Trainer(LinearHeadTrainer):
 
         self.log(output.metrics)
         logger.info(output.metrics)
+        self._append_diagnostic_evaluation_event(
+            output.metrics, dataset_size=len(eval_dataloader.dataset)
+        )
 
         if self.args.tpu_metrics_debug or self.args.debug:
             # tpu-comment: Logging debug metrics for PyTorch/XLA (compile, execute times, ops, etc.)
